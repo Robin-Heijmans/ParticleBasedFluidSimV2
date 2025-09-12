@@ -56,10 +56,14 @@ public:
 	TUniquePtr<FFluidSimulationSystem> Simulation;
 private:
 	void InitializeParticles();
+	void UpdateVolumeBounds();
 	void UpdateInstances();
 
 	UComputeShaderLibrary CTShaderLib;
 
 	UStaticMesh* DefaultSphereMesh;
-	const float SphereRadius = 0.05f;
+	const float SphereRadius = 1.0f;
+	const float FixedTimeStep = 1.f/60.f;
+	float TotalTime = 0.0f;
+	bool IsInitialized = false;
 };
