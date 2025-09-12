@@ -44,8 +44,11 @@ public:
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Particles")
     int NumParticlesZ = 5;
 
-    UPROPERTY()
-    TArray<FParticle> Particles;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fluid system")
+    float MaxSpeedGradient = 30.f;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Fluid system")
+	FFluidSimSettings Settings;
 
 	UFUNCTION(CallInEditor, Category = "RenderTest")
 	void TestDispatch();
@@ -54,10 +57,12 @@ public:
 	virtual void Tick(float DeltaTime) override;
 
 	TUniquePtr<FFluidSimulationSystem> Simulation;
+	TArray<FParticle> Particles;
 private:
 	void InitializeParticles();
 	void UpdateVolumeBounds();
 	void UpdateInstances();
+	FLinearColor VelocityToColor(const float& Speed);
 
 	UComputeShaderLibrary CTShaderLib;
 

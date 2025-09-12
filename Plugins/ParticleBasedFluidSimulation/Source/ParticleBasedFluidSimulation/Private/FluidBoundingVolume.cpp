@@ -27,6 +27,12 @@ AFluidBoundingVolume::AFluidBoundingVolume()
     {
         DefaultSphereMesh = SphereMeshObj.Object;
         ParticleMesh->SetStaticMesh(DefaultSphereMesh);
+        ParticleMesh->NumCustomDataFloats = 3;
+        static ConstructorHelpers::FObjectFinder<UMaterialInterface> ParticleMat(TEXT("/ParticleBasedFluidSimulation/Materials/M_ParticleColor.M_ParticleColor"));
+        if (ParticleMat.Succeeded())
+        {
+            ParticleMesh->SetMaterial(0, ParticleMat.Object);
+        }
     }
     
 }
@@ -37,7 +43,6 @@ void AFluidBoundingVolume::OnConstruction(const FTransform& Transform)
     UpdateVolumeBounds();
     if (!IsInitialized) {
         InitializeParticles();
-        IsInitialized = true;
         UpdateInstances();
     }
     // creating rendertarget texture for the compute shader test
@@ -47,6 +52,14 @@ void AFluidBoundingVolume::OnConstruction(const FTransform& Transform)
 void AFluidBoundingVolume::InitializeParticles()
 {
     Particles.Empty();
+    const int TotalNumParticles = NumParticlesX * NumParticlesY * NumParticlesZ;
+    const int PreviousNumParticles = ParticleMesh->GetNumInstances();
+
+    if (PreviousNumParticles > TotalNumParticles) {
+        for (int i = PreviousNumParticles - 1; i >= TotalNumParticles; i--) {
+            ParticleMesh->RemoveInstance(i);
+        }
+    }
 
     FVector Extent = Bounds->GetScaledBoxExtent();
 	FVector WorldScale = Bounds->GetComponentScale();
@@ -64,14 +77,21 @@ void AFluidBoundingVolume::InitializeParticles()
         {
             for (int z = 0; z < NumParticlesZ; z++)
             {
-                FVector LocalPos = LocalMin + FVector(x * SpacingX, y * SpacingY, z * SpacingZ);
-				FVector WorldPos = BoxTransform.TransformPosition(LocalPos);
-                Particles.Add(FParticle{LocalPos, 1.0f});
+                FVector LocalPos = SpawnMin + FVector(x * SpacingX, y * SpacingY, z * SpacingZ);
+				//FVector WorldPos = BoxTransform.TransformPosition(LocalPos);
+                Particles.Add(FParticle{LocalPos});
+                int CurrentNumParticles = Particles.Num();
+                if (CurrentNumParticles > PreviousNumParticles) {
+                    FTransform InstanceTransform(FRotator::ZeroRotator, LocalPos, FVector(SphereRadius/50.0f));
+                    ParticleMesh->AddInstance(InstanceTransform);
+                }
             }
         }
     }
 
-	Simulation = MakeUnique<FFluidSimulationSystem>();
+    if (!Simulation) {
+	    Simulation = MakeUnique<FFluidSimulationSystem>();
+    }
 	Simulation->InitializeParticles(Particles, LocalMin, LocalMax);
 }
 
@@ -90,6 +110,10 @@ void AFluidBoundingVolume::BeginPlay()
 {
 	Super::BeginPlay();
 	InitializeParticles();
+    IsInitialized = true;
+    if (Simulation){
+        Simulation->ApplySettings(Settings);
+    }
 }
 
 // Called every frame
@@ -104,15 +128,44 @@ void AFluidBoundingVolume::Tick(float DeltaTime)
 
 void AFluidBoundingVolume::UpdateInstances()
 {
-    ParticleMesh->ClearInstances();
+    if (!DefaultSphereMesh || Particles.Num() == 0) return;
 
-    if (DefaultSphereMesh)
+    for (int32 i = 0; i < Particles.Num(); i++)
     {
-        for (const FParticle& Particle : Particles)
-        {
-            FTransform InstanceTransform(FRotator::ZeroRotator, Particle.Position, FVector(SphereRadius)); // scale down spheres
-            ParticleMesh->AddInstance(InstanceTransform);
-        }
+        const FParticle& particle = Particles[i];
+        FTransform InstanceTransform(
+            FRotator::ZeroRotator,
+            particle.Position,
+            FVector(SphereRadius / 50.0f)
+        );
+        FLinearColor Color = VelocityToColor(particle.Velocity.Length());
+
+        ParticleMesh->SetCustomDataValue(i, 0, Color.R, true);
+        ParticleMesh->SetCustomDataValue(i, 1, Color.G, true);
+        ParticleMesh->SetCustomDataValue(i, 2, Color.B, true);
+        ParticleMesh->UpdateInstanceTransform(i, InstanceTransform, false, true);
+    }
+
+    // Apply all pending transform updates in one go
+    ParticleMesh->MarkRenderStateDirty();
+}
+
+FLinearColor AFluidBoundingVolume::VelocityToColor(const float& Speed) {
+    float Alpha = FMath::Clamp(Speed / MaxSpeedGradient, 0.0f, 1.0f);
+
+    if (Alpha < 0.5f) // interpolate from blue to green
+    {
+        float LocalAlpha = Alpha / 0.5f;
+        FLinearColor StartColor(0.f, 0.f, 0.5f);
+        FLinearColor MidColor(0.f, 1.f, 0.f);
+        return FLinearColor::LerpUsingHSV(StartColor, MidColor, LocalAlpha);
+    }
+    else // interpolate from green to red
+    {
+        float LocalAlpha = (Alpha - 0.5f) / 0.5f;
+        FLinearColor MidColor(0.f, 1.f, 0.f);
+        FLinearColor EndColor(1.f, 0.f, 0.f);
+        return FLinearColor::LerpUsingHSV(MidColor, EndColor, LocalAlpha);
     }
 }
 
