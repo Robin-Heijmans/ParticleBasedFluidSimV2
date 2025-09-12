@@ -66,6 +66,8 @@ private:
 
 	UComputeShaderLibrary CTShaderLib;
 
+	UComputeShaderLibrary CTShaderLib;
+
 	UStaticMesh* DefaultSphereMesh;
 	const float SphereRadius = 1.0f;
 	const float FixedTimeStep = 1.f/60.f;
