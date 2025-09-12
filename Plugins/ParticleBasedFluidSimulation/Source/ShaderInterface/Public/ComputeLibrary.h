@@ -62,8 +62,7 @@ BEGIN_SHADER_PARAMETER_STRUCT(FFluidDispatchParams, )
 END_SHADER_PARAMETER_STRUCT()
 
 class SHADERINTERFACE_API FFluidMarchParams
-{
-	
+{	
 	GENERATED_BODY()
 public:
 	int X;
@@ -97,7 +96,6 @@ UCLASS()
 class SHADERINTERFACE_API UComputeShaderLibrary : public UObject
 {
 	GENERATED_BODY()
-	
 public:
 	UFUNCTION(BlueprintCallable)
 	void ExecuteFluidMarch(FFluidMarchParams& DispatchParams);

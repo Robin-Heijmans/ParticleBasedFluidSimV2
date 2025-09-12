@@ -16,15 +16,12 @@
 	"Installed": false,
 	"Modules": [
 		{
-			"Name": "ParticleBasedFluidSimulation",
+			"Name": "ShaderInterface",
 			"Type": "Runtime",
-			"LoadingPhase": "PostConfigInit",			
-			"Dependencies": [
-				"ShaderInterface"
-			]
+			"LoadingPhase": "PostConfigInit"
 		},
 		{
-			"Name": "ShaderInterface",
+			"Name": "ParticleBasedFluidSimulation",
 			"Type": "Runtime",
 			"LoadingPhase": "PostConfigInit"
 		}

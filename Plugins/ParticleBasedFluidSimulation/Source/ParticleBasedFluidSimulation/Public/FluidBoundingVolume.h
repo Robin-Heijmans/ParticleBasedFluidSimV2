@@ -30,8 +30,6 @@ public:
 
 	UPROPERTY(VisibleAnywhere, BlueprintReadWrite, Category = "RenderTest")
     class UTextureRenderTarget2D* RenderTest;
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RenderTest")
-    FVector3f EyePosition = FVector3f(1);
 
 	UPROPERTY(VisibleAnywhere, Category = "Particles")
     class UInstancedStaticMeshComponent* ParticleMesh;
@@ -68,6 +66,8 @@ private:
 	#if WITH_EDITOR
 	virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;
 	#endif
+
+	UComputeShaderLibrary CTShaderLib;
 
 	UStaticMesh* DefaultSphereMesh;
 	const float SphereRadius = 1.0f;

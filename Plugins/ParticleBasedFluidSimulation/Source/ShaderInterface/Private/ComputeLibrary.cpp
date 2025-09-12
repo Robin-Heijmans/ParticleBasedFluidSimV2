@@ -18,8 +18,8 @@
 #define NUM_THREADS_ComputeShader_Y 32
 #define NUM_THREADS_ComputeShader_Z 1
 
-DECLARE_STATS_GROUP(TEXT("ComputeShader"), STATGROUP_ComputeShader, STATCAT_Advanced);
-DECLARE_CYCLE_STAT(TEXT("ComputeShader Execute"), STAT_ComputeShader_Execute, STATGROUP_ComputeShader);
+DECLARE_STATS_GROUP(TEXT("TanFluidMarch"), STATGROUP_ComputeShader, STATCAT_Advanced);
+DECLARE_CYCLE_STAT(TEXT("TanFluidMarch Execute"), STAT_ComputeShader_Execute, STATGROUP_ComputeShader);
 
 // This class carries our parameter declarations and acts as the bridge between cpp and HLSL.
 class SHADERINTERFACE_API FComputeShader: public FGlobalShader
@@ -139,4 +139,4 @@ void UComputeShaderLibrary::ExecuteFluidMarch(FFluidMarchParams& DispatchParams)
 
 // This will tell the engine to create the shader and where the shader entry point is.
 //                      ShaderType      ShaderPath                  Shader function name    Type
-IMPLEMENT_GLOBAL_SHADER(FComputeShader, "/Shaders/FluidsMarch.usf", "Compute", SF_Compute);
+IMPLEMENT_GLOBAL_SHADER(FComputeShader, "/Shaders/Compute/FluidsMarch.usf", "Compute", SF_Compute);

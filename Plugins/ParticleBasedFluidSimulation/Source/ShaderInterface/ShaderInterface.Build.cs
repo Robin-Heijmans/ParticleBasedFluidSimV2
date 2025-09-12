@@ -28,6 +28,8 @@ public class ShaderInterface : ModuleRules
 			{
 				"Core",
 				"Engine",
+            	"Renderer",
+            	"RenderCore",
 				"MaterialShaderQualitySettings"
 				// ... add other public dependencies that you statically link with here ...
 			}
@@ -52,22 +54,6 @@ public class ShaderInterface : ModuleRules
 		if (Target.bBuildEditor == true)
 		{
 			PrivateDependencyModuleNames.Add("TargetPlatform");
-
-			PrivateDependencyModuleNames.AddRange(
-                new string[] {
-                    "UnrealEd",
-                    "MaterialUtilities",
-                    "SlateCore",
-                    "Slate"
-                }
-            );
-
-            CircularlyReferencedDependentModules.AddRange(
-                new string[] {
-                    "UnrealEd",
-                    "MaterialUtilities",
-                }
-            );
 		}
 		
 		DynamicallyLoadedModuleNames.AddRange(
