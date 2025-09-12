@@ -6,7 +6,6 @@
 #include "GameFramework/Actor.h"
 #include "FluidSimulationSystem.h"
 #include "Templates/UniquePtr.h"
-#include "ComputeLibrary.h"
 // Has to be last include in header
 #include "FluidBoundingVolume.generated.h"
 
@@ -31,6 +30,8 @@ public:
 
 	UPROPERTY(VisibleAnywhere, BlueprintReadWrite, Category = "RenderTest")
     class UTextureRenderTarget2D* RenderTest;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RenderTest")
+    FVector3f EyePosition = FVector3f(1);
 
 	UPROPERTY(VisibleAnywhere, Category = "Particles")
     class UInstancedStaticMeshComponent* ParticleMesh;
@@ -44,8 +45,11 @@ public:
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Particles")
     int NumParticlesZ = 5;
 
-    UPROPERTY()
-    TArray<FParticle> Particles;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Fluid system")
+    float MaxSpeedGradient = 30.f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Fluid system")
+	FFluidSimSettings Settings;
 
 	UFUNCTION(CallInEditor, Category = "RenderTest")
 	void TestDispatch();
@@ -54,12 +58,20 @@ public:
 	virtual void Tick(float DeltaTime) override;
 
 	TUniquePtr<FFluidSimulationSystem> Simulation;
+	TArray<FParticle> Particles;
 private:
 	void InitializeParticles();
+	void UpdateVolumeBounds();
 	void UpdateInstances();
+	FLinearColor VelocityToColor(const float& Speed);
 
-	UComputeShaderLibrary CTShaderLib;
+	#if WITH_EDITOR
+	virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;
+	#endif
 
 	UStaticMesh* DefaultSphereMesh;
-	const float SphereRadius = 0.05f;
+	const float SphereRadius = 1.0f;
+	const float FixedTimeStep = 1.f/60.f;
+	float TotalTime = 0.0f;
+	bool IsInitialized = false;
 };
