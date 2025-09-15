@@ -17,7 +17,6 @@ public class ShaderInterface : ModuleRules
 		
 		PrivateIncludePaths.AddRange(
 			new string[] {
-            	"Runtime/Renderer/Private",
 				// ... add other private include paths required here ...
 			}
 			);

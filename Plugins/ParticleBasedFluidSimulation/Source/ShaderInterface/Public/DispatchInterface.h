@@ -1,3 +1,5 @@
+#pragma once
+
 // This is a public interface that we define so outside code can invoke our compute shader.
 template<typename FComputeShaderDispatchParams>
 class SHADERINTERFACE_API FComputeShaderInterface {

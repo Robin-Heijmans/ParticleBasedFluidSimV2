@@ -18,12 +18,15 @@
 		{
 			"Name": "ShaderInterface",
 			"Type": "Runtime",
-			"LoadingPhase": "PostConfigInit"
+			"LoadingPhase": "PostConfigInit",
 		},
 		{
 			"Name": "ParticleBasedFluidSimulation",
 			"Type": "Runtime",
-			"LoadingPhase": "PostConfigInit"
+			"LoadingPhase": "PostConfigInit",
+			"Dependencies": [
+				"ShaderInterface"
+			]
 		}
 	]
 }
