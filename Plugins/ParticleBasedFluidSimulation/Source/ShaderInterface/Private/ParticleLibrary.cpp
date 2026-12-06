@@ -53,10 +53,17 @@ void UParticleBuffers::Initialize(UFluidBoundingVolumeComponent* Volume)
         UE_LOG(LogTemp, Warning, TEXT("Atlas: No particles to upload, GPU buffers not created"));
         return;
     }
-    const FVector3f LocalExtent = FVector3f(Volume->Bounds->GetUnscaledBoxExtent());
+    // Snapshot the settings on the game thread; the render command below only reads this copy.
+    FFluidGPUSettings InitialSettings = Volume->MakeGPUSettings();
 
     ENQUEUE_RENDER_COMMAND(ParticleBufferInit)(
-    [this, InitialPositions = MoveTemp(InitialPositions), InitialVelocities = MoveTemp(InitialVelocities), LocalExtent](FRHICommandListImmediate& RHICmdList) {
+    [this, InitialPositions = MoveTemp(InitialPositions), InitialVelocities = MoveTemp(InitialVelocities), InitialSettings = MoveTemp(InitialSettings)](FRHICommandListImmediate& RHICmdList) {
+        // Size from the uploaded particles (not NumParticlesX*Y*Z, which can change after the particles were made).
+        NumAllocatedParticles = InitialPositions.Num();
+        GPUSettings = InitialSettings;
+        GPUSettings.NumParticles = NumAllocatedParticles;
+        LookupSmoothingRadius = -1.f;
+
         FRDGBuilder GraphBuilder(RHICmdList);
 
         // Creating Density Map
@@ -71,14 +78,12 @@ void UParticleBuffers::Initialize(UFluidBoundingVolumeComponent* Volume)
 
         // Create External Particle Buffers | make them persistent :3
         
-        // Size from the uploaded particles (not NumParticlesX*Y*Z, which can change after the particles were made).
-        SimulationSettings.NumParticles = InitialPositions.Num();
-        FRDGBufferDesc PositionsDesc            = FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector3f),       SimulationSettings.NumParticles);
-        FRDGBufferDesc PredictedPositionsDesc   = FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector3f),       SimulationSettings.NumParticles);
-        FRDGBufferDesc VelocitiesDesc           = FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector3f),       SimulationSettings.NumParticles);
-        FRDGBufferDesc DensitiesDesc            = FRDGBufferDesc::CreateStructuredDesc(sizeof(float),           SimulationSettings.NumParticles);
-        FRDGBufferDesc SpatialIndicesDesc       = FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector3),    SimulationSettings.NumParticles);
-        FRDGBufferDesc SpatialOffsetsDesc       = FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32),          SimulationSettings.NumParticles);
+        FRDGBufferDesc PositionsDesc            = FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector3f),       NumAllocatedParticles);
+        FRDGBufferDesc PredictedPositionsDesc   = FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector3f),       NumAllocatedParticles);
+        FRDGBufferDesc VelocitiesDesc           = FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector3f),       NumAllocatedParticles);
+        FRDGBufferDesc DensitiesDesc            = FRDGBufferDesc::CreateStructuredDesc(sizeof(float),           NumAllocatedParticles);
+        FRDGBufferDesc SpatialIndicesDesc       = FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector3),    NumAllocatedParticles);
+        FRDGBufferDesc SpatialOffsetsDesc       = FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32),          NumAllocatedParticles);
 
         FRDGBufferRef TmpPositionsRef            = GraphBuilder.CreateBuffer(PositionsDesc,             TEXT("Atlas Positions " + (buffer_count)));
         FRDGBufferRef TmpPredictedPositionsRef   = GraphBuilder.CreateBuffer(PredictedPositionsDesc,    TEXT("Atlas PredictedPositions " + (buffer_count)));
@@ -105,9 +110,9 @@ void UParticleBuffers::Initialize(UFluidBoundingVolumeComponent* Volume)
         TArray<float> _densities;
         TArray<FUintVector3> _spatialindicies;
         TArray<uint32> _spatialoffsets;
-        _densities.SetNumZeroed(SimulationSettings.NumParticles);
-        _spatialindicies.Init(FUintVector3(uint32(-1)), SimulationSettings.NumParticles);
-        _spatialoffsets.Init(uint32(-1), SimulationSettings.NumParticles);
+        _densities.SetNumZeroed(NumAllocatedParticles);
+        _spatialindicies.Init(FUintVector3(uint32(-1)), NumAllocatedParticles);
+        _spatialoffsets.Init(uint32(-1), NumAllocatedParticles);
 
         GraphBuilder.QueueBufferUpload(PositionsRef, InitialPositions.GetData(), InitialPositions.NumBytes());
         GraphBuilder.QueueBufferUpload(PredictedPositionsRef, InitialPositions.GetData(), InitialPositions.NumBytes());
@@ -116,40 +121,10 @@ void UParticleBuffers::Initialize(UFluidBoundingVolumeComponent* Volume)
         GraphBuilder.QueueBufferUpload(SpatialIndicesRef,_spatialindicies.GetData(), _spatialindicies.NumBytes());
         GraphBuilder.QueueBufferUpload(SpatialOffsetsRef,_spatialoffsets.GetData(), _spatialoffsets.NumBytes());
 
-        //Create UBs
-        FFluidEnvironment FluidEnvironment;
-        FFluidVolumeLocal FluidVolumeLocal;
-        FFluidVolume FluidVolume;
-        
-	    FVector WorldScale = ParentVolume->GetOwner()->GetActorScale();
+        // Create UBs (from the settings snapshot, never from the UObject)
+        UpdateUniformBuffers(EUniformBufferUsage::UniformBuffer_MultiFrame);
+        UE_LOG(LogTemp, Log, TEXT("Atlas: Volume local extent %s, %u particles"), *GPUSettings.LocalExtent.ToString(), NumAllocatedParticles);
 
-        // Simulation box in the unscaled local space of Bounds (copied on the game thread above).
-        FluidVolumeLocal.MinBounds = -LocalExtent;
-        FluidVolumeLocal.MaxBounds = LocalExtent;
-        UE_LOG(LogTemp, Warning, TEXT("LocalMin: %s"), *FluidVolumeLocal.MinBounds.ToString());
-        UE_LOG(LogTemp, Warning, TEXT("LocalMax: %s"), *FluidVolumeLocal.MaxBounds.ToString());
-        UE_LOG(LogTemp, Warning, TEXT("OwnerScale: %s"), *WorldScale.ToString());
-        
-        FluidVolume.BoundsPosition = FVector3f(ParentVolume->Bounds->GetComponentLocation());
-        FluidVolume.BoundsSize = FVector3f(ParentVolume->Bounds->GetScaledBoxExtent());
-        
-        FTransform Cube(ParentVolume->Bounds->GetComponentRotation(), ParentVolume->Bounds->GetComponentLocation(), ParentVolume->GetOwner()->GetActorScale());
-
-        FluidEnvironment.CubeLocalToWorld = FMatrix44f(Cube.ToMatrixWithScale());
-        FluidEnvironment.CubeWorldToLocal = FMatrix44f(Cube.ToMatrixWithScale().Inverse());
-
-        FluidEnvironment.ExtinctionCoeff = FVector3f(ParentVolume->ExtinctionCoeff);
-        FluidEnvironment.MarchStepSize = ParentVolume->MarchStepSize;
-        FluidEnvironment.LightStepSize = ParentVolume->LightStepSize;
-        FluidEnvironment.DensityStepSize = ParentVolume->DensityStepSize;
-        FluidEnvironment.DensityMultiplier = ParentVolume->DensityMultiplier;
-        FluidEnvironment.indexOfRefraction = ParentVolume->indexOfRefraction;
-        FluidEnvironment.NumRefractions = ParentVolume->NumRefraction;
-
-        UBFluidEnvironment = TUniformBufferRef<FFluidEnvironment>::CreateUniformBufferImmediate(FluidEnvironment, EUniformBufferUsage::UniformBuffer_MultiFrame);  
-        UBFluidBounds = TUniformBufferRef<FFluidVolumeLocal>::CreateUniformBufferImmediate(FluidVolumeLocal, EUniformBufferUsage::UniformBuffer_MultiFrame);  
-        UBFluidVolume = TUniformBufferRef<FFluidVolume>::CreateUniformBufferImmediate(FluidVolume, EUniformBufferUsage::UniformBuffer_MultiFrame);  
-        
         // Generate Spatial indices and offsets
         FGlobalShaderMap* GlobalShaderMap = GetGlobalShaderMap(GMaxRHIFeatureLevel);
         DispatchFluidMath(GraphBuilder, GlobalShaderMap);
@@ -205,45 +180,76 @@ void UParticleBuffers::Register(FRDGBuilder& GraphBuilder)
         VelocitiesRef           = GraphBuilder.RegisterExternalBuffer(Velocities, TEXT("Atlas Velocities " + (buffer_count)));
         DensitiesRef            = GraphBuilder.RegisterExternalBuffer(Densities, TEXT("Atlas Densities " + (buffer_count)));
         SpatialIndicesRef       = GraphBuilder.RegisterExternalBuffer(SpatialIndices, TEXT("Atlas SpatialIndices " + (buffer_count)));
-        SpatialOffsetsRef       = GraphBuilder.RegisterExternalBuffer(SpatialOffsets, TEXT("Atlas SpatialOffsets " + (buffer_count)));  
-        
-        TArray<USceneComponent*> Components;
-        GetParentComponents(Components);
-        for (USceneComponent* Comp : Components)
-        {
-            ParentVolume = dynamic_cast<UFluidBoundingVolumeComponent*>(Comp);
-            if(ParentVolume) break;
-        }
-        if(!ParentVolume)
-        {
-	        UE_LOG(LogTemp, Warning, TEXT("Atlas: No parent volume found"));
-        }
+        SpatialOffsetsRef       = GraphBuilder.RegisterExternalBuffer(SpatialOffsets, TEXT("Atlas SpatialOffsets " + (buffer_count)));
+
+        // This frame's uniform buffers, from the settings pushed by the game thread.
+        UpdateUniformBuffers(EUniformBufferUsage::UniformBuffer_SingleFrame);
     }
+}
+
+void UParticleBuffers::SetGPUSettings_GameThread(FFluidGPUSettings InSettings)
+{
+    check(IsInGameThread());
+
+    ENQUEUE_RENDER_COMMAND(AtlasUpdateGPUSettings)(
+    [this, NewSettings = MoveTemp(InSettings)](FRHICommandListImmediate& RHICmdList) mutable
+    {
+        GPUSettings = MoveTemp(NewSettings);
+        // Buffers are sized at allocation: never dispatch more particles than were allocated.
+        // Changing the particle count needs Remove + Generate.
+        if (NumAllocatedParticles > 0)
+        {
+            GPUSettings.NumParticles = NumAllocatedParticles;
+        }
+    });
+}
+
+bool UParticleBuffers::NeedsSimulationDispatch() const
+{
+    return GPUSettings.DeltaTime > 0.f || LookupSmoothingRadius != GPUSettings.SmoothingRadius;
+}
+
+void UParticleBuffers::OnSimulationDispatched()
+{
+    LookupSmoothingRadius = GPUSettings.SmoothingRadius;
+    // One step per frame, even when several views render this frame. The next settings push sets it again.
+    GPUSettings.DeltaTime = 0.f;
+}
+
+void UParticleBuffers::UpdateUniformBuffers(EUniformBufferUsage Usage)
+{
+    const FVector3f LocalExtent = GPUSettings.LocalExtent;
+
+    // Simulation domain: unscaled local space of the Bounds box.
+    FFluidVolumeLocal FluidVolumeLocal;
+    FluidVolumeLocal.MinBounds = -LocalExtent;
+    FluidVolumeLocal.MaxBounds = LocalExtent;
+
+    // World-space box used by the raymarch to map world positions to density map UVW.
+    // Axis aligned for now (rotation is B-010); scale comes from LocalToWorld.
+    FFluidVolume FluidVolume;
+    FluidVolume.BoundsPosition = GPUSettings.LocalToWorld.GetOrigin();
+    FluidVolume.BoundsSize = LocalExtent * 2.f * GPUSettings.LocalToWorld.GetScaleVector();
+
+    FFluidEnvironment FluidEnvironment;
+    FluidEnvironment.CubeLocalToWorld = GPUSettings.LocalToWorld;
+    FluidEnvironment.CubeWorldToLocal = GPUSettings.WorldToLocal;
+    FluidEnvironment.ExtinctionCoeff = GPUSettings.ExtinctionCoeff;
+    FluidEnvironment.MarchStepSize = GPUSettings.MarchStepSize;
+    FluidEnvironment.LightStepSize = GPUSettings.LightStepSize;
+    FluidEnvironment.DensityStepSize = GPUSettings.DensityStepSize;
+    FluidEnvironment.DensityMultiplier = GPUSettings.DensityMultiplier;
+    FluidEnvironment.indexOfRefraction = GPUSettings.IndexOfRefraction;
+    FluidEnvironment.NumRefractions = GPUSettings.NumRefractions;
+
+    UBFluidBounds = TUniformBufferRef<FFluidVolumeLocal>::CreateUniformBufferImmediate(FluidVolumeLocal, Usage);
+    UBFluidVolume = TUniformBufferRef<FFluidVolume>::CreateUniformBufferImmediate(FluidVolume, Usage);
+    UBFluidEnvironment = TUniformBufferRef<FFluidEnvironment>::CreateUniformBufferImmediate(FluidEnvironment, Usage);
 }
 
 void UParticleBuffers::DispatchFluidMath(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap)
 {
     if(!bInitialized) return;
-
-    //Update UBs
-    if(ParentVolume)
-    {
-        
-        FVector Extent = ParentVolume->Bounds->GetScaledBoxExtent();
-        FluidVolumeLocal.MinBounds = FVector3f(-Extent);
-        FluidVolumeLocal.MaxBounds = FVector3f(Extent);
-
-        FluidVolume.BoundsPosition = FVector3f(ParentVolume->Bounds->GetComponentLocation());
-        FluidVolume.BoundsSize = FVector3f(Extent * 2);
-
-
-        FTransform WorldTransform = ParentVolume->Bounds->GetComponentTransform().Inverse();
-        WorldGravity = static_cast<FVector3f>(WorldTransform.TransformVectorNoScale(SimulationSettings.Gravity));
-    }
-
-    UBFluidBounds = TUniformBufferRef<FFluidVolumeLocal>::CreateUniformBufferImmediate(FluidVolumeLocal, EUniformBufferUsage::UniformBuffer_SingleFrame);  
-    UBFluidVolume = TUniformBufferRef<FFluidVolume>::CreateUniformBufferImmediate(FluidVolume, EUniformBufferUsage::UniformBuffer_SingleFrame);  
-    
 
     // Fluid Math
     FFluidMathParams FluidMath;
@@ -254,20 +260,31 @@ void UParticleBuffers::DispatchFluidMath(FRDGBuilder& GraphBuilder, FGlobalShade
     FluidMath.SpatialIndices = GraphBuilder.CreateUAV(SpatialIndicesRef);
     FluidMath.SpatialOffsets = GraphBuilder.CreateUAV(SpatialOffsetsRef);
 
-    FluidMath.CollisionDampening    = SimulationSettings.CollisionDampening;
-    FluidMath.DeltaTime             = SimulationSettings.DeltaTime;
-    FluidMath.Gravity               = WorldGravity;
-    FluidMath.NumParticles          = SimulationSettings.NumParticles;
-    FluidMath.PressureAmplifier     = SimulationSettings.PressureAmplifier;
-    FluidMath.SmoothingRadius       = SimulationSettings.SmoothingRadius;
-    FluidMath.TargetDensity         = SimulationSettings.TargetDensity;
-    FluidMath.ViscosityStrength     = SimulationSettings.ViscosityStrength;
+    // All values come from the volume's Settings via FFluidGPUSettings (local simulation space).
+    FluidMath.CollisionDampening    = GPUSettings.CollisionDampening;
+    FluidMath.DeltaTime             = GPUSettings.DeltaTime;
+    FluidMath.Gravity               = GPUSettings.GravityLocal;
+    FluidMath.NumParticles          = GPUSettings.NumParticles;
+    FluidMath.PressureAmplifier     = GPUSettings.PressureAmplifier;
+    FluidMath.SmoothingRadius       = GPUSettings.SmoothingRadius;
+    FluidMath.TargetDensity         = GPUSettings.TargetDensity;
+    FluidMath.ViscosityStrength     = GPUSettings.ViscosityStrength;
     FluidMath.FluidBounds           = UBFluidBounds;
 
     // Render-only frame (no fixed step due): keep the particle state as is. Running the passes with DeltaTime 0
     // would still bounce/damp the velocity of particles touching walls or colliders every frame.
     // The spatial lookup from the last step stays valid for RenderPrep.
-    if (SimulationSettings.DeltaTime <= 0.f) return;
+    // Exception: when the lookup is missing (first frame, also in the editor without PIE) or was built with a
+    // different smoothing radius, rebuild only the lookup so the density map can use it. Positions do not move.
+    if (GPUSettings.DeltaTime <= 0.f)
+    {
+        if (LookupSmoothingRadius != GPUSettings.SmoothingRadius)
+        {
+            FluidMathDispatch::UpdateSpatialLookup(GraphBuilder, GlobalShaderMap, FluidMath);
+            FluidMathDispatch::SortAndCalculateOffsets(GraphBuilder, GlobalShaderMap, FluidMath);
+        }
+        return;
+    }
 
     FluidMathDispatch::ExternalForces(GraphBuilder, GlobalShaderMap, FluidMath);
     FluidMathDispatch::UpdateSpatialLookup(GraphBuilder, GlobalShaderMap, FluidMath);
@@ -313,33 +330,17 @@ void UParticleBuffers::DispatchFluidRender(FRDGBuilder& GraphBuilder, FGlobalSha
 {
     if(!bInitialized) return;
 
-    //Update UBs
-    if(ParentVolume)
-    {
-        FluidEnvironment.ExtinctionCoeff = FVector3f(ParentVolume->ExtinctionCoeff);
-        FluidEnvironment.MarchStepSize = ParentVolume->MarchStepSize;
-        FluidEnvironment.LightStepSize = ParentVolume->LightStepSize;
-        FluidEnvironment.DensityStepSize = ParentVolume->DensityStepSize;
-        FluidEnvironment.DensityMultiplier = ParentVolume->DensityMultiplier;
-        FluidEnvironment.indexOfRefraction = ParentVolume->indexOfRefraction;
-        FluidEnvironment.NumRefractions = ParentVolume->NumRefraction;
-        SimulationSettings.SmoothingRadius = ParentVolume->SmoothingRadius;
+    // Uniform buffers were built from GPUSettings in Register() this frame.
 
-        FTransform Cube(ParentVolume->Bounds->GetComponentRotation(), ParentVolume->Bounds->GetComponentLocation(), ParentVolume->Bounds->GetComponentScale());
-        FluidEnvironment.CubeLocalToWorld = FMatrix44f(Cube.ToMatrixWithScale());
-        FluidEnvironment.CubeWorldToLocal = FMatrix44f(Cube.ToMatrixWithScale().Inverse());
-    }
-
-    UBFluidEnvironment = TUniformBufferRef<FFluidEnvironment>::CreateUniformBufferImmediate(FluidEnvironment, EUniformBufferUsage::UniformBuffer_SingleFrame);  
-        
     // Render Prep
     FRenderPrepParams RenderPrep;
     RenderPrep.Positions = GraphBuilder.CreateSRV(PositionsRef);
     RenderPrep.PredictedPositions = GraphBuilder.CreateSRV(PredictedPositionsRef);
     RenderPrep.SpatialIndices = GraphBuilder.CreateSRV(SpatialIndicesRef);
     RenderPrep.SpatialOffsets = GraphBuilder.CreateSRV(SpatialOffsetsRef);
-    RenderPrep.NumParticles = SimulationSettings.NumParticles;
-    RenderPrep.SmoothingRadius = SimulationSettings.SmoothingRadius;
+    RenderPrep.NumParticles = GPUSettings.NumParticles;
+    // Same radius as the simulation's spatial grid (Settings.SmoothingRadius), so the hash lookup matches.
+    RenderPrep.SmoothingRadius = GPUSettings.SmoothingRadius;
     
     RenderPrep.FluidBounds = UBFluidBounds;
     RenderPrep.FluidVolume = UBFluidVolume;

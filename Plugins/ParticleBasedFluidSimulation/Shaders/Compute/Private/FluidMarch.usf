@@ -65,6 +65,10 @@ static const float DensityStepAdjustment = 0.2;
 
 static const float iorAir = 1.0;
 
+// Bounds (FFluidVolumeLocal) is the UNSCALED local simulation box. The world-space ray/box tests below
+// need the world-space half size instead (axis aligned for now; rotation is handled in B-010).
+float3 VolumeHalfSizeWS() { return FluidVolume.BoundsSize * 0.5; }
+
 const float SampleDensity(const float3 RayPos)
 {
     // THis WORKS ?!   
@@ -142,7 +146,7 @@ float2 RayBoxDst(float3 boundsMin, float3 boundsMax, float3 rayOrigin, float3 ra
 
 bool FluidContains(const float3 RayPos)
 {
-    float2 boundsDstInfo = RayBoxDst(Bounds.MinBounds, Bounds.MaxBounds, RayPos, float3(0, 0, 1));
+    float2 boundsDstInfo = RayBoxDst(-VolumeHalfSizeWS(), VolumeHalfSizeWS(), RayPos, float3(0, 0, 1));
     return (boundsDstInfo.x <= 0 && boundsDstInfo.y > 0) && SampleDensity(RayPos) > 0;
 }
 
@@ -225,7 +229,7 @@ SurfaceInfo FindNextSurface(float3 origin, float3 RayDir, bool findNextFluidEntr
     SurfaceInfo info = (SurfaceInfo)0;
     if (dot(RayDir, RayDir) < 0.5) return info;
 
-    float2 boundsDstInfo = RayBoxDst(Bounds.MinBounds, Bounds.MaxBounds, origin, RayDir);
+    float2 boundsDstInfo = RayBoxDst(-VolumeHalfSizeWS(), VolumeHalfSizeWS(), origin, RayDir);
     float r = (RandomValue(RNG)) * Environment.MarchStepSize * 0.4 * 1.0;
     bool hasExittedFluid = !FluidContains(origin);
     origin = origin + RayDir * (boundsDstInfo.x + r);
@@ -345,7 +349,7 @@ float CalculateDensityAlongRay(float3 RayPos, float3 RayDir, float stepSize, ino
     // This happens when refract direction is calculated, but ray is totally reflected
     if (dot(RayDir, RayDir) < 0.9) return 0;
 
-    float2 boundsDstInfo = RayBoxDst(Bounds.MinBounds, Bounds.MaxBounds, RayPos, RayDir);
+    float2 boundsDstInfo = RayBoxDst(-VolumeHalfSizeWS(), VolumeHalfSizeWS(), RayPos, RayDir);
     float dstToBounds = boundsDstInfo[0];
     float dstThroughBounds = boundsDstInfo[1];
     if (dstThroughBounds <= 0) return 0;
@@ -543,7 +547,7 @@ float3 FluidMarch(float3 RayPos, float3 RayDir, float3 Scene, uint UVRNG)
 
         // If light hits the floor it will be scattered in all directions (in hemisphere)
         // Not sure how to handle this in real-time, so just break out of loop here
-        if (surfaceInfo.pos.y < Bounds.MinBounds.y + 0.05)
+        if (surfaceInfo.pos.y < -VolumeHalfSizeWS().y + 0.05)
         {
             break;
         }
