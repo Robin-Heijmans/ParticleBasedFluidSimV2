@@ -225,8 +225,8 @@ void UParticleBuffers::UpdateUniformBuffers(EUniformBufferUsage Usage)
     FluidVolumeLocal.MinBounds = -LocalExtent;
     FluidVolumeLocal.MaxBounds = LocalExtent;
 
-    // World-space box used by the raymarch to map world positions to density map UVW.
-    // Axis aligned for now (rotation is B-010); scale comes from LocalToWorld.
+    // World-space centre and (scaled, unrotated) size of the box. Informational: the shaders map world
+    // positions to the density map through FluidEnvironment.CubeWorldToLocal (incl. rotation and scale).
     FFluidVolume FluidVolume;
     FluidVolume.BoundsPosition = GPUSettings.LocalToWorld.GetOrigin();
     FluidVolume.BoundsSize = LocalExtent * 2.f * GPUSettings.LocalToWorld.GetScaleVector();
@@ -269,6 +269,7 @@ void UParticleBuffers::DispatchFluidMath(FRDGBuilder& GraphBuilder, FGlobalShade
     FluidMath.SmoothingRadius       = GPUSettings.SmoothingRadius;
     FluidMath.TargetDensity         = GPUSettings.TargetDensity;
     FluidMath.ViscosityStrength     = GPUSettings.ViscosityStrength;
+    FluidMath.PenetrationStrength   = GPUSettings.PenetrationStrength;
     FluidMath.FluidBounds           = UBFluidBounds;
 
     // Render-only frame (no fixed step due): keep the particle state as is. Running the passes with DeltaTime 0
@@ -302,8 +303,7 @@ void UParticleBuffers::DispatchPOCollisionResolution(FRDGBuilder& GraphBuilder, 
     // Colliders already transformed into the unscaled local simulation space (same data the CPU solver uses).
     // TODO(B-022): gather these on the game thread and pass them in via the settings copy.
     const TArray<FFluidCollider> Colliders = ParentVolume->GetLocalColliders();
-    // TODO(B-002/B-022): take this from the game-thread settings copy instead of the UObject.
-    FluidMath.PenetrationStrength = ParentVolume->Settings.PenetrationStrength;
+    // FluidMath.PenetrationStrength is filled from the settings copy in DispatchFluidMath.
 
     for (const FFluidCollider& Collider : Colliders)
     {

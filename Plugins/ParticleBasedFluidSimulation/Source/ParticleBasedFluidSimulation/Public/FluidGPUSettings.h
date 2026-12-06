@@ -38,6 +38,8 @@ struct FFluidGPUSettings
 	float ViscosityStrength = 1.f;
 	float CollisionDampening = 0.6f;
 	float SmoothingRadius = 4.f;
+	// How hard particles are pushed out of colliders (Settings.PenetrationStrength).
+	float PenetrationStrength = 10.f;
 	uint32 NumParticles = 0;
 	// Simulation step for this frame. Not set by MakeGPUSettings: FFluidExtention fills it in
 	// (fixed time step when a step is due, 0 when the simulation is paused / not stepping).

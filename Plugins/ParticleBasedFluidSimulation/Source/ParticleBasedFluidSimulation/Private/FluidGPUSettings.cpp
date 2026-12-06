@@ -31,6 +31,7 @@ FFluidGPUSettings UFluidBoundingVolumeComponent::MakeGPUSettings() const
 	Out.ViscosityStrength  = Settings.ViscosityStrength;
 	Out.CollisionDampening = Settings.CollisionDampening;
 	Out.SmoothingRadius    = FMath::Max(Settings.SmoothingRadius, UE_KINDA_SMALL_NUMBER);
+	Out.PenetrationStrength = Settings.PenetrationStrength;
 	Out.NumParticles       = static_cast<uint32>(FMath::Max(0, NumParticlesX * NumParticlesY * NumParticlesZ));
 	Out.DeltaTime          = 0.f; // filled in by FFluidExtention
 
