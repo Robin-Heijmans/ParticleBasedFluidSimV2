@@ -145,13 +145,18 @@ namespace FluidMathDispatch
 
         using SorthaderType = Shaders::FFluidMathSortSpatialLookup;
         
-        uint32 bufferCount = Params.NumParticles;
-        
+        const uint32 bufferCount = Params.NumParticles;
 
-        const FIntVector DispatchCount(FMath::DivideAndRoundUp(Params.NumParticles, uint32(32)), 1, 1);
+        // CalculateOffsets runs one thread per entry, BitonicMergeSort.usf uses 128 threads per group.
+        const FIntVector DispatchCount(FMath::DivideAndRoundUp(bufferCount, uint32(128)), 1, 1);
         TShaderMapRef<SorthaderType> SortComputeShader(GlobalShaderMap);
 
-        int numStages = static_cast<int>(FMath::Log2(static_cast<float>(FMath::RoundUpToPowerOfTwo(bufferCount))));
+        // Bitonic sort over the next power of two. Entries past bufferCount are treated as +infinity padding:
+        // the Sort kernel skips every compare whose right index is out of range (see BitonicMergeSort.usf).
+        // Each step compares PaddedCount / 2 pairs, one thread per pair (at least one group, also for < 256 entries).
+        const uint32 PaddedCount = FMath::RoundUpToPowerOfTwo(FMath::Max(bufferCount, 2u));
+        const int numStages = static_cast<int>(FMath::FloorLog2(PaddedCount));
+        const FIntVector SortDispatchCount(FMath::DivideAndRoundUp(PaddedCount / 2, uint32(128)), 1, 1);
         FRDGPassRef oldPassRef = nullptr;
         FRDGPassRef currentPassRef;
 
@@ -176,7 +181,7 @@ namespace FluidMathDispatch
                     RDG_EVENT_NAME("Sort spatial lookup table"), 
                     SortComputeShader,
                     PassParametersSort,
-                    FIntVector(FMath::RoundUpToPowerOfTwo(bufferCount) / 128, 1, 1));
+                    SortDispatchCount);
                 if (oldPassRef) {
                     GraphBuilder.AddPassDependency(oldPassRef, currentPassRef);
                 }

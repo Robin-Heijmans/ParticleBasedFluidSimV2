@@ -25,14 +25,15 @@ UFluidBoundingVolumeComponent::UFluidBoundingVolumeComponent()
 
 
 	Bounds = CreateDefaultSubobject<UBoxComponent>(TEXT("Bounds"));
-    //Bounds->SetBoxExtent(BoxExtents * Bounds->GetComponentScale(), true);
     Bounds->SetupAttachment(this);
     Bounds->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
     Bounds->SetCollisionObjectType(ECC_WorldDynamic);
     Bounds->SetCollisionResponseToAllChannels(ECR_Ignore);
     Bounds->SetCollisionResponseToChannel(ECC_PhysicsBody, ECR_Overlap);
     Bounds->SetGenerateOverlapEvents(true);
+    Bounds->SetBoxExtent(BoxExtents, false);
 
+    // Visual helper for where particles spawn; extent/offset come from SpawnBoxExtents/SpawnBoxOffset.
     SpawnParticlesBounds = CreateDefaultSubobject<UBoxComponent>(TEXT("SpawnParticleBounds"));
     SpawnParticlesBounds->SetBoxExtent(SpawnBoxExtents, false);
     SpawnParticlesBounds->SetupAttachment(this);
@@ -41,8 +42,11 @@ UFluidBoundingVolumeComponent::UFluidBoundingVolumeComponent()
 
 	ParticleMesh = CreateDefaultSubobject<UInstancedStaticMeshComponent>(TEXT("ParticleMesh"));
     ParticleMesh->SetupAttachment(this);
-    ParticleMesh->SetAbsolute(false, false, true);
+    // Debug spheres only: no physics bodies per instance (expensive with many particles, and they would show up
+    // in the volume's own collider overlap query).
     ParticleMesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+    ParticleMesh->SetGenerateOverlapEvents(false);
+    ParticleMesh->SetCanEverAffectNavigation(false);
 
 	static ConstructorHelpers::FObjectFinder<UStaticMesh> SphereMeshObj(TEXT("/Engine/BasicShapes/Sphere.Sphere"));
     if (SphereMeshObj.Succeeded())
@@ -64,6 +68,12 @@ UFluidBoundingVolumeComponent::~UFluidBoundingVolumeComponent()
     RemoveParticleBuffers();
 }
 
+void UFluidBoundingVolumeComponent::OnUnregister()
+{
+    RemoveParticleBuffers();
+    Super::OnUnregister();
+}
+
 void UFluidBoundingVolumeComponent::OnRegister()
 {
     Super::OnRegister();
@@ -71,14 +81,8 @@ void UFluidBoundingVolumeComponent::OnRegister()
 
     if (!IsInitialized) {
         InitializeParticles();
-        UpdateInstances(true);
         UpdateMaterials();
     }
-}
-
-void UFluidBoundingVolumeComponent::OnUnregister() {
-    RemoveParticleBuffers();
-    Super::OnUnregister();
 }
 
 void UFluidBoundingVolumeComponent::GenerateParticleBuffers()
@@ -96,47 +100,39 @@ void UFluidBoundingVolumeComponent::RemoveParticleBuffers()
 void UFluidBoundingVolumeComponent::InitializeParticles()
 {
     Particles.Empty();
-    MeshPositions.Empty();
-    const int TotalNumParticles = NumParticlesX * NumParticlesY * NumParticlesZ;
-    const int PreviousNumParticles = ParticleMesh->GetNumInstances();
+    const int TotalNumParticles = FMath::Max(NumParticlesX, 0) * FMath::Max(NumParticlesY, 0) * FMath::Max(NumParticlesZ, 0);
+    Particles.Reserve(TotalNumParticles);
 
-    if (PreviousNumParticles > TotalNumParticles) {
-        for (int i = PreviousNumParticles - 1; i >= TotalNumParticles; i--) {
-            ParticleMesh->RemoveInstance(i);
-        }
-    }
+    // Everything here is in the UNSCALED local space of Bounds (see FluidSimulationSystem.h).
+    // The Bounds world transform is only applied when drawing / transforming colliders.
     UpdateVolumeBounds();
-    FVector Extent = SpawnParticlesBounds->GetUnscaledBoxExtent();
-	FVector WorldScale = SpawnParticlesBounds->GetComponentScale();
+    FVector LocalMax = Bounds->GetUnscaledBoxExtent();
+    FVector LocalMin = -LocalMax;
 
-	float SpacingX = (Extent.X * 2.f) / FMath::Max(NumParticlesX, 1);
-    float SpacingY = (Extent.Y * 2.f) / FMath::Max(NumParticlesY, 1);
-    float SpacingZ = (Extent.Z * 2.f) / FMath::Max(NumParticlesZ, 1);
-    const float SpacingXOffset = SpacingX * 0.1f;
-    const float SpacingYOffset = SpacingY * 0.1f;
-    const float SpacingZOffset = SpacingZ * 0.1f;
+    // Spread the particles evenly over the spawn box (centred cells + 10% jitter to break symmetry).
+    // The grid is built in the spawn box's own space and mapped into the simulation space with matrices,
+    // so it is exact for any relative transform/scale between the spawn box and Bounds.
+    Bounds->ConditionalUpdateComponentToWorld();
+    SpawnParticlesBounds->ConditionalUpdateComponentToWorld();
+    const FMatrix SpawnToLocal = SpawnParticlesBounds->GetComponentTransform().ToMatrixWithScale()
+        * Bounds->GetComponentTransform().ToInverseMatrixWithScale();
+    const FVector SpawnExtent = SpawnParticlesBounds->GetUnscaledBoxExtent();
+    const FIntVector Count(FMath::Max(NumParticlesX, 1), FMath::Max(NumParticlesY, 1), FMath::Max(NumParticlesZ, 1));
+    const FVector Spacing = (SpawnExtent * 2.0) / FVector(Count.X, Count.Y, Count.Z);
+    const FVector Jitter = Spacing * 0.1;
 
-	const FTransform BoxTransform = SpawnParticlesBounds->GetComponentTransform().GetRelativeTransform(Bounds->GetComponentTransform());
-    
-	FVector SpawnMin = -Extent + SpawnParticlesBounds->GetRelativeLocation();
-    FVector ScaledParticleSize = FVector(ParticleSize)/Bounds->GetComponentScale();
     for (int x = 0; x < NumParticlesX; x++)
     {
         for (int y = 0; y < NumParticlesY; y++)
         {
             for (int z = 0; z < NumParticlesZ; z++)
             {
-                FVector LocalPos = SpawnMin + FVector(x * SpacingX + (FMath::FRand() * 2 * SpacingXOffset - SpacingXOffset), 
-                                                      y * SpacingY + (FMath::FRand() * 2 * SpacingYOffset - SpacingYOffset),
-                                                      z * SpacingZ + (FMath::FRand() * 2 * SpacingZOffset - SpacingZOffset));
-				FVector BoundsPos = BoxTransform.TransformPosition(LocalPos);
-                Particles.Add(FParticle{BoundsPos});
-                MeshPositions.Add(BoundsPos);
-                int CurrentNumParticles = Particles.Num();
-                if (CurrentNumParticles > PreviousNumParticles) {
-                    FTransform InstanceTransform(FRotator::ZeroRotator, BoundsPos, ScaledParticleSize);
-                    ParticleMesh->AddInstance(InstanceTransform);
-                }
+                const FVector Cell(x + 0.5, y + 0.5, z + 0.5);
+                const FVector RandomOffset(FMath::FRandRange(-Jitter.X, Jitter.X), FMath::FRandRange(-Jitter.Y, Jitter.Y), FMath::FRandRange(-Jitter.Z, Jitter.Z));
+                const FVector SpawnPos = -SpawnExtent + Cell * Spacing + RandomOffset;
+                // Keep particles inside the simulation box even if the spawn box pokes out of it.
+                const FVector LocalPos = FVector(SpawnToLocal.TransformPosition(SpawnPos)).BoundToBox(LocalMin, LocalMax);
+                Particles.Add(FParticle{LocalPos});
             }
         }
     }
@@ -144,22 +140,29 @@ void UFluidBoundingVolumeComponent::InitializeParticles()
     if (!Simulation) {
 	    Simulation = MakeUnique<FFluidSimulationSystem>();
     }
-    Extent = Bounds->GetScaledBoxExtent();
-    GEngine->AddOnScreenDebugMessage(3, 5.f, FColor::Green, (FString::Printf(TEXT("Bounds extent CPU (unscaled): %f"), Extent.X)));
-    FVector LocalMin = -Extent;
-	FVector LocalMax = Extent;
 	Simulation->InitializeParticles(Particles, LocalMin, LocalMax);
+
+    // Debug spheres are only built for the CPU solver (thousands of instances are slow to create in the editor).
+    if (RunCPU)
+    {
+        UpdateInstances();
+    }
+    else if (ParticleMesh)
+    {
+        ParticleMesh->ClearInstances();
+    }
 }
 
 void UFluidBoundingVolumeComponent::UpdateVolumeBounds() {
     if (!Simulation) Simulation = MakeUnique<FFluidSimulationSystem>();
 
+    // BoxExtents is the unscaled extent of the simulation box; the actor scale is applied on top visually.
+    Bounds->SetBoxExtent(BoxExtents, false);
     SpawnParticlesBounds->SetRelativeLocation(SpawnBoxOffset);
     SpawnParticlesBounds->SetBoxExtent(SpawnBoxExtents, false);
-    FVector Extent = Bounds->GetScaledBoxExtent();
 
-    FVector LocalMin = -Extent;
-	FVector LocalMax = Extent;
+    FVector LocalMax = Bounds->GetUnscaledBoxExtent();
+    FVector LocalMin = -LocalMax;
     Simulation->SetVolumeBounds(LocalMin, LocalMax);
 }
 
@@ -167,15 +170,13 @@ void UFluidBoundingVolumeComponent::UpdateVolumeBounds() {
 void UFluidBoundingVolumeComponent::BeginPlay()
 {
 	Super::BeginPlay();
-    //GEngine->AddOnScreenDebugMessage(-1, 5.f, FColor::Red, (FString::Printf(TEXT("Begin play"))));
 
     if (!IsInitialized) {
         IsInitialized = true;
         InitializeParticles();
-        UpdateInstances(true);
         UpdateMaterials();
     }
-    
+
     if (Simulation){
         Simulation->ApplySettings(Settings);
     }
@@ -187,31 +188,24 @@ void UFluidBoundingVolumeComponent::TickComponent(float DeltaTime, ELevelTick Ti
 {
     Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
 	TotalTime += DeltaTime;
-	
-    if (RunCPU)
-    {
-        if (FrameCount > SetPositionsCount) FrameCount = 0;
 
+    if (RunCPU && Simulation)
+    {
         if (TotalTime >= FixedTimeStep)
         {
             GetExternalForce();
-            Simulation->StepSimulation(FixedTimeStep, *Bounds);
+            Simulation->StepSimulation(FixedTimeStep, Bounds->GetComponentQuat());
             CollisionsCheck();
             Particles = Simulation->GetParticles();
             TotalTime = 0.0f;
-            UpdateInstances(false);
+            UpdateInstances();
             UpdateMaterials();
-            FrameCount++;
         }
-        //FVector Extent = Bounds->GetUnscaledBoxExtent();
     }
 }
 
 void UFluidBoundingVolumeComponent::PostLoad() {
     Super::PostLoad();
-    //GEngine->AddOnScreenDebugMessage(-1, 5.f, FColor::Red, (FString::Printf(TEXT("Post load"))));  
-
-    //UpdateVolumeBounds();
 
     if (!Simulation) {
 	    Simulation = MakeUnique<FFluidSimulationSystem>();
@@ -219,51 +213,55 @@ void UFluidBoundingVolumeComponent::PostLoad() {
     Simulation->ApplySettings(Settings);
 }
 
-void UFluidBoundingVolumeComponent::UpdateMaterials()
+FTransform UFluidBoundingVolumeComponent::GetInstanceWorldTransform(const FVector& LocalPosition) const
 {
-    if (!DefaultSphereMesh || Particles.Num() == 0) return;
-    FTransform WorldTransfom = Bounds->GetComponentTransform();
-    for (int32 i = 0; i < Particles.Num(); i++) {
-        const FParticle& particle = Particles[i];
-        FVector posOffset = WorldTransfom.TransformVectorNoScale(particle.Position - MeshPositions[i]);
-
-        FLinearColor Color = VelocityToColor(particle.Velocity.Length());
-
-        ParticleMesh->SetCustomDataValue(i, 0, Color.R, true);
-        ParticleMesh->SetCustomDataValue(i, 1, Color.G, true);
-        ParticleMesh->SetCustomDataValue(i, 2, Color.B, true);
-        ParticleMesh->SetCustomDataValue(i, 3, posOffset.X, true);
-        ParticleMesh->SetCustomDataValue(i, 4, posOffset.Y, true);
-        ParticleMesh->SetCustomDataValue(i, 5, posOffset.Z, true);
-    }
+    // ParticleSize is the sphere mesh scale (mesh radius 50, so 0.02 = radius 1 local unit). Compose with the full Bounds transform (location, rotation, scale), so the
+    // spheres follow the box for any actor transform; the instance is then stored in world space.
+    const FTransform LocalInstance(FQuat::Identity, LocalPosition, FVector(ParticleSize));
+    return LocalInstance * Bounds->GetComponentTransform();
 }
 
-void UFluidBoundingVolumeComponent::UpdateInstances(const bool AllInstances) {
-    if (!DefaultSphereMesh || Particles.Num() == 0) return;
-    int32 startIndex = 0;
-    int32 endIndex = Particles.Num();
-    if (!AllInstances) {
-        int numParticlesToUpdate = FMath::CeilToInt(static_cast<float>(Particles.Num()) / SetPositionsCount);
-        startIndex = FrameCount * numParticlesToUpdate;
-        endIndex = startIndex + numParticlesToUpdate;
+void UFluidBoundingVolumeComponent::UpdateMaterials()
+{
+    if (!DefaultSphereMesh || !ParticleMesh || Particles.Num() == 0) return;
+    if (ParticleMesh->GetInstanceCount() != Particles.Num()) return;
+
+    // Custom data: 0-2 = colour, 3-5 = world position offset. Instance transforms are now updated every step
+    // (UpdateInstances), so the offset is always zero; it is still written so M_ParticleColor gets a defined value.
+    TArray<float> CustomData;
+    CustomData.SetNumZeroed(6);
+    for (int32 i = 0; i < Particles.Num(); i++) {
+        const FLinearColor Color = VelocityToColor(Particles[i].Velocity.Length());
+        CustomData[0] = Color.R;
+        CustomData[1] = Color.G;
+        CustomData[2] = Color.B;
+        ParticleMesh->SetCustomData(i, CustomData, false);
     }
-
-    FVector ScaledParticleSize = FVector(ParticleSize)/Bounds->GetComponentScale();
-    for (int32 i = startIndex; i < endIndex; i++) {
-        if (i >= Particles.Num()) break;
-        const FParticle& particle = Particles[i];
-        MeshPositions[i] = particle.Position;
-        FTransform InstanceTransform(
-            FRotator::ZeroRotator,
-            particle.Position,
-            ScaledParticleSize
-        );
-
-        ParticleMesh->UpdateInstanceTransform(i, InstanceTransform, false, true);
-    }
-
-    // Apply all pending transform updates in one go
     ParticleMesh->MarkRenderStateDirty();
+}
+
+void UFluidBoundingVolumeComponent::UpdateInstances() {
+    if (!DefaultSphereMesh || !ParticleMesh || !Bounds) return;
+
+    // During OnRegister the child components may not have their world transform yet.
+    Bounds->ConditionalUpdateComponentToWorld();
+    ParticleMesh->ConditionalUpdateComponentToWorld();
+
+    TArray<FTransform> Transforms;
+    Transforms.Reserve(Particles.Num());
+    for (const FParticle& Particle : Particles) {
+        Transforms.Add(GetInstanceWorldTransform(Particle.Position));
+    }
+
+    if (ParticleMesh->GetInstanceCount() != Particles.Num())
+    {
+        ParticleMesh->ClearInstances();
+        ParticleMesh->AddInstances(Transforms, false, true /*bWorldSpace*/, false /*bUpdateNavigation*/);
+    }
+    else if (Transforms.Num() > 0)
+    {
+        ParticleMesh->BatchUpdateInstancesTransforms(0, Transforms, true /*bWorldSpace*/, true /*bMarkRenderStateDirty*/, true /*bTeleport*/);
+    }
 }
 
 FLinearColor UFluidBoundingVolumeComponent::VelocityToColor(const float& Speed) {
@@ -286,14 +284,24 @@ FLinearColor UFluidBoundingVolumeComponent::VelocityToColor(const float& Speed) 
 }
 
 #if WITH_EDITOR
-void UFluidBoundingVolumeComponent::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) {
+void UFluidBoundingVolumeComponent::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent)
+{
     Super::PostEditChangeProperty(PropertyChangedEvent);
-    //GEngine->AddOnScreenDebugMessage(-1, 5.f, FColor::Red, (FString::Printf(TEXT("Post edit change property"))));    
-    //if (Simulation) {
-    //    Simulation->ApplySettings(Settings);
-    //}
+
+    const FName PropertyName = PropertyChangedEvent.GetPropertyName();
+    if (PropertyName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, NumParticlesX) ||
+        PropertyName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, NumParticlesY) ||
+        PropertyName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, NumParticlesZ))
+    {
+        //InitializeParticles();
+        //UpdateInstances();
+        //UpdateMaterials();
+    }
+    // Update simulation only when values are changed in editor
+    //Simulation->ApplySettings(Settings);
 }
 #endif
+
 
 uint32 UFluidBoundingVolumeComponent::GetNumParticles()
 {
@@ -301,17 +309,17 @@ uint32 UFluidBoundingVolumeComponent::GetNumParticles()
 }
 
 TArray<FVector> UFluidBoundingVolumeComponent::GetVolumeBounds() {
-    FVector Extent = Bounds->GetScaledBoxExtent();
-
-    FVector LocalMin = -Extent;
-	FVector LocalMax = Extent;
-    TArray<FVector> bounds = {LocalMin, LocalMax};
+    const FVector LocalMax = Bounds->GetUnscaledBoxExtent();
+    TArray<FVector> bounds = {-LocalMax, LocalMax};
     return bounds;
 }
 
 void UFluidBoundingVolumeComponent::GetExternalForce() {
     UWorld* World = GetWorld();
-    if (!World) return;
+    if (!World || !Simulation) return;
+
+    const FTransform& BoundsTransform = Bounds->GetComponentTransform();
+    const double MaxScale = FMath::Max(BoundsTransform.GetScale3D().GetAbsMax(), UE_KINDA_SMALL_NUMBER);
 
     for (TObjectIterator<UExternalForceComponent> It; It; ++It)
     {
@@ -319,57 +327,86 @@ void UFluidBoundingVolumeComponent::GetExternalForce() {
         if (!ForceComp || !ForceComp->GetWorld() || ForceComp->GetWorld() != World)
             continue;
 
-        FVector WorldPos = ForceComp->GetComponentLocation();
-        FVector LocalPos = GetComponentTransform().InverseTransformPosition(WorldPos);
-        Simulation->ApplyExternalForce(LocalPos, ForceComp->ForceAmplifier, ForceComp->Radius);
+        // Force object lives in the world: bring its position and radius into the unscaled local space.
+        const FVector LocalPos = BoundsTransform.InverseTransformPosition(ForceComp->GetComponentLocation());
+        Simulation->ApplyExternalForce(LocalPos, ForceComp->ForceAmplifier, ForceComp->Radius / MaxScale);
     }
 }
 
 void UFluidBoundingVolumeComponent::CollisionsCheck() {
-    TArray<FOverlapResult> Overlaps = GetCollisionOverlaps();
+    if (!Simulation) return;
+    Simulation->ResolveColliders(GetLocalColliders());
+}
 
-    for (auto& Overlap : Overlaps)
+TArray<FFluidCollider> UFluidBoundingVolumeComponent::GetLocalColliders()
+{
+    TArray<FFluidCollider> Colliders;
+    if (!Bounds || !GetWorld()) return Colliders;
+
+    const FTransform& BoundsTransform = Bounds->GetComponentTransform();
+    if (BoundsTransform.GetScale3D().GetAbsMin() < UE_KINDA_SMALL_NUMBER) return Colliders;
+    // World -> unscaled local simulation space (exact for non-uniform scale + rotation).
+    const FMatrix WorldToLocal = BoundsTransform.ToInverseMatrixWithScale();
+
+    for (const FOverlapResult& Overlap : GetCollisionOverlaps())
     {
         UPrimitiveComponent* Comp = Overlap.GetComponent();
         if (!Comp) continue;
-        FVector LocalPos = GetComponentTransform().InverseTransformPosition(Comp->GetComponentLocation());
 
-        if (UBoxComponent* Box = Cast<UBoxComponent>(Comp)) {
-            Simulation->BoxCollision(*Box, *Bounds, LocalPos, GetWorld());
+        FFluidCollider Collider;
+        FMatrix ShapeToWorld;
+        if (UBoxComponent* Box = Cast<UBoxComponent>(Comp))
+        {
+            if (Box->GetComponentScale().GetAbsMin() < UE_KINDA_SMALL_NUMBER) continue;
+            Collider.Shape = EFluidColliderShape::Box;
+            ShapeToWorld = Box->GetComponentTransform().ToMatrixWithScale();
+            Collider.Extent = FVector3f(Box->GetUnscaledBoxExtent());
         }
-        else if (USphereComponent* Sphere = Cast<USphereComponent>(Comp)) {
-            Simulation->SphereCollision(*Sphere, *Bounds, LocalPos, GetWorld());
+        else if (USphereComponent* Sphere = Cast<USphereComponent>(Comp))
+        {
+            // Physics spheres are uniformly scaled (min axis scale), so build a unit sphere frame in world space.
+            const float Radius = Sphere->GetScaledSphereRadius();
+            if (Radius < UE_KINDA_SMALL_NUMBER) continue;
+            Collider.Shape = EFluidColliderShape::Sphere;
+            ShapeToWorld = FTransform(FQuat::Identity, Sphere->GetComponentLocation(), FVector(Radius)).ToMatrixWithScale();
         }
-        else if (UCapsuleComponent* Capsule = Cast<UCapsuleComponent>(Comp)) {
-            Simulation->CapsuleCollision(*Capsule, *Bounds, LocalPos, GetWorld());
+        else if (UCapsuleComponent* Capsule = Cast<UCapsuleComponent>(Comp))
+        {
+            // Capsule frame scaled by its world radius: radius 1, axis = local Z.
+            const float Radius = Capsule->GetScaledCapsuleRadius();
+            if (Radius < UE_KINDA_SMALL_NUMBER) continue;
+            Collider.Shape = EFluidColliderShape::Capsule;
+            ShapeToWorld = FTransform(Capsule->GetComponentQuat(), Capsule->GetComponentLocation(), FVector(Radius)).ToMatrixWithScale();
+            Collider.Extent = FVector3f(Capsule->GetScaledCapsuleHalfHeight_WithoutHemisphere() / Radius, 0.f, 0.f);
         }
-        else {
-            UStaticMeshComponent* MeshComp = Cast<UStaticMeshComponent>(Comp);
-            GEngine->AddOnScreenDebugMessage(3, 5.f, FColor::Yellow, (FString::Printf(TEXT("RIP: Static mesh detected"))));
-            if (MeshComp && MeshComp->GetBodyInstance())
-            {
-                FBodyInstance* Body = MeshComp->GetBodyInstance();
-                // To be implemented (complex shapes)
-            }
+        else
+        {
+            // Complex shapes (static meshes) are not supported yet.
+            continue;
         }
+
+        const FMatrix ShapeToLocal = ShapeToWorld * WorldToLocal;
+        Collider.ShapeToLocal = FMatrix44f(ShapeToLocal);
+        Collider.LocalToShape = FMatrix44f(ShapeToLocal.Inverse());
+        Colliders.Add(Collider);
     }
+    return Colliders;
 }
 
 TArray<FOverlapResult> UFluidBoundingVolumeComponent::GetCollisionOverlaps() {
     TArray<FOverlapResult> Overlaps;
+    UWorld* World = GetWorld();
+    if (!World || !Bounds) return Overlaps;
+
     FCollisionQueryParams Params;
     Params.AddIgnoredComponent(Bounds.Get());
 
-    FVector Center = Bounds->GetComponentLocation();
-    FVector Extent = Bounds->GetScaledBoxExtent();
-    FQuat Rotation = Bounds->GetComponentQuat();
-
-    GetWorld()->OverlapMultiByChannel(
+    World->OverlapMultiByChannel(
         Overlaps,
-        Center,
-        Rotation,
+        Bounds->GetComponentLocation(),
+        Bounds->GetComponentQuat(),
         ECC_PhysicsBody,
-        FCollisionShape::MakeBox(Extent),
+        FCollisionShape::MakeBox(Bounds->GetScaledBoxExtent().GetAbs()),
         Params
     );
     return Overlaps;

@@ -164,10 +164,13 @@ void FFluidExtention::ReleaseBufferComponents(UFluidBoundingVolumeComponent* Flu
 
 void FFluidExtention::GenerateBufferComponents(UFluidBoundingVolumeComponent* FluidComp)
 {
-    const uint32 NumParticles = FluidComp->GetNumParticles();
-    if(NumParticles > 5000 || NumParticles == 0)     
+    // The GPU buffers are filled from the particles the volume generated, so check that count.
+    const int32 NumParticles = FluidComp->Simulation ? FluidComp->Simulation->GetParticles().Num() : 0;
+    if(NumParticles > UFluidBoundingVolumeComponent::MaxGPUParticles || NumParticles <= 0)
     {
-        UE_LOG(LogTemp, Warning, TEXT("Atlas: Illegal NumParticles: %d"), NumParticles);
+        UE_LOG(LogTemp, Warning, TEXT("Atlas: Illegal NumParticles: %d (allowed 1 - %d)"), NumParticles, UFluidBoundingVolumeComponent::MaxGPUParticles);
+        // Do not retry every frame.
+        FluidComp->State = EAtlasVolumeState::EMPTY;
         return;
     }
 
