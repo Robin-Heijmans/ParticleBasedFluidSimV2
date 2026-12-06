@@ -84,8 +84,6 @@ BEGIN_SHADER_PARAMETER_STRUCT(FFluidMathParams, )
     SHADER_PARAMETER(FMatrix44f, OtherLocalTransform)
     SHADER_PARAMETER(FMatrix44f, OtherLocalTransformInverse)
     SHADER_PARAMETER(FVector3f, OtherLocalExtent)
-    SHADER_PARAMETER(FVector3f, LocalScale)
-    SHADER_PARAMETER(FVector3f, LocalCenter)
 
 END_SHADER_PARAMETER_STRUCT()
 

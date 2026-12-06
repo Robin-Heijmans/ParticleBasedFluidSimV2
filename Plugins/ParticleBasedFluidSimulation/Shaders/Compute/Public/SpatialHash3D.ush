@@ -33,12 +33,13 @@ static const uint HashKey1 = 467;
 static const uint HashKey2 = 1997;
 static const uint HashKey3 = 57847;
 
-uint3 PositionToCellCoords(float3 position, float radius) {
+int3 PositionToCellCoords(float3 position, float radius) {
     return (int3)floor(position/radius);
 }
 
 uint HashCell(int3 cellCoords) {
-    return cellCoords.x * HashKey1 + cellCoords.y * HashKey2 + cellCoords.z * HashKey3;
+    // wrapping uint arithmetic, same as FFluidSimulationSystem::HashCell
+    return (uint)cellCoords.x * HashKey1 + (uint)cellCoords.y * HashKey2 + (uint)cellCoords.z * HashKey3;
 }
 
 uint GetKeyFromHash(uint hash, uint tableSize) {

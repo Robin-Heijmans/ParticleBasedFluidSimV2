@@ -33,8 +33,30 @@ void UParticleBuffers::Initialize(UFluidBoundingVolumeComponent* Volume)
 {
     ParentVolume = Volume;
 
+    // Copy everything the simulation buffers need on the game thread; the render command below must not read
+    // the simulation's particle array. Positions/velocities are in the unscaled local space of Bounds.
+    TArray<FVector3f> InitialPositions;
+    TArray<FVector3f> InitialVelocities;
+    if (Volume && Volume->Simulation)
+    {
+        const TArray<FParticle>& SimParticles = Volume->Simulation->GetParticles();
+        InitialPositions.Reserve(SimParticles.Num());
+        InitialVelocities.Reserve(SimParticles.Num());
+        for (const FParticle& Particle : SimParticles)
+        {
+            InitialPositions.Add(FVector3f(Particle.Position));
+            InitialVelocities.Add(FVector3f(Particle.Velocity));
+        }
+    }
+    if (InitialPositions.IsEmpty())
+    {
+        UE_LOG(LogTemp, Warning, TEXT("Atlas: No particles to upload, GPU buffers not created"));
+        return;
+    }
+    const FVector3f LocalExtent = FVector3f(Volume->Bounds->GetUnscaledBoxExtent());
+
     ENQUEUE_RENDER_COMMAND(ParticleBufferInit)(
-    [this](FRHICommandListImmediate& RHICmdList) {
+    [this, InitialPositions = MoveTemp(InitialPositions), InitialVelocities = MoveTemp(InitialVelocities), LocalExtent](FRHICommandListImmediate& RHICmdList) {
         FRDGBuilder GraphBuilder(RHICmdList);
 
         // Creating Density Map
@@ -49,7 +71,8 @@ void UParticleBuffers::Initialize(UFluidBoundingVolumeComponent* Volume)
 
         // Create External Particle Buffers | make them persistent :3
         
-        SimulationSettings.NumParticles = ParentVolume->GetNumParticles();
+        // Size from the uploaded particles (not NumParticlesX*Y*Z, which can change after the particles were made).
+        SimulationSettings.NumParticles = InitialPositions.Num();
         FRDGBufferDesc PositionsDesc            = FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector3f),       SimulationSettings.NumParticles);
         FRDGBufferDesc PredictedPositionsDesc   = FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector3f),       SimulationSettings.NumParticles);
         FRDGBufferDesc VelocitiesDesc           = FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector3f),       SimulationSettings.NumParticles);
@@ -78,28 +101,17 @@ void UParticleBuffers::Initialize(UFluidBoundingVolumeComponent* Volume)
         SpatialIndicesRef       = GraphBuilder.RegisterExternalBuffer(SpatialIndices    ,   TEXT("Atlas SpatialIndices " + (buffer_count)));
         SpatialOffsetsRef       = GraphBuilder.RegisterExternalBuffer(SpatialOffsets    ,   TEXT("Atlas SpatialOffsets " + (buffer_count)));
         
-        // Particle Buffer Parameters
-        TArray<FVector3f> _positions;
-        TArray<FVector3f> _preditctedpositions;
-        TArray<FVector3f> _velocities;
+        // Upload Initial Values (QueueBufferUpload copies the data by default)
         TArray<float> _densities;
         TArray<FUintVector3> _spatialindicies;
         TArray<uint32> _spatialoffsets;
+        _densities.SetNumZeroed(SimulationSettings.NumParticles);
+        _spatialindicies.Init(FUintVector3(uint32(-1)), SimulationSettings.NumParticles);
+        _spatialoffsets.Init(uint32(-1), SimulationSettings.NumParticles);
 
-        // Upload Initial Vlaues
-        for (const FParticle& Particle : ParentVolume->Simulation->GetParticles())
-        {
-            _positions.Add(FVector3f(Particle.Position));
-            _preditctedpositions.Add(FVector3f(Particle.PredictedPosition));
-            _velocities.Add(FVector3f(Particle.Velocity));
-            _densities.Add(Particle.Density);
-            _spatialindicies.Add(FUintVector3(-1));
-            _spatialoffsets.Add(uint32(-1));
-        }
-    
-        GraphBuilder.QueueBufferUpload(PositionsRef, _positions.GetData(), _positions.NumBytes());
-        GraphBuilder.QueueBufferUpload(PredictedPositionsRef,_positions.GetData(), _positions.NumBytes());
-        GraphBuilder.QueueBufferUpload(VelocitiesRef,_velocities.GetData(), _velocities.NumBytes());
+        GraphBuilder.QueueBufferUpload(PositionsRef, InitialPositions.GetData(), InitialPositions.NumBytes());
+        GraphBuilder.QueueBufferUpload(PredictedPositionsRef, InitialPositions.GetData(), InitialPositions.NumBytes());
+        GraphBuilder.QueueBufferUpload(VelocitiesRef, InitialVelocities.GetData(), InitialVelocities.NumBytes());
         GraphBuilder.QueueBufferUpload(DensitiesRef,_densities.GetData(), _densities.NumBytes());
         GraphBuilder.QueueBufferUpload(SpatialIndicesRef,_spatialindicies.GetData(), _spatialindicies.NumBytes());
         GraphBuilder.QueueBufferUpload(SpatialOffsetsRef,_spatialoffsets.GetData(), _spatialoffsets.NumBytes());
@@ -109,11 +121,11 @@ void UParticleBuffers::Initialize(UFluidBoundingVolumeComponent* Volume)
         FFluidVolumeLocal FluidVolumeLocal;
         FFluidVolume FluidVolume;
         
-        FVector Extent = ParentVolume->Bounds->GetScaledBoxExtent();
 	    FVector WorldScale = ParentVolume->GetOwner()->GetActorScale();
 
-        FluidVolumeLocal.MinBounds = FVector3f(-Extent);
-        FluidVolumeLocal.MaxBounds = FVector3f(Extent);
+        // Simulation box in the unscaled local space of Bounds (copied on the game thread above).
+        FluidVolumeLocal.MinBounds = -LocalExtent;
+        FluidVolumeLocal.MaxBounds = LocalExtent;
         UE_LOG(LogTemp, Warning, TEXT("LocalMin: %s"), *FluidVolumeLocal.MinBounds.ToString());
         UE_LOG(LogTemp, Warning, TEXT("LocalMax: %s"), *FluidVolumeLocal.MaxBounds.ToString());
         UE_LOG(LogTemp, Warning, TEXT("OwnerScale: %s"), *WorldScale.ToString());
@@ -252,6 +264,11 @@ void UParticleBuffers::DispatchFluidMath(FRDGBuilder& GraphBuilder, FGlobalShade
     FluidMath.ViscosityStrength     = SimulationSettings.ViscosityStrength;
     FluidMath.FluidBounds           = UBFluidBounds;
 
+    // Render-only frame (no fixed step due): keep the particle state as is. Running the passes with DeltaTime 0
+    // would still bounce/damp the velocity of particles touching walls or colliders every frame.
+    // The spatial lookup from the last step stays valid for RenderPrep.
+    if (SimulationSettings.DeltaTime <= 0.f) return;
+
     FluidMathDispatch::ExternalForces(GraphBuilder, GlobalShaderMap, FluidMath);
     FluidMathDispatch::UpdateSpatialLookup(GraphBuilder, GlobalShaderMap, FluidMath);
     FluidMathDispatch::SortAndCalculateOffsets(GraphBuilder, GlobalShaderMap, FluidMath);
@@ -264,55 +281,28 @@ void UParticleBuffers::DispatchFluidMath(FRDGBuilder& GraphBuilder, FGlobalShade
 
 void UParticleBuffers::DispatchPOCollisionResolution(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams& FluidMath) {
     if(!ParentVolume) return;
-    
-    TArray<FOverlapResult> Overlaps = ParentVolume->GetCollisionOverlaps();
 
-    for (auto& Overlap : Overlaps)
+    // Colliders already transformed into the unscaled local simulation space (same data the CPU solver uses).
+    // TODO(B-022): gather these on the game thread and pass them in via the settings copy.
+    const TArray<FFluidCollider> Colliders = ParentVolume->GetLocalColliders();
+
+    for (const FFluidCollider& Collider : Colliders)
     {
-        UPrimitiveComponent* Comp = Overlap.GetComponent();
-        if (!Comp) continue;
-        FVector LocalPos = GetComponentTransform().InverseTransformPosition(Comp->GetComponentLocation());
+        FluidMath.OtherLocalTransform = Collider.ShapeToLocal;
+        FluidMath.OtherLocalTransformInverse = Collider.LocalToShape;
+        FluidMath.OtherLocalExtent = Collider.Extent;
 
-        if (UBoxComponent* Box = Cast<UBoxComponent>(Comp)) {
-            FluidMath.OtherLocalTransform = static_cast<FMatrix44f>(Box->GetComponentTransform().GetRelativeTransform(ParentVolume->Bounds->GetComponentTransform()).ToMatrixWithScale());
-            FluidMath.OtherLocalTransformInverse = static_cast<FMatrix44f>(FluidMath.OtherLocalTransform.Inverse());
-            FluidMath.OtherLocalExtent = static_cast<FVector3f>(Box->GetUnscaledBoxExtent());
-            FluidMath.LocalScale = static_cast<FVector3f>(Box->GetComponentScale() / ParentVolume->Bounds->GetComponentScale());
-            
+        switch (Collider.Shape)
+        {
+        case EFluidColliderShape::Box:
             FluidMathDispatch::ResolveBoxCollision(GraphBuilder, GlobalShaderMap, FluidMath);
-        }
-        else if (USphereComponent* Sphere = Cast<USphereComponent>(Comp)) {
-            FTransform OtherLocalTransform = Sphere->GetComponentTransform().GetRelativeTransform(ParentVolume->Bounds->GetComponentTransform());
-            
-            FluidMath.OtherLocalTransform = static_cast<FMatrix44f>(OtherLocalTransform.ToMatrixWithScale().Inverse().GetTransposed());
-            FluidMath.OtherLocalTransformInverse = static_cast<FMatrix44f>(OtherLocalTransform.ToMatrixWithScale().Inverse());
-            FluidMath.OtherLocalExtent = static_cast<FVector3f>(Sphere->GetUnscaledSphereRadius());
-            FluidMath.LocalScale = static_cast<FVector3f>(Sphere->GetUnscaledSphereRadius() * (Sphere->GetComponentScale() / ParentVolume->Bounds->GetComponentScale()));
-
+            break;
+        case EFluidColliderShape::Sphere:
             FluidMathDispatch::ResolveSphereCollision(GraphBuilder, GlobalShaderMap, FluidMath);
-        }
-        else if (UCapsuleComponent* Capsule = Cast<UCapsuleComponent>(Comp)) {
-            FVector LocalScale = Capsule->GetComponentScale() / ParentVolume->Bounds->GetComponentScale();
-            float SphereRadius = Capsule->GetUnscaledCapsuleRadius() * (LocalScale.X + LocalScale.Y) * 0.5f;
-            FVector LocalCenter = ParentVolume->Bounds->GetComponentTransform().Inverse().TransformPosition(Capsule->GetComponentLocation());
-            FVector UpCapsule = Capsule->GetUpVector();
-            float HalfHeight = Capsule->GetUnscaledCapsuleHalfHeight() * LocalScale.Z;
-            float HalfHeightCylinder = HalfHeight - SphereRadius;
-
-            FluidMath.OtherLocalExtent = static_cast<FVector3f>(UpCapsule * HalfHeightCylinder);
-            FluidMath.LocalScale = FVector3f(SphereRadius);
-            FluidMath.LocalCenter = static_cast<FVector3f>(LocalCenter);
-
+            break;
+        case EFluidColliderShape::Capsule:
             FluidMathDispatch::ResolveCapsuleCollision(GraphBuilder, GlobalShaderMap, FluidMath);
-        }
-        else {
-            UStaticMeshComponent* MeshComp = Cast<UStaticMeshComponent>(Comp);
-            GEngine->AddOnScreenDebugMessage(3, 5.f, FColor::Yellow, (FString::Printf(TEXT("RIP: Static mesh detected"))));
-            if (MeshComp && MeshComp->GetBodyInstance())
-            {
-                FBodyInstance* Body = MeshComp->GetBodyInstance();
-                // To be implemented (complex shapes)
-            }
+            break;
         }
     }
 }
