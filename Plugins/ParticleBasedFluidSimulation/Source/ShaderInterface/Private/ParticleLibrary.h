@@ -10,6 +10,7 @@
 #include "Components/SceneComponent.h"
 
 #include "Shaders.h"
+#include "FluidGPUSettings.h"
 #include "ParticleLibrary.generated.h"
 
 
@@ -31,19 +32,28 @@ public:
 	void DispatchPOCollisionResolution(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams& FluidMath);
 	void DispatchFluidRender(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FRDGTexture* SceneColor, const FSceneView& InView);
 
-	struct FSimulationSettings
-	{
-    	float CollisionDampening = 0.6f;
-    	float DeltaTime = 1.f/60.f;
-    	FVector Gravity = FVector(0, 0, -98.1f);
-    	float PressureAmplifier = 100.f;
-    	float SmoothingRadius = 3.f;
-    	float TargetDensity = 5.f;
-    	float ViscosityStrength = 1.f;
-    	uint32 NumParticles = 0;
-	} SimulationSettings;
+	// Game thread: queue a copy of the volume's settings for the render thread (built by
+	// UFluidBoundingVolumeComponent::MakeGPUSettings). Called every frame by FFluidExtention.
+	void SetGPUSettings_GameThread(FFluidGPUSettings InSettings);
+
+	// Render thread: true when DispatchFluidMath has to run this frame (a simulation step is due, or the
+	// spatial lookup is missing / was built with a different smoothing radius and the density map needs it).
+	bool NeedsSimulationDispatch() const;
+	// Render thread: call after DispatchFluidMath, so further views in the same frame don't step again.
+	void OnSimulationDispatched();
+
+	// Render-thread copy of the volume settings. Only read/written on the render thread.
+	FFluidGPUSettings GPUSettings;
 	bool bInitialized = false;
 private:
+	// Render thread: (re)create the uniform buffers from GPUSettings.
+	void UpdateUniformBuffers(EUniformBufferUsage Usage);
+
+	// Particle count the buffers were allocated with. Settings pushed later cannot change it.
+	uint32 NumAllocatedParticles = 0;
+	// Smoothing radius the current spatial lookup was built with (< 0: no lookup yet).
+	float LookupSmoothingRadius = -1.f;
+
 
 	// Persistent through frames
 	TRefCountPtr<FRDGPooledBuffer> Positions;
@@ -69,10 +79,6 @@ private:
 	FRDGBufferRef SpatialIndicesRef = nullptr;
 	FRDGBufferRef SpatialOffsetsRef = nullptr;
 	
-	class UFluidBoundingVolumeComponent* ParentVolume;
-	
-    FFluidEnvironment FluidEnvironment;
-    FFluidVolumeLocal FluidVolumeLocal;
-    FFluidVolume FluidVolume;
-	FVector3f WorldGravity;
+	// Only used by the initial particle upload and collision queries (B-022 moves those to the game thread).
+	class UFluidBoundingVolumeComponent* ParentVolume = nullptr;
 };

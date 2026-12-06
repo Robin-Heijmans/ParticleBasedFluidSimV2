@@ -51,14 +51,26 @@ void FFluidExtention::BeginRenderViewFamily(FSceneViewFamily& InViewFamily)
     UWorld* World = InViewFamily.Scene->GetWorld(); 
     if(World == nullptr) return;
 
-    // Advance simulation
-    if( CVarSimulation.GetValueOnRenderThread() == 1 && 
-        (World->WorldType == EWorldType::Game || World->WorldType == EWorldType::PIE) && 
-        !World->IsPaused()) 
+    // Advance simulation (game thread). Decide once per engine frame and world whether a fixed step
+    // is due, even if several view families render the same world this frame.
+    float StepDeltaTime = 0.f;
+    FSimClock& Clock = SimClocks.FindOrAdd(TObjectKey<UWorld>(World));
+    if (Clock.LastFrame != GFrameCounter)
     {
-        TotalTime += World->GetDeltaSeconds();
+        Clock.LastFrame = GFrameCounter;
+        if( CVarSimulation.GetValueOnGameThread() == 1 &&
+            (World->WorldType == EWorldType::Game || World->WorldType == EWorldType::PIE) &&
+            !World->IsPaused())
+        {
+            Clock.TotalTime += World->GetDeltaSeconds();
+        }
+        if (Clock.TotalTime > FixedTimeStep)
+        {
+            StepDeltaTime = FixedTimeStep;
+            Clock.TotalTime = 0.f;
+        }
     }
-    
+
     for (TActorIterator<AActor> ActorItr(World); ActorItr; ++ActorItr)
     {
         AActor* Actor = *ActorItr;
@@ -86,7 +98,29 @@ void FFluidExtention::BeginRenderViewFamily(FSceneViewFamily& InViewFamily)
             default:
                 break;
             }
+
+            // Push this frame's settings (B-009 contract) to the volume's GPU buffers.
+            // Render-thread code reads only this copy, never the component.
+            if (FluidComp->State == EAtlasVolumeState::SIMULATE)
+            {
+                PushGPUSettings(FluidComp, StepDeltaTime);
+            }
         }
+    }
+}
+
+void FFluidExtention::PushGPUSettings(UFluidBoundingVolumeComponent* FluidComp, float StepDeltaTime)
+{
+    TArray<USceneComponent*> Children;
+    FluidComp->GetChildrenComponents(false, Children);
+    for (USceneComponent* Child : Children)
+    {
+        UParticleBuffers* ParticleBuffers = Cast<UParticleBuffers>(Child);
+        if (!ParticleBuffers || !ParticleBuffers->IsRegistered()) continue;
+
+        FFluidGPUSettings Settings = FluidComp->MakeGPUSettings();
+        Settings.DeltaTime = StepDeltaTime;
+        ParticleBuffers->SetGPUSettings_GameThread(MoveTemp(Settings));
     }
 }
 
@@ -100,24 +134,18 @@ void FFluidExtention::PreRenderView_RenderThread(FRDGBuilder& GraphBuilder, FSce
     {
         if(!ParticleBuffers->bInitialized) continue;
 
-        // Note: Rendering assumes this is called here
-        // NEED call this for ANY dispatch... 
+        // Note: Rendering assumes this is called here (registers buffers and builds this frame's uniform buffers)
+        // NEED call this for ANY dispatch...
         ParticleBuffers->Register(GraphBuilder);
 
-        // Particle Simlation
-        if(TotalTime > FixedTimeStep)
+        // Particle Simulation: only when a fixed step is due (DeltaTime pushed by BeginRenderViewFamily),
+        // or when the density map needs a (re)built spatial lookup (first frame, smoothing radius changed).
+        // Otherwise the persistent buffers from the last step are rendered as they are.
+        if (ParticleBuffers->NeedsSimulationDispatch())
         {
-            ParticleBuffers->SimulationSettings.DeltaTime = FixedTimeStep;
-            TotalTime = 0.f;
+            ParticleBuffers->DispatchFluidMath(GraphBuilder, GlobalShaderMap);
+            ParticleBuffers->OnSimulationDispatched();
         }
-        else
-        {
-            // pause simulation if we're only rendering
-            ParticleBuffers->SimulationSettings.DeltaTime = 0;
-        }
-
-        // Need to dispatch for rendering too...
-        ParticleBuffers->DispatchFluidMath(GraphBuilder, GlobalShaderMap);
     }
 }
 
@@ -181,7 +209,6 @@ void FFluidExtention::GenerateBufferComponents(UFluidBoundingVolumeComponent* Fl
 
     // Allocate Particle Buffer
     NewParticleBuffers->Initialize(FluidComp);
-    NewParticleBuffers->SimulationSettings.DeltaTime = FixedTimeStep;
 
     FluidComp->State = EAtlasVolumeState::SIMULATE;
     
