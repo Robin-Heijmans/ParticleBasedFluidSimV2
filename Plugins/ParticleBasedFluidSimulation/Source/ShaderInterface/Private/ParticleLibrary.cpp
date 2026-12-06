@@ -27,6 +27,7 @@
 #include "Engine/TextureRenderTarget2D.h"
 
 #include "RenderTargetPool.h"
+#include "SceneRendering.h" // FViewInfo (Renderer/Private include path is set in the Build.cs)
 int buffer_count = 0;
 
 void UParticleBuffers::Initialize(UFluidBoundingVolumeComponent* Volume)
@@ -326,7 +327,7 @@ void UParticleBuffers::DispatchPOCollisionResolution(FRDGBuilder& GraphBuilder, 
     }
 }
 
-void UParticleBuffers::DispatchFluidRender(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FRDGTexture* SceneColor, const FSceneView& InView)
+void UParticleBuffers::DispatchFluidRender(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FRDGTexture* SceneColor, FRDGTexture* SceneDepth, const FSceneView& InView)
 {
     if(!bInitialized) return;
 
@@ -370,9 +371,17 @@ void UParticleBuffers::DispatchFluidRender(FRDGBuilder& GraphBuilder, FGlobalSha
     FluidParams.FluidBounds = UBFluidBounds;
     FluidParams.Enviroment = UBFluidEnvironment;
     FluidParams.SceneColor = SceneColor;
+    FluidParams.InputSceneDepth = SceneDepth;
     FluidParams.View = InView.ViewUniformBuffer;
     
     RenderDispatch::Raymarch(GraphBuilder, GlobalShaderMap, FluidParams);
-    AddCopyTexturePass(GraphBuilder, OutputTexture, SceneColor);
+    // Copy back only this view's rect: the raymarch writes only there, and other views (split screen,
+    // several editor viewports sharing the scene textures) must not be overwritten.
+    const FIntRect ViewRect = static_cast<const FViewInfo&>(InView).ViewRect;
+    FRHICopyTextureInfo CopyInfo;
+    CopyInfo.SourcePosition = FIntVector(ViewRect.Min.X, ViewRect.Min.Y, 0);
+    CopyInfo.DestPosition = CopyInfo.SourcePosition;
+    CopyInfo.Size = FIntVector(ViewRect.Width(), ViewRect.Height(), 1);
+    AddCopyTexturePass(GraphBuilder, OutputTexture, SceneColor, CopyInfo);
 
 }

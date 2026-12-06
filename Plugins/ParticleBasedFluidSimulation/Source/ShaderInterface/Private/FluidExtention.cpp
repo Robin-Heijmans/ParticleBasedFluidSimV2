@@ -164,7 +164,8 @@ void FFluidExtention::PrePostProcessPass_RenderThread(FRDGBuilder& GraphBuilder,
         // Note: ParticleBuffers->Register() called in the simulation step already :)
         // Particle Rendering
         FRDGTexture* SceneColor = Inputs.SceneTextures->GetContents()->SceneColorTexture;
-        ParticleBuffers->DispatchFluidRender(GraphBuilder, GlobalShaderMap, SceneColor, InView);
+        FRDGTexture* SceneDepth = Inputs.SceneTextures->GetContents()->SceneDepthTexture;
+        ParticleBuffers->DispatchFluidRender(GraphBuilder, GlobalShaderMap, SceneColor, SceneDepth, InView);
     }
 }
 

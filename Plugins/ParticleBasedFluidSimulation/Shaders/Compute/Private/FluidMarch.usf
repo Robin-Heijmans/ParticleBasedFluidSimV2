@@ -6,24 +6,33 @@
 
 //#define STEP_VISUAL
 //#define NORMAL_VISUAL
-//#define TWO_LEVEL_STEPPING
 #define MARCH_STEP_ADJUSTMENT
 #define DENSITY_STEP_ADJUSTMENT
+
+// ---------
+// Space convention (scale invariant):
+// Particles and the density map live in the UNSCALED local space of the Bounds box,
+// [Bounds.MinBounds, Bounds.MaxBounds]. The camera ray is moved into that local space once (through
+// Environment.CubeWorldToLocal, incl. rotation and scale) and normalised there. Everything below
+// (step sizes, nudges, optical depth = density * DensityMultiplier * local distance, refraction) is in
+// local units, so a scaled volume looks like the same fluid, just bigger.
+// Scene depth is converted to a local distance along the ray, so fluid behind geometry is hidden.
+// ---------
 
 struct FFluidVolume {
     // Volume Data
     float3 BoundsPosition;
     float3 BoundsSize;
-    
+
 };
 
 struct FFluidVolumeLocal {
     // Volume Data
     float3 MinBounds;  // Min Bounds
-    float3 MaxBounds;  // Max Bounds    
+    float3 MaxBounds;  // Max Bounds
 };
 
-struct FFluidEnvironment {    
+struct FFluidEnvironment {
     float4x4 CubeLocalToWorld;
     float4x4 CubeWorldToLocal;
     float3 ExtinctionCoeff;
@@ -41,22 +50,23 @@ ConstantBuffer<FFluidEnvironment> Environment;
 
 RWTexture2D<float3> Target;
 Texture2D<float3> SceneColor;
+Texture2D<float> InputSceneDepth;   // device Z
 
 Texture3D<float> DensityMap;
 uint3 DensityMapSize;
 
-static const float TinyNudge = 0.1;
-static const float volumeValueOffset = 0.01;
+static const float TinyNudge = 0.1;            // local units
+static const float volumeValueOffset = 0.01;   // density threshold for "inside fluid"
+static const float BigDistance = 1e20;
 
-// Optimizations
+// Optimizations: total sample budget per pixel (all refraction segments together).
 static const uint MaxSteps = 1500;
-
-#ifdef TWO_LEVEL_STEPPING
-static const float StepLevel = 4;
-#endif
 
 #ifdef MARCH_STEP_ADJUSTMENT
 static const float MarchStepAdjustment = 0.002;
+// Empty-space step growth is capped at this multiple of the base step, so rays that cross a lot of
+// empty box (grazing angles) cannot skip over the fluid or overshoot it.
+static const float MaxMarchStepGrowth = 4.0;
 #endif
 
 #ifdef DENSITY_STEP_ADJUSTMENT
@@ -65,18 +75,27 @@ static const float DensityStepAdjustment = 0.2;
 
 static const float iorAir = 1.0;
 
-// Space: particles and the density map live in the UNSCALED local space of the Bounds box,
-// [Bounds.MinBounds, Bounds.MaxBounds]. Rays are in world space; Environment.CubeWorldToLocal (Bounds
-// transform incl. rotation and scale) maps them into local space. UE packs matrices row-major and uses
-// row vectors, hence mul(v, M).
+// ---------
+// Space helpers (UE packs matrices row-major and uses row vectors: mul(v, M))
+// ---------
 float3 WorldToLocalPos(float3 WorldPos) { return mul(float4(WorldPos, 1), Environment.CubeWorldToLocal).xyz; }
 float3 WorldToLocalDir(float3 WorldDir) { return mul(float4(WorldDir, 0), Environment.CubeWorldToLocal).xyz; }
 
-const float SampleDensity(const float3 RayPos)
+float3 BoxSize() { return Bounds.MaxBounds - Bounds.MinBounds; }
+
+// Smallest useful step: half a density-map texel (in local units). Smaller steps add cost, not detail,
+// and would exhaust MaxSteps on long rays.
+float MinStep()
 {
-    // Same mapping as RenderPrep.usf: local box -> [0, 1]^3 texture coordinates.
-    float3 posLocal = WorldToLocalPos(RayPos);
-    float3 UVW = (posLocal - Bounds.MinBounds) / (Bounds.MaxBounds - Bounds.MinBounds);
+    const float3 Texel = BoxSize() / float3(DensityMapSize);
+    return 0.5 * min(Texel.x, min(Texel.y, Texel.z));
+}
+
+// Local position -> density, minus the surface threshold (> 0 means inside fluid).
+// Inverse of the mapping in RenderPrep.usf.
+float SampleDensity(const float3 PosLocal)
+{
+    float3 UVW = (PosLocal - Bounds.MinBounds) / BoxSize();
 
     const float3 epsilon = 0.0001;
     bool isEdge = any(UVW >= 1 - epsilon || UVW <= epsilon);
@@ -84,10 +103,12 @@ const float SampleDensity(const float3 RayPos)
 
     return DensityMap.SampleLevel(GlobalBilinearClampedSampler, UVW, 0).r - volumeValueOffset;
 }
-const float3 Transmittance(float thickness)
+
+float3 Transmittance(float thickness)
 {
     return exp(-thickness * Environment.ExtinctionCoeff);
 }
+
 uint NextRandom(inout uint state)
 {
     state = state * 747796405 + 2891336453;
@@ -100,7 +121,8 @@ float RandomValue(inout uint state)
     return NextRandom(state) / 4294967295.0; // 2^32 - 1
 }
 
-float2 GetPixelUV(const uint2 Pixel) { return (float2(Pixel) + 0.5 - View.TemporalAAJitter.xy) * View.ViewSizeAndInvSize.zw; }
+// UV inside the view rect (Pixel is in buffer coordinates).
+float2 GetPixelUV(const uint2 Pixel) { return (float2(Pixel - View.ViewRectMinAndSize.xy) + 0.5 - View.TemporalAAJitter.xy) * View.ViewSizeAndInvSize.zw; }
 
 float3 GetRayOrigin() { return View.WorldViewOriginHigh + View.WorldViewOriginLow; }
 
@@ -108,24 +130,19 @@ float3 GetRayDirection(float2 UV)
 {
     float2 NDC = (UV - 0.5) * 2.0;
     NDC.y = -NDC.y;
-    
+
     // Unproject from clip space to view space
     const float4 ClipPos = float4(NDC, 1.0f, 1.0f);
     float4 ViewPos = mul(ClipPos, View.ClipToView);
     ViewPos.xyz /= ViewPos.w;
-    
+
     // Transform view space direction to world space
     return normalize(mul(float4(ViewPos.xyz, 0.0f), View.ViewToTranslatedWorld).xyz);
 }
 
-// Returns (dstToBox, dstInsideBox). If ray misses box, dstInsideBox will be zero
-// boundsMin/Max are in local space; rayOrigin/rayDir in world space. The ray is moved into local space
-// without renormalising the direction, so the returned distances stay world-space distances.
+// Local space. Returns (dstToBox, dstInsideBox). If ray misses box, dstInsideBox will be zero
 float2 RayBoxDst(float3 boundsMin, float3 boundsMax, float3 rayOrigin, float3 rayDir)
 {
-    rayOrigin = WorldToLocalPos(rayOrigin);
-    rayDir = WorldToLocalDir(rayDir);
-
     float3 invRayDir = 1 / rayDir;
     // Adapted from: http://jcgt.org/published/0007/03/04/
     float3 t0 = (boundsMin - rayOrigin) * invRayDir;
@@ -149,20 +166,15 @@ float2 RayBoxDst(float3 boundsMin, float3 boundsMax, float3 rayOrigin, float3 ra
     return float2(dstToBox, dstInsideBox);
 }
 
-bool FluidContains(const float3 RayPos)
+bool InsideBox(const float3 PosLocal)
 {
-    float2 boundsDstInfo = RayBoxDst(Bounds.MinBounds, Bounds.MaxBounds, RayPos, float3(0, 0, 1));
-    return (boundsDstInfo.x <= 0 && boundsDstInfo.y > 0) && SampleDensity(RayPos) > 0;
+    return all(PosLocal > Bounds.MinBounds) && all(PosLocal < Bounds.MaxBounds);
 }
 
-struct HitInfo
+bool FluidContains(const float3 PosLocal)
 {
-    bool didHit;
-    bool isInside;
-    float dst;
-    float3 hitPoint;
-    float3 normal;
-};
+    return InsideBox(PosLocal) && SampleDensity(PosLocal) > 0;
+}
 
 struct LightResponse
 {
@@ -180,115 +192,48 @@ struct SurfaceInfo
     bool foundSurface;
 };
 
-
-HitInfo RayBox(float3 LocalPos, float3 dir)
-{
-    const float3 boxMin = Bounds.MinBounds;
-    const float3 boxMax = Bounds.MaxBounds;
-    float3 invDir = 1 / dir;
-
-    // Thanks to https://tavianator.com/2011/ray_box.html
-    float3 tMin = (boxMin - LocalPos) * invDir;
-    float3 tMax = (boxMax - LocalPos) * invDir;
-    float3 t1 = min(tMin, tMax);
-    float3 t2 = max(tMin, tMax);
-    float tNear = max(max(t1.x, t1.y), t1.z);
-    float tFar = min(min(t2.x, t2.y), t2.z);
-
-    // Set hit info
-    HitInfo hitInfo = (HitInfo)0;
-    hitInfo.dst = 1.#INF;
-    hitInfo.didHit = tFar >= tNear && tFar > 0;
-    hitInfo.isInside = tFar > tNear && tNear <= 0;
-
-    if (hitInfo.didHit)
-    {
-        float hitDst = hitInfo.isInside ? tFar : tNear;
-        float3 hitPos = LocalPos + dir * hitDst;
-
-        hitInfo.dst = hitDst;
-        hitInfo.hitPoint = hitPos;
-
-        // Calculate normal
-        float3 o = (1 - abs(hitPos));
-        float3 absNormal = (o.x < o.y && o.x < o.z) ? float3(1, 0, 0) : (o.y < o.z) ? float3(0, 1, 0) : float3(0, 0, 1);
-        hitInfo.normal = absNormal * sign(hitPos) * (hitInfo.isInside ? -1 : 1);
-    }
-
-    return hitInfo;
-}
-
-HitInfo RayBoxWithMatrix(float3 RayPos, float3 RayDir, float4x4 LocalToWorld, float4x4 WorldToLocal)
-{
-    float3 posLocal = mul(WorldToLocal, float4(RayPos, 1)).xyz;
-    float3 dirLocal = mul(WorldToLocal, float4(RayDir, 0)).xyz;
-    HitInfo hitInfo = RayBox(posLocal, dirLocal);
-    hitInfo.normal = normalize(mul(LocalToWorld, float4(hitInfo.normal, 0))).xyz;
-    hitInfo.hitPoint = mul(LocalToWorld, float4(hitInfo.hitPoint, 1)).xyz;
-    if (hitInfo.didHit) hitInfo.dst = length(hitInfo.hitPoint - RayPos);
-    return hitInfo;
-}
-
-SurfaceInfo FindNextSurface(float3 origin, float3 RayDir, bool findNextFluidEntryPoint, inout uint RNG, float rngWeight, float maxDst, inout uint num_steps)
+// March from origin (local) along RayDir (local, normalised) until the next fluid surface.
+// maxDst limits the search (scene geometry); density is only integrated up to there.
+SurfaceInfo FindNextSurface(float3 origin, float3 RayDir, bool findNextFluidEntryPoint, inout uint RNG, float maxDst, inout uint num_steps)
 {
     SurfaceInfo info = (SurfaceInfo)0;
     if (dot(RayDir, RayDir) < 0.5) return info;
 
-    float2 boundsDstInfo = RayBoxDst(Bounds.MinBounds, Bounds.MaxBounds, origin, RayDir);
-    float r = (RandomValue(RNG)) * Environment.MarchStepSize * 0.4 * 1.0;
-    bool hasExittedFluid = !FluidContains(origin);
-    origin = origin + RayDir * (boundsDstInfo.x + r);
+    const float baseStep = max(Environment.MarchStepSize, MinStep());
 
-#ifdef TWO_LEVEL_STEPPING
-    float stepSize = Environment.MarchStepSize * StepLevel;
-    float stepSizeFine = Environment.MarchStepSize;
-#else
-    float stepSize = Environment.MarchStepSize;
-#endif
+    float2 boundsDstInfo = RayBoxDst(Bounds.MinBounds, Bounds.MaxBounds, origin, RayDir);
+    float r = RandomValue(RNG) * baseStep * 0.4;
+    bool hasExittedFluid = !FluidContains(origin);
+    const float startDst = boundsDstInfo.x + r;
+    origin = origin + RayDir * startDst;
+
+    float stepSize = baseStep;
 
     bool hasEnteredFluid = false;
     float3 lastPosInFluid = origin;
 
-    float dstToTest = boundsDstInfo[1] - (TinyNudge) * 2;
+    float dstToTest = min(boundsDstInfo.y - TinyNudge * 2, maxDst - startDst);
 
     uint localSteps = 0;
-    for (float dst = 0; dst < dstToTest && num_steps + localSteps < MaxSteps; dst += stepSize)
+    for (float dst = 0; dst < dstToTest; dst += stepSize)
     {
-        bool isLastStep = dst + stepSize >= dstToTest;
+        // Running out of the step budget counts as reaching the end of the ray, so a ray that is inside
+        // the fluid still reports its surface instead of the fluid vanishing.
+        bool outOfSteps = num_steps + localSteps + 1 >= MaxSteps;
+        bool isLastStep = dst + stepSize >= dstToTest || outOfSteps;
         float3 samplePos = origin + RayDir * dst;
         float thickness = SampleDensity(samplePos) * Environment.DensityMultiplier * stepSize;
         bool insideFluid = thickness > 0;
         if (insideFluid)
         {
-            
-#ifdef TWO_LEVEL_STEPPING
-            // Trace closer entry point
-            for(float stepBack = 0.0; stepBack < StepLevel; stepBack += stepSizeFine)
-            {
-                //check if we exited fluid
-                float3 fineSamplePos = origin + RayDir * (dst - stepBack);
-                float fineThickness = SampleDensity(samplePos) * Environment.DensityMultiplier * stepSize;
-                bool fineInsideFluid = fineThickness > 0;
-                if(!fineInsideFluid) break;
-
-                //continue from last fine point
-                samplePos = fineSamplePos;
-                thickness = fineThickness;
-                insideFluid = fineInsideFluid;
-            }
-#endif 
-
             hasEnteredFluid = true;
             lastPosInFluid = samplePos;
-            if (dst <= maxDst)
-            {
-                info.densityAlongRay += thickness;
-            }
+            info.densityAlongRay += thickness;
         }
 #ifdef MARCH_STEP_ADJUSTMENT
         else
         {
-            stepSize += MarchStepAdjustment * localSteps;
+            stepSize = min(stepSize + MarchStepAdjustment * localSteps, baseStep * MaxMarchStepGrowth);
         }
 #endif
 
@@ -298,16 +243,17 @@ SurfaceInfo FindNextSurface(float3 origin, float3 RayDir, bool findNextFluidEntr
         if (findNextFluidEntryPoint) found = insideFluid && hasExittedFluid;
         else found = hasEnteredFluid && (!insideFluid || isLastStep);
 
+        localSteps++;
+
         if (found)
         {
             info.pos = lastPosInFluid;
             info.foundSurface = true;
             break;
         }
-        
-        localSteps++;
+        if (outOfSteps) break;
     }
-    
+
     num_steps += localSteps;
     return info;
 }
@@ -316,33 +262,31 @@ float3 CalculateClosestFaceNormal(float3 boxSize, float3 p)
 {
     float3 halfSize = boxSize * 0.5;
     float3 o = (halfSize - abs(p));
-    return 
-    (o.x < o.y && o.x < o.z) ? float3(sign(p.x), 0, 0) : 
-    (o.y < o.z) ? float3(0, sign(p.y), 0) : 
+    return
+    (o.x < o.y && o.x < o.z) ? float3(sign(p.x), 0, 0) :
+    (o.y < o.z) ? float3(0, sign(p.y), 0) :
     float3(0, 0, sign(p.z));
 }
 
-float3 CalculateNormal(float3 RayPos)
-{   
-    float3 pos = WorldToLocalPos(RayPos);
-
-    const float s = 0.1;
+// Local space normal of the fluid surface at pos.
+float3 CalculateNormal(float3 pos)
+{
+    const float s = MinStep();
     float3 offsetX = float3(1, 0, 0) * s;
     float3 offsetY = float3(0, 1, 0) * s;
     float3 offsetZ = float3(0, 0, 1) * s;
 
-    float dx = SampleDensity(RayPos - offsetX) - SampleDensity(RayPos + offsetX);
-    float dy = SampleDensity(RayPos - offsetY) - SampleDensity(RayPos + offsetY);
-    float dz = SampleDensity(RayPos - offsetZ) - SampleDensity(RayPos + offsetZ);
+    float dx = SampleDensity(pos - offsetX) - SampleDensity(pos + offsetX);
+    float dy = SampleDensity(pos - offsetY) - SampleDensity(pos + offsetY);
+    float dz = SampleDensity(pos - offsetZ) - SampleDensity(pos + offsetZ);
 
     float3 volumeNormal = normalize(float3(dx, dy, dz));
 
-    // Smoothly flatten normals out at boundary edges (distances in local box space)
-    const float3 boxSizeLocal = Bounds.MaxBounds - Bounds.MinBounds;
-    float3 o = boxSizeLocal * 0.5 - abs(pos);
+    // Smoothly flatten normals out at boundary edges
+    const float3 boxSize = BoxSize();
+    float3 o = boxSize * 0.5 - abs(pos - (Bounds.MinBounds + Bounds.MaxBounds) * 0.5);
     float faceWeight = min(o.x, min(o.y, o.z));
-    // Local face normal -> world: normals transform with the inverse transpose, i.e. mul(WorldToLocal, n).
-    float3 faceNormal = normalize(mul(Environment.CubeWorldToLocal, float4(CalculateClosestFaceNormal(boxSizeLocal, pos), 0)).xyz);
+    float3 faceNormal = CalculateClosestFaceNormal(boxSize, pos - (Bounds.MinBounds + Bounds.MaxBounds) * 0.5);
     const float smoothDst = 0.3;
     const float smoothPow = 5;
     // UE is Z-up (Lague's original used .y)
@@ -351,15 +295,18 @@ float3 CalculateNormal(float3 RayPos)
     return normalize(volumeNormal * (1 - faceWeight) + faceNormal * (faceWeight));
 }
 
-float CalculateDensityAlongRay(float3 RayPos, float3 RayDir, float stepSize, inout uint num_steps)
+// Optical depth along a ray (local space), limited to maxDst.
+float CalculateDensityAlongRay(float3 RayPos, float3 RayDir, float stepSize, float maxDst, inout uint num_steps)
 {
     // Test for non-normalize ray and return 0 in that case.
     // This happens when refract direction is calculated, but ray is totally reflected
     if (dot(RayDir, RayDir) < 0.9) return 0;
 
+    stepSize = max(stepSize, MinStep());
+
     float2 boundsDstInfo = RayBoxDst(Bounds.MinBounds, Bounds.MaxBounds, RayPos, RayDir);
     float dstToBounds = boundsDstInfo[0];
-    float dstThroughBounds = boundsDstInfo[1];
+    float dstThroughBounds = min(boundsDstInfo[1], maxDst - dstToBounds);
     if (dstThroughBounds <= 0) return 0;
 
     float dstTravelled = 0;
@@ -437,133 +384,52 @@ LightResponse CalculateReflectionAndRefraction(float3 inDir, float3 normal, floa
     return result;
 }
 
-float Modulo(float x, float y)
+// Environment lookup. For now the scene colour behind the pixel (no screen-space refraction offset yet).
+float3 Light(float3 pos, float3 dir, float3 Scene)
 {
-    return (x - y * floor(x / y));
-}
-
-uint HashInt2(int2 v)
-{
-    return v.x * 5023 + v.y * 96456;
-}
-
-float3 RGBToHSV(float3 rgb)
-{
-    // Thanks to http://lolengine.net/blog/2013/07/27/rgb-to-hsv-in-glsl
-    float4 K = float4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
-    float4 p = rgb.g < rgb.b ? float4(rgb.bg, K.wz) : float4(rgb.gb, K.xy);
-    float4 q = rgb.r < p.x ? float4(p.xyw, rgb.r) : float4(rgb.r, p.yzx);
-
-    float d = q.x - min(q.w, q.y);
-    float e = 1.0e-10;
-    return float3(abs(q.z + (q.w - q.y) / (6.0 * d + e)), d / (q.x + e), q.x);
-}
-
-float3 HSVToRGB(float3 hsv)
-{
-    // Thanks to http://lolengine.net/blog/2013/07/27/rgb-to-hsv-in-glsl
-    float4 K = float4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
-    float3 p = abs(frac(hsv.xxx + K.xyz) * 6.0 - K.www);
-    return hsv.z * lerp(K.xxx, saturate(p - K.xxx), hsv.y);
-}
-
-float3 TweakHSV(float3 colRGB, float hueShift, float satShift, float valShift)
-{
-    float3 hsv = RGBToHSV(colRGB);
-    return saturate(HSVToRGB(hsv + float3(hueShift, satShift, valShift)));
-}
-
-float3 TweakHSV(float3 colRGB, float3 shift)
-{
-    float3 hsv = RGBToHSV(colRGB);
-    return saturate(HSVToRGB(hsv + shift));
-}
-
-float3 SampleEnvironment(float3 pos, float3 dir, float3 Scene)
-{
-    /*
-    HitInfo floorInfo = RayBox(pos, dir);
-    HitInfo cubeInfo = RayBoxWithMatrix(pos, dir, Environment.CubeLocalToWorld, Environment.CubeWorldToLocal);
-
-    if (cubeInfo.didHit && cubeInfo.dst < floorInfo.dst)
-    {
-        return saturate(dot(cubeInfo.normal, dirToSun) * 0.5 + 0.5) * cubeCol;
-    }
-    else if (floorInfo.didHit)
-    {
-        // Choose tileCol based on quadrant
-        float3 tileCol = floorInfo.hitPoint.x < 0 ? tileCol1 : tileCol2;
-        if (floorInfo.hitPoint.z < 0) tileCol = floorInfo.hitPoint.x < 0 ? tileCol3 : tileCol4;
-
-        // If tile is a dark tile, then darken it
-        int2 tileCoord = floor(floorInfo.hitPoint.xz * tileScale);
-        bool isDarkTile = Modulo(tileCoord.x, 2) == Modulo(tileCoord.y, 2);
-        tileCol = TweakHSV(tileCol, float3(0, 0, tileDarkOffset * isDarkTile));
-
-        // Vary hue/sat/val randomly
-        uint RNG = HashInt2(tileCoord);
-        float3 randomVariation = RandomSNorm3(RNG) * tileColVariation * 0.1;
-        tileCol = TweakHSV(tileCol, randomVariation);
-
-        float3 shadowMap = Transmittance(CalculateDensityAlongRay(floorInfo.hitPoint, LightPos, Environment.LightStepSize * 2) * 2);
-        bool inShadow = RayBoxWithMatrix(floorInfo.hitPoint, dirToSun, Environment.CubeLocalToWorld, Environment.CubeWorldToLocal).didHit;
-        if (inShadow) shadowMap *= 0.2;
-        return tileCol * shadowMap;
-    }
-    */
     return Scene;
 }
 
-float3 Light(float3 pos, float3 dir, float3 Scene)
-{
-    return SampleEnvironment(pos, dir,Scene);
-}
-
-float3 FluidMarch(float3 RayPos, float3 RayDir, float3 Scene, uint UVRNG)
+// RayPos/RayDir in local space (RayDir normalised in local space). SceneDst: local distance along the
+// primary ray to the opaque scene (fluid beyond it is hidden).
+float3 FluidMarch(float3 RayPos, float3 RayDir, float3 Scene, uint UVRNG, float SceneDst)
 {
     bool bInsideFluid = FluidContains(RayPos);
 
     float3 transmittance = 1;
     float3 light = 0;
-    
+
     uint num_steps = 0;
+
+    // Scene depth only applies to the straight primary ray; after the first surface interaction the ray
+    // bends and the depth buffer no longer describes what it hits.
+    bool bPrimaryRay = true;
+    float primaryDstLeft = SceneDst;
 
     for (int i = 0; i < Environment.NumRefractions; i++)
     {
         float densityStepSize = Environment.DensityStepSize * (i + 1); // increase step size with each iteration
         bool searchForNextFluidEntryPoint = !bInsideFluid;
-    
-        HitInfo CubeHit = RayBoxWithMatrix(RayPos, RayDir, Environment.CubeLocalToWorld, Environment.CubeWorldToLocal);
-        SurfaceInfo surfaceInfo = FindNextSurface(RayPos, RayDir, searchForNextFluidEntryPoint, UVRNG, i == 0 ? 1 : 0, CubeHit.dst, num_steps);
-        bool useCubeHit = CubeHit.didHit && CubeHit.dst < length(surfaceInfo.pos - RayPos);
-        
+        const float maxDst = bPrimaryRay ? primaryDstLeft : BigDistance;
+
+        SurfaceInfo surfaceInfo = FindNextSurface(RayPos, RayDir, searchForNextFluidEntryPoint, UVRNG, maxDst, num_steps);
         if (!surfaceInfo.foundSurface) break;
 
         transmittance *= Transmittance(surfaceInfo.densityAlongRay);
 
-        // Hit test cube
-        if (useCubeHit)
-        {
-            if (bInsideFluid)
-            {
-                transmittance *= Transmittance(CalculateDensityAlongRay(CubeHit.hitPoint, CubeHit.normal, densityStepSize, num_steps));
-            }
-            light += Light(RayPos, RayDir, Scene) * transmittance;
-            transmittance = 0;
-            break;
-        }
-
         // If light hits the floor it will be scattered in all directions (in hemisphere)
         // Not sure how to handle this in real-time, so just break out of loop here
         // (local Z is up in UE; Lague's original tested Y)
-        if (WorldToLocalPos(surfaceInfo.pos).z < Bounds.MinBounds.z + 0.05)
+        if (surfaceInfo.pos.z < Bounds.MinBounds.z + 0.05)
         {
+            if (bPrimaryRay) primaryDstLeft = max(0, primaryDstLeft - length(surfaceInfo.pos - RayPos));
+            RayPos = surfaceInfo.pos;
             break;
         }
 
         float3 normal = CalculateNormal(surfaceInfo.pos);
         if (dot(normal, RayDir) > 0) normal = -normal;
-        
+
         #ifdef NORMAL_VISUAL
         return abs(normal);
         #endif
@@ -574,8 +440,8 @@ float3 FluidMarch(float3 RayPos, float3 RayDir, float3 Scene, uint UVRNG)
 
         // Calculate reflection and refraction, and choose which path to follow
         LightResponse lightResponse = CalculateReflectionAndRefraction(RayDir, normal, iorA, iorB);
-        float densityAlongRefractRay = CalculateDensityAlongRay(surfaceInfo.pos, lightResponse.refractDir, densityStepSize, num_steps);
-        float densityAlongReflectRay = CalculateDensityAlongRay(surfaceInfo.pos, lightResponse.reflectDir, densityStepSize, num_steps);
+        float densityAlongRefractRay = CalculateDensityAlongRay(surfaceInfo.pos, lightResponse.refractDir, densityStepSize, BigDistance, num_steps);
+        float densityAlongReflectRay = CalculateDensityAlongRay(surfaceInfo.pos, lightResponse.reflectDir, densityStepSize, BigDistance, num_steps);
         bool traceRefractedRay = densityAlongRefractRay * lightResponse.refractWeight > densityAlongReflectRay * lightResponse.reflectWeight;
         bInsideFluid = traceRefractedRay != bInsideFluid;
 
@@ -587,18 +453,18 @@ float3 FluidMarch(float3 RayPos, float3 RayDir, float3 Scene, uint UVRNG)
         RayPos = surfaceInfo.pos;
         RayDir = traceRefractedRay ? lightResponse.refractDir : lightResponse.reflectDir;
         transmittance *= (traceRefractedRay ? lightResponse.refractWeight : lightResponse.reflectWeight);
-
+        bPrimaryRay = false;
     }
+
     // Approximate remaining path
     uint dummy = 0;
-    float densityRemainder = CalculateDensityAlongRay(RayPos, RayDir, Environment.LightStepSize, dummy);
+    float densityRemainder = CalculateDensityAlongRay(RayPos, RayDir, Environment.LightStepSize, bPrimaryRay ? primaryDstLeft : BigDistance, dummy);
     light += Light(RayPos, RayDir, Scene) * transmittance * Transmittance(densityRemainder);
 
 #ifdef STEP_VISUAL
     if(num_steps > 0)
     {
-        float3 step_visual = float3(num_steps / MaxSteps, 0, 0);
-        light += step_visual;
+        float3 step_visual = float3(num_steps / (float)MaxSteps, 0, 0);
         return step_visual;
     }
 #endif
@@ -612,19 +478,44 @@ void Compute(
 	uint3 DispatchThreadId : SV_DispatchThreadID,
 	uint GroupIndex : SV_GroupIndex )
 {
+	// Make sure this thread is inside the view rect.
+    if (any(DispatchThreadId.xy >= View.ViewRectMinAndSize.zw)) return;
 
-    
-    // Calculate the pixel coordinate of this thread.
+    // Pixel coordinate in the (possibly larger) scene textures.
     const uint2 Pixel = View.ViewRectMinAndSize.xy + DispatchThreadId.xy;
-    
-	// Make sure this pixel isn't outside the viewport bounds.
-    if (any(Pixel >= View.ViewRectMinAndSize.zw)) return;
-	
-    // Calculate the UV coordinate of the current pixel.
-    const float2 UV = GetPixelUV(Pixel);
-    float3 RayOrigin = GetRayOrigin();
-    float3 RayDirection = GetRayDirection(UV);
+    const float3 Scene = SceneColor[Pixel];
 
-    float3 FluidColor = FluidMarch(RayOrigin, RayDirection, SceneColor[DispatchThreadId.xy], (uint)(UV.x * 1243 + UV.y * 96456));
-    Target[DispatchThreadId.xy] = FluidColor;
+    // World-space camera ray.
+    const float2 UV = GetPixelUV(Pixel);
+    const float3 RayOriginWS = GetRayOrigin();
+    const float3 RayDirWS = GetRayDirection(UV);
+
+    // Move the ray into the local simulation space and normalise it there. LocalPerWorld converts
+    // world distances along this ray into local distances (direction dependent for non-uniform scale).
+    const float3 RayOrigin = WorldToLocalPos(RayOriginWS);
+    const float3 RayDirUnnormalised = WorldToLocalDir(RayDirWS);
+    const float LocalPerWorld = length(RayDirUnnormalised);
+    const float3 RayDir = RayDirUnnormalised / LocalPerWorld;
+
+    // Early out: ray misses the volume.
+    const float2 BoxHit = RayBoxDst(Bounds.MinBounds, Bounds.MaxBounds, RayOrigin, RayDir);
+    if (BoxHit.y <= 0)
+    {
+        Target[Pixel] = Scene;
+        return;
+    }
+
+    // Opaque scene: view depth -> world distance along this ray -> local distance.
+    const float SceneViewDepth = ConvertFromDeviceZ(InputSceneDepth[Pixel]);
+    const float SceneDstWS = SceneViewDepth / max(dot(RayDirWS, View.ViewForward), 1e-4);
+    const float SceneDst = SceneDstWS * LocalPerWorld;
+
+    // Whole volume hidden behind geometry.
+    if (SceneDst <= BoxHit.x)
+    {
+        Target[Pixel] = Scene;
+        return;
+    }
+
+    Target[Pixel] = FluidMarch(RayOrigin, RayDir, Scene, (uint)(UV.x * 1243 + UV.y * 96456), SceneDst);
 }
