@@ -1,8 +1,4 @@
 #include "FluidSimulationSystem.h"
-#include "Components/BoxComponent.h"
-#include "Components/SphereComponent.h"
-#include "Components/CapsuleComponent.h"
-#include "Components/InstancedStaticMeshComponent.h"
 
 FFluidSimulationSystem::FFluidSimulationSystem() {
 
@@ -26,15 +22,14 @@ void FFluidSimulationSystem::SetVolumeBounds(FVector& MinB, FVector& MaxB) {
     MaxBounds = MaxB;
 }
 
-void FFluidSimulationSystem::StepSimulation(float DeltaTime, const UBoxComponent& Bounds) {
+void FFluidSimulationSystem::StepSimulation(float DeltaTime, const FQuat& BoundsRotation) {
     if (Particles.IsEmpty()) return;
-    // GEngine->AddOnScreenDebugMessage(-1, 5.f, FColor::Green, TEXT("Particles exist in system"));
     const float LookAheadTimeStep = 1.f / 120.f;
 
-    FTransform WorldTransform = Bounds.GetComponentTransform().Inverse();
-    FVector WorldGravity = WorldTransform.TransformVectorNoScale(Gravity);// * WorldTransform.TransformVectorNoScale(FVector::DownVector);
+    // Only rotate gravity into the unscaled local space: its magnitude must not depend on the volume's scale.
+    const FVector LocalGravity = BoundsRotation.UnrotateVector(Gravity);
     for (int i = 0; i < Particles.Num(); i++) {
-        Particles[i].Velocity += (ExternalForces[i] + WorldGravity) * DeltaTime;
+        Particles[i].Velocity += (ExternalForces[i] + LocalGravity) * DeltaTime;
         Particles[i].PredictedPosition = Particles[i].Position + Particles[i].Velocity * LookAheadTimeStep;
     }
     // Reset external forces
@@ -44,11 +39,10 @@ void FFluidSimulationSystem::StepSimulation(float DeltaTime, const UBoxComponent
     for (int i = 0; i < Particles.Num(); i++) {
         Particles[i].Density = CalculateDensity(Particles[i].PredictedPosition, i);
     }
-    GEngine->AddOnScreenDebugMessage(0, 5.f, FColor::Green, (FString::Printf(TEXT("Particle[0] Density: %f"), Particles[0].Density)));
 
     for (int i = 0; i < Particles.Num(); i++) {
         FVector PressureForce = CalculatePressureForce(Particles[i].PredictedPosition, i);
-        FVector PressureAcceleration = -PressureForce / Particles[i].Density;
+        FVector PressureAcceleration = -PressureForce / FMath::Max(Particles[i].Density, FluidMinDensity);
         Particles[i].Velocity += PressureAcceleration * DeltaTime;
     }
 
@@ -73,17 +67,17 @@ void FFluidSimulationSystem::ApplySettings(FFluidSimSettings& settings) {
 }
 
 void FFluidSimulationSystem::ResolveCollisions(FParticle& particle) {
-    if (particle.Position.X <= MinBounds.X || particle.Position.X >= MaxBounds.X) {
-        particle.Position.X = FMath::Clamp(particle.Position.X, MinBounds.X, MaxBounds.X);
-        particle.Velocity.X *= -1.f * CollisionDampening;
-    }
-    if (particle.Position.Y <= MinBounds.Y || particle.Position.Y >= MaxBounds.Y) {
-        particle.Position.Y = FMath::Clamp(particle.Position.Y, MinBounds.Y, MaxBounds.Y);
-        particle.Velocity.Y *= -1.f * CollisionDampening;
-    }
-    if (particle.Position.Z <= MinBounds.Z || particle.Position.Z >= MaxBounds.Z) {
-        particle.Position.Z = FMath::Clamp(particle.Position.Z, MinBounds.Z, MaxBounds.Z);
-        particle.Velocity.Z *= -1.f * CollisionDampening;
+    // Same as ResolveCollisions in FluidMath.usf: clamp into the box and only bounce velocity that points out
+    // of the box, so a particle resting on a wall is not flipped back into it every step.
+    for (int Axis = 0; Axis < 3; Axis++) {
+        if (particle.Position[Axis] < MinBounds[Axis]) {
+            particle.Position[Axis] = MinBounds[Axis];
+            particle.Velocity[Axis] = FMath::Abs(particle.Velocity[Axis]) * CollisionDampening;
+        }
+        else if (particle.Position[Axis] > MaxBounds[Axis]) {
+            particle.Position[Axis] = MaxBounds[Axis];
+            particle.Velocity[Axis] = -FMath::Abs(particle.Velocity[Axis]) * CollisionDampening;
+        }
     }
 }
 
@@ -175,7 +169,8 @@ FVector FFluidSimulationSystem::CalculatePressureForce(const FVector& Position, 
                 float Slope = SmoothingKernelDerivative(Distance, SmoothingRadius);
                 float Density = Particles[ParticleIndex].Density;
                 float SharedPressure = CalculateSharedPressure(Density, Particles[Index].Density);
-                PressureForce += SharedPressure * Direction * Slope * Particles[ParticleIndex].Mass / FMath::Min(Density, Sven);
+                // Divide by the neighbour's density (SPH pressure term); the clamp only prevents a division by zero.
+                PressureForce += SharedPressure * Direction * Slope * Particles[ParticleIndex].Mass / FMath::Max(Density, FluidMinDensity);
             }
         }
     }
@@ -206,18 +201,16 @@ FVector FFluidSimulationSystem::CalculateViscosityForce(const FVector& Position,
 }
 
 FIntVector FFluidSimulationSystem::PositionToCellCoords(const FVector& Position, const float& Radius) {
-    uint32 CellX = Position.X/Radius;
-    uint32 CellY = Position.Y/Radius;
-    uint32 CellZ = Position.Z/Radius;
-    return FIntVector(CellX, CellY, CellZ);
-}
-
-FVector FFluidSimulationSystem::CellToPosition(const FIntVector& Cell, const float& Radius) {
-    return FVector(Cell.X, Cell.Y, Cell.Z) * Radius;
+    // floor (not truncation to uint) so negative local positions map to the same cells as on the GPU
+    return FIntVector(
+        FMath::FloorToInt32(Position.X / Radius),
+        FMath::FloorToInt32(Position.Y / Radius),
+        FMath::FloorToInt32(Position.Z / Radius));
 }
 
 uint32 FFluidSimulationSystem::HashCell(const FIntVector& CellCoords) {
-    return CellCoords.X * HashKey1 + CellCoords.Y * HashKey2 + CellCoords.Z * HashKey3; // Multiply with 3 prime numbers
+    // Multiply with 3 prime numbers, wrapping uint arithmetic (same as HashCell in SpatialHash3D.ush)
+    return uint32(CellCoords.X) * HashKey1 + uint32(CellCoords.Y) * HashKey2 + uint32(CellCoords.Z) * HashKey3;
 }
 
 uint32 FFluidSimulationSystem::GetKeyFromHash(const uint32& Hash) {
@@ -244,248 +237,64 @@ void FFluidSimulationSystem::ApplyExternalForce(const FVector& Location, const f
     }
 }
 
-void FFluidSimulationSystem::BoxCollision(const UBoxComponent& OtherComp, const UBoxComponent& Bounds, const FVector& LocalPos, UWorld* World) {
-    // Transform other to local
-    FTransform InvWorldTransform = Bounds.GetComponentTransform().Inverse();
-    FTransform OtherTransform = OtherComp.GetComponentTransform();
-    FTransform LocalTransform = OtherTransform * InvWorldTransform;
 
-    FVector LocalCenter = InvWorldTransform.TransformPosition(OtherComp.GetComponentLocation());
-    FVector LocalScale = OtherComp.GetComponentScale() / Bounds.GetComponentScale();
-
-    FVector ObjectExtent = OtherComp.GetUnscaledBoxExtent() * LocalScale;
-    FVector RotatedExtent = GetRotatedBoxAABBExtent(ObjectExtent, LocalTransform.GetRotation());
-    FVector ObjMinBounds = LocalCenter - RotatedExtent;
-    FVector ObjMaxBounds = LocalCenter + RotatedExtent;
-
-    FVector ThisExtent = Bounds.GetUnscaledBoxExtent();
-    FVector LocalMin = -ThisExtent;
-	FVector LocalMax = ThisExtent;
-
-    FVector IntersectionMin = FVector(FMath::Max(ObjMinBounds.X, LocalMin.X),
-                                      FMath::Max(ObjMinBounds.Y, LocalMin.Y),
-                                      FMath::Max(ObjMinBounds.Z, LocalMin.Z));
-    
-    FVector IntersectionMax = FVector(FMath::Min(ObjMaxBounds.X, LocalMax.X),
-                                      FMath::Min(ObjMaxBounds.Y, LocalMax.Y),
-                                      FMath::Min(ObjMaxBounds.Z, LocalMax.Z));
-    FIntVector MinCoords = PositionToCellCoords(IntersectionMin, SmoothingRadius);
-    FIntVector MaxCoords = PositionToCellCoords(IntersectionMax, SmoothingRadius);
-    
-    DrawDebugBox(World, Bounds.GetComponentTransform().TransformPosition(LocalCenter), RotatedExtent * Bounds.GetComponentScale(), Bounds.GetComponentRotation().Quaternion(), FColor::Red);
-    FTransform OtherLocalTransform = OtherTransform.GetRelativeTransform(Bounds.GetComponentTransform());
-    FVector OtherLocalExtent = OtherComp.GetUnscaledBoxExtent();
-
-    for (int CellX = MinCoords.X; CellX <= MaxCoords.X; CellX++)
-    for (int CellY = MinCoords.Y; CellY <= MaxCoords.Y; CellY++)
-    for (int CellZ = MinCoords.Z; CellZ <= MaxCoords.Z; CellZ++) {
-        FIntVector CellCoords = FIntVector(CellX, CellY, CellZ);
-        uint32 Key = GetKeyFromHash(HashCell(CellCoords));
-        uint32 StartIndex = StartIndices[Key];
-        for (uint32 i = StartIndex; i < TableSize; i++) {
-            if (SpatialLookup[i].Key != Key) break;
-            int ParticleIndex = SpatialLookup[i].ParticleIndex;
-            FVector& Pos = Particles[ParticleIndex].Position;
-            FVector Offset = OtherLocalTransform.InverseTransformPosition(Pos);
-            if (CheckBoxCollision(Offset, -OtherLocalExtent, OtherLocalExtent)) {
-                GEngine->AddOnScreenDebugMessage(4, 1.f, FColor::Yellow, (FString::Printf(TEXT("Box collision detected"))));
-                FVector& Vel = Particles[ParticleIndex].Velocity;
-                FVector Direction = Offset/Offset.Size();
-
-                FVector AbsDir = Direction.GetAbs();
-                float AxisBound = 0.f;
-                float Distance = 0.f;
-                if (AbsDir.X > AbsDir.Y && AbsDir.X > AbsDir.Z) {
-                    Direction = OtherLocalTransform.TransformVector(FVector(FMath::Sign(Direction.X), 0, 0)).GetSafeNormal();
-                    AxisBound = OtherLocalExtent.X;
-                    Distance = FMath::Abs(Offset.X);
-                }
-                else if (AbsDir.Y > AbsDir.Z) {
-                    Direction = OtherLocalTransform.TransformVector(FVector(0, FMath::Sign(Direction.Y), 0)).GetSafeNormal();
-                    AxisBound = OtherLocalExtent.Y;
-                    Distance = FMath::Abs(Offset.Y);
-                }
-                else {
-                    Direction = OtherLocalTransform.TransformVector(FVector(0, 0, FMath::Sign(Direction.Z))).GetSafeNormal();
-                    AxisBound = OtherLocalExtent.Z;
-                    Distance = FMath::Abs(Offset.Z);
-                }
-                FVector OnSurfaceWorld = ((AxisBound - Distance)) * LocalScale * Direction;
-                Pos += OnSurfaceWorld;
-                Vel = ReflectVelocity(Vel, Direction);
-                FVector WorldPos = Bounds.GetComponentTransform().TransformPosition(Pos);
-                DrawDebugLine(World, WorldPos, WorldPos + Direction * 20, FColor::Red);
-            }
+void FFluidSimulationSystem::ResolveColliders(const TArray<FFluidCollider>& Colliders) {
+    for (const FFluidCollider& Collider : Colliders) {
+        for (FParticle& Particle : Particles) {
+            ResolveCollider(Collider, Particle.Position, Particle.Velocity);
         }
     }
 }
 
-void FFluidSimulationSystem::SphereCollision(const USphereComponent& OtherComp, const UBoxComponent& Bounds, const FVector& LocalPos, UWorld* World) {
-    FTransform InvWorldTransform = Bounds.GetComponentTransform().Inverse();
-    FTransform OtherTransform = OtherComp.GetComponentTransform();
-    FTransform LocalTransform = OtherTransform * InvWorldTransform;
+// Mirrors ResolveBoxCollisions / ResolveSphereCollisions / ResolveCapsuleCollisions in FluidMath.usf.
+bool FFluidSimulationSystem::ResolveCollider(const FFluidCollider& Collider, FVector& Position, FVector& Velocity) const {
+    const FVector3f Q = FVector3f(Collider.LocalToShape.TransformPosition(FVector3f(Position)));
+    FVector3f DeltaShape;   // push-out in shape space
+    FVector3f NormalShape;  // outward normal in shape space
 
-    FVector LocalCenter = InvWorldTransform.TransformPosition(OtherComp.GetComponentLocation());
-    FVector LocalScale = OtherComp.GetComponentScale() / Bounds.GetComponentScale();
+    if (Collider.Shape == EFluidColliderShape::Box) {
+        const FVector3f E = Collider.Extent;
+        if (FMath::Abs(Q.X) > E.X || FMath::Abs(Q.Y) > E.Y || FMath::Abs(Q.Z) > E.Z) return false;
 
-    FVector ObjectExtent = OtherComp.GetUnscaledSphereRadius() * LocalScale;
-    FVector RotatedExtent = GetRotatedBoxAABBExtent(ObjectExtent, LocalTransform.GetRotation());
-    FVector ObjMinBounds = LocalCenter - RotatedExtent;
-    FVector ObjMaxBounds = LocalCenter + RotatedExtent;
-
-    FVector ThisExtent = Bounds.GetUnscaledBoxExtent();
-    FVector LocalMin = -ThisExtent;
-	FVector LocalMax = ThisExtent;
-    GEngine->AddOnScreenDebugMessage(11, 5.f, FColor::Green, (FString::Printf(TEXT("Sphere radius 3D: %f %f %f"), ObjectExtent.X, ObjectExtent.Y, ObjectExtent.Z)));
-
-    FVector IntersectionMin = FVector(FMath::Max(ObjMinBounds.X, LocalMin.X),
-                                      FMath::Max(ObjMinBounds.Y, LocalMin.Y),
-                                      FMath::Max(ObjMinBounds.Z, LocalMin.Z));
-    
-    FVector IntersectionMax = FVector(FMath::Min(ObjMaxBounds.X, LocalMax.X),
-                                      FMath::Min(ObjMaxBounds.Y, LocalMax.Y),
-                                      FMath::Min(ObjMaxBounds.Z, LocalMax.Z));
-
-    FIntVector MinCoords = PositionToCellCoords(IntersectionMin, SmoothingRadius);
-    FIntVector MaxCoords = PositionToCellCoords(IntersectionMax, SmoothingRadius);
-
-    DrawDebugBox(World, Bounds.GetComponentTransform().TransformPosition(LocalCenter), RotatedExtent * Bounds.GetComponentScale(), Bounds.GetComponentRotation().Quaternion(), FColor::Red);
-    FTransform OtherLocalTransform = OtherTransform.GetRelativeTransform(Bounds.GetComponentTransform());
-    float OtherLocalExtent = OtherComp.GetUnscaledSphereRadius();
-    FMatrix NormalMatrix = OtherLocalTransform.ToMatrixWithScale().Inverse().GetTransposed();
-
-    for (int CellX = MinCoords.X; CellX <= MaxCoords.X; CellX++)
-    for (int CellY = MinCoords.Y; CellY <= MaxCoords.Y; CellY++)
-    for (int CellZ = MinCoords.Z; CellZ <= MaxCoords.Z; CellZ++) {
-        FIntVector CellCoords = FIntVector(CellX, CellY, CellZ);
-        GEngine->AddOnScreenDebugMessage(5, 1.f, FColor::Yellow, (FString::Printf(TEXT("Sphere collision detected"))));
-        //if (!CheckSphereCellCollision(CellCoords, LocalCenter, SphereRadius3D)) continue;
-
-        uint32 Key = GetKeyFromHash(HashCell(CellCoords));
-        uint32 StartIndex = StartIndices[Key];
-        for (uint32 i = StartIndex; i < TableSize; i++) {
-            if (SpatialLookup[i].Key != Key) break;
-            int ParticleIndex = SpatialLookup[i].ParticleIndex;
-            FVector& Pos = Particles[ParticleIndex].Position;
-            FVector Offset = OtherLocalTransform.InverseTransformPosition(Pos) / OtherLocalExtent;
-            float Distance = Offset.Size();
-            if (CheckSphereCollision(Distance, 1.f)) {
-                FVector& Vel = Particles[ParticleIndex].Velocity;
-                FVector Direction = NormalMatrix.TransformVector(Offset/Distance).GetSafeNormal();
-                FVector OnSurfaceWorld = (1.f - Distance) * ObjectExtent * Direction;
-                Pos += OnSurfaceWorld;
-                Vel = ReflectVelocity(Vel, Direction);
-                FVector WorldPos = Bounds.GetComponentTransform().TransformPosition(Pos);
-                DrawDebugLine(World, WorldPos, WorldPos + Direction * 20, FColor::Red);
-            }
+        // Leave through the face with the smallest penetration, measured in local units.
+        int BestAxis = 0;
+        float BestDepth = TNumericLimits<float>::Max();
+        for (int Axis = 0; Axis < 3; Axis++) {
+            FVector3f AxisVec = FVector3f::ZeroVector;
+            AxisVec[Axis] = 1.f;
+            const float Depth = (E[Axis] - FMath::Abs(Q[Axis])) * FVector3f(Collider.ShapeToLocal.TransformVector(AxisVec)).Size();
+            if (Depth < BestDepth) { BestDepth = Depth; BestAxis = Axis; }
         }
+        const float Sign = Q[BestAxis] < 0.f ? -1.f : 1.f;
+        NormalShape = FVector3f::ZeroVector;
+        NormalShape[BestAxis] = Sign;
+        DeltaShape = NormalShape * (E[BestAxis] - FMath::Abs(Q[BestAxis]));
     }
-}
-
-void FFluidSimulationSystem::CapsuleCollision(const UCapsuleComponent& OtherComp, const UBoxComponent& Bounds, const FVector& LocalPos, UWorld* World) {
-    FTransform InvWorldTransform = Bounds.GetComponentTransform().Inverse();
-    FTransform OtherTransform = OtherComp.GetComponentTransform();
-    FTransform LocalTransform = OtherTransform * InvWorldTransform;
-
-    FVector LocalCenter = InvWorldTransform.TransformPosition(OtherComp.GetComponentLocation());
-    FVector LocalScale = OtherComp.GetComponentScale() / Bounds.GetComponentScale();
-
-    // Assume scale is uniform
-    float SphereRadius = OtherComp.GetUnscaledCapsuleRadius() * (LocalScale.X + LocalScale.Y) * 0.5f;
-    FVector UpCapsule = OtherComp.GetUpVector();
-    float HalfHeight = OtherComp.GetUnscaledCapsuleHalfHeight() * LocalScale.Z;//FMath::Abs(ScaleUp);
-    float HalfHeightCylinder = HalfHeight - SphereRadius;
-    
-    FVector ObjectExtent = (FVector(SphereRadius) + (UpCapsule.GetAbs() * HalfHeightCylinder)).GetAbs();
-    FVector RotatedExtent = GetRotatedBoxAABBExtent(ObjectExtent, LocalTransform.GetRotation());
-    FVector ObjMinBounds = LocalCenter - ObjectExtent;
-    FVector ObjMaxBounds = LocalCenter + ObjectExtent;
-    
-    FVector ThisExtent = Bounds.GetUnscaledBoxExtent();
-    FVector LocalMin = -ThisExtent;
-	FVector LocalMax = ThisExtent;
-
-    FVector IntersectionMin = FVector(FMath::Max(ObjMinBounds.X, LocalMin.X),
-                                      FMath::Max(ObjMinBounds.Y, LocalMin.Y),
-                                      FMath::Max(ObjMinBounds.Z, LocalMin.Z));
-    
-    FVector IntersectionMax = FVector(FMath::Min(ObjMaxBounds.X, LocalMax.X),
-                                      FMath::Min(ObjMaxBounds.Y, LocalMax.Y),
-                                      FMath::Min(ObjMaxBounds.Z, LocalMax.Z));
-    FIntVector MinCoords = PositionToCellCoords(IntersectionMin, SmoothingRadius);
-    FIntVector MaxCoords = PositionToCellCoords(IntersectionMax, SmoothingRadius);
-
-    DrawDebugBox(World, Bounds.GetComponentTransform().TransformPosition(LocalCenter), ObjectExtent * Bounds.GetComponentScale(), Bounds.GetComponentRotation().Quaternion(), FColor::Red);
-    FTransform OtherLocalTransform = OtherTransform.GetRelativeTransform(Bounds.GetComponentTransform());
-    float OtherLocalExtent = OtherComp.GetUnscaledCapsuleRadius();
-    FMatrix NormalMatrix = OtherLocalTransform.ToMatrixWithScale().Inverse().GetTransposed();
-
-    for (int CellX = MinCoords.X; CellX <= MaxCoords.X; CellX++)
-    for (int CellY = MinCoords.Y; CellY <= MaxCoords.Y; CellY++)
-    for (int CellZ = MinCoords.Z; CellZ <= MaxCoords.Z; CellZ++) {
-        FIntVector CellCoords = FIntVector(CellX, CellY, CellZ);
-        GEngine->AddOnScreenDebugMessage(6, 1.f, FColor::Yellow, (FString::Printf(TEXT("Capsule collision detected"))));
-        uint32 Key = GetKeyFromHash(HashCell(CellCoords));
-        uint32 StartIndex = StartIndices[Key];
-        for (uint32 i = StartIndex; i < TableSize; i++) {
-            if (SpatialLookup[i].Key != Key) break;
-            int ParticleIndex = SpatialLookup[i].ParticleIndex;
-            FVector& Pos = Particles[ParticleIndex].Position;
-            FVector Bottom = LocalCenter - UpCapsule * HalfHeightCylinder;
-            FVector Top = LocalCenter + UpCapsule * HalfHeightCylinder;
-
-            FVector AB = Top - Bottom;
-            FVector AP = Pos - Bottom;
-            float T = FMath::Clamp(FVector::DotProduct(AP, AB) / FVector::DotProduct(AB, AB), 0.f, 1.f);
-            FVector ClosestPoint = Bottom + T * AB;
-            FVector Offset = (Pos - ClosestPoint) / SphereRadius;
-            float Distance = Offset.Size();
-            GEngine->AddOnScreenDebugMessage(12, 1.f, FColor::Yellow, (FString::Printf(TEXT("Distance to capsule backbone: %f"), Distance)));
-            if (CheckSphereCollision(Distance, 1.f)) {
-                FVector& Vel = Particles[ParticleIndex].Velocity;
-                FVector Direction = Offset/Distance;
-                FVector OnSurfaceWorld = (1.f - Distance) * SphereRadius * Direction;
-                Pos += OnSurfaceWorld;
-                Vel = ReflectVelocity(Vel, Direction);
-                FVector WorldPos = Bounds.GetComponentTransform().TransformPosition(Pos);
-                DrawDebugLine(World, WorldPos, WorldPos + Direction * 20, FColor::Red);
-            }
+    else {
+        // Sphere: unit sphere around the origin. Capsule: unit-radius capsule along Z with half height Extent.X.
+        FVector3f Closest = FVector3f::ZeroVector;
+        if (Collider.Shape == EFluidColliderShape::Capsule) {
+            Closest.Z = FMath::Clamp(Q.Z, -Collider.Extent.X, Collider.Extent.X);
         }
+        const FVector3f Offset = Q - Closest;
+        const float Distance = Offset.Size();
+        if (Distance > 1.f) return false;
+        NormalShape = Distance > 1e-6f ? Offset / Distance : FVector3f(0.f, 0.f, 1.f);
+        DeltaShape = NormalShape * (1.f - Distance);
     }
-}
 
-bool FFluidSimulationSystem::CheckBoxCollision(const FVector& Position, const FVector& IntersectionMinBounds, const FVector& IntersectionMaxBounds) {
-    if (Position.X < IntersectionMinBounds.X || Position.X > IntersectionMaxBounds.X
-    || Position.Y < IntersectionMinBounds.Y || Position.Y > IntersectionMaxBounds.Y
-    || Position.Z < IntersectionMinBounds.Z || Position.Z > IntersectionMaxBounds.Z) {
-        return false;
-    }
+    // Positions transform with ShapeToLocal, normals with its inverse transpose.
+    const FVector3f DeltaLocal = FVector3f(Collider.ShapeToLocal.TransformVector(DeltaShape));
+    const FVector3f NormalLocal = FVector3f(Collider.LocalToShape.GetTransposed().TransformVector(NormalShape)).GetSafeNormal();
+    Position += FVector(DeltaLocal);
+    Velocity = ReflectVelocity(Velocity, FVector(NormalLocal));
     return true;
 }
 
-bool FFluidSimulationSystem::CheckSphereCellCollision(const FIntVector& CellCoords, const FVector& SphereCenter, const FVector& Radius3D) {
-    FVector CellCenter = CellToPosition(CellCoords, SmoothingRadius);
-    FVector CellMin = CellCenter - SmoothingRadius;
-    FVector CellMax = CellCenter + SmoothingRadius;
-    FVector PosToCheck = FVector((CellMin.X < SphereCenter.X ? CellMin.X : CellMax.X, 
-                               CellMin.Y < SphereCenter.Y ? CellMin.Y : CellMax.Y, 
-                               CellMin.Z < SphereCenter.Z ? CellMin.Z : CellMax.Z));
-    return CheckSphereCollision(((PosToCheck - SphereCenter) / Radius3D).Size(), 1.f);
-}
-
-bool FFluidSimulationSystem::CheckSphereCollision(const float& Distance, const float& Radius) {
-    return Distance <= Radius;
-}
-
-FVector FFluidSimulationSystem::ReflectVelocity(const FVector& Vel, const FVector& Normal) {
-    return Vel - 2.f * FVector::DotProduct(Vel, Normal) * (Normal * CollisionDampening);
-}
-
-FVector FFluidSimulationSystem::GetRotatedBoxAABBExtent(const FVector& Extent, const FQuat& Rotation) {
-    const FMatrix R = FRotationMatrix::Make(Rotation);
-    FVector NewExtent;
-    NewExtent.X = FMath::Abs(R.M[0][0]) * Extent.X + FMath::Abs(R.M[0][1]) * Extent.Y + FMath::Abs(R.M[0][2]) * Extent.Z;
-    NewExtent.Y = FMath::Abs(R.M[1][0]) * Extent.X + FMath::Abs(R.M[1][1]) * Extent.Y + FMath::Abs(R.M[1][2]) * Extent.Z;
-    NewExtent.Z = FMath::Abs(R.M[2][0]) * Extent.X + FMath::Abs(R.M[2][1]) * Extent.Y + FMath::Abs(R.M[2][2]) * Extent.Z;
-    return NewExtent;
+FVector FFluidSimulationSystem::ReflectVelocity(const FVector& Vel, const FVector& Normal) const {
+    // Only bounce the velocity component that moves into the collider; keep CollisionDampening of it
+    // (same rule as the walls of the volume).
+    const double NormalSpeed = FVector::DotProduct(Vel, Normal);
+    if (NormalSpeed >= 0.0) return Vel;
+    return Vel - (1.0 + CollisionDampening) * NormalSpeed * Normal;
 }

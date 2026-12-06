@@ -51,6 +51,13 @@ public:
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Particles")
     int NumParticlesZ = 5;
 
+	/** Radius of one particle in unscaled volume units: the spawn grid spacing is 2.1x this and the CPU debug spheres use it. Scales with the volume visually only. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Particles", meta = (ClampMin = "0.01", UIMin = "0.1", ToolTip = "Radius of one particle in unscaled volume units. Spawn spacing is 2.1x this; also the size of the CPU debug spheres."))
+	float ParticleSize = 1.0f;
+
+	/** Maximum number of particles the GPU solver accepts (NumParticlesX * Y * Z). */
+	static constexpr int32 MaxGPUParticles = 262144;
+
     UPROPERTY(EditAnywhere, Category = "Particles")
 	FVector3f ExtinctionCoeff = FVector3f(1.f,0.55f,0.35f);
     UPROPERTY(EditAnywhere, Category = "Particles")
@@ -86,18 +93,21 @@ public:
 	TUniquePtr<FFluidSimulationSystem> Simulation;
 	TArray<FParticle> Particles;
 	TArray<FVector3f> InitialPositions;
-	TArray<FVector> MeshPositions;
 	EAtlasVolumeState State = EAtlasVolumeState::EMPTY;
 
 public:
 	uint32 GetNumParticles();
+	/** Min/max corner of the simulation box in the unscaled local space of Bounds (= -/+ unscaled box extent). */
 	TArray<FVector> GetVolumeBounds();
 	TArray<FOverlapResult> GetCollisionOverlaps();
+	/** Overlapping box/sphere/capsule colliders, transformed into the unscaled local simulation space. */
+	TArray<FFluidCollider> GetLocalColliders();
 private:
 	void InitializeParticles();
 	void UpdateVolumeBounds();
 	void UpdateMaterials();
-	void UpdateInstances(const bool AllInstances);
+	void UpdateInstances();
+	FTransform GetInstanceWorldTransform(const FVector& LocalPosition) const;
 	FLinearColor VelocityToColor(const float& Speed);
 	void GetExternalForce();
 	void CollisionsCheck();
@@ -109,10 +119,7 @@ private:
 	UStaticMesh* DefaultSphereMesh;
 	class UInstancedStaticMeshComponent* ParticleMesh;
 
-	const float SphereRadius = 1.0f;
 	const float FixedTimeStep = 1.f/60.f;
-	const int SetPositionsCount = 60;
 	float TotalTime = 0.0f;
-	int FrameCount = 0;
 	bool IsInitialized = false;
 };
