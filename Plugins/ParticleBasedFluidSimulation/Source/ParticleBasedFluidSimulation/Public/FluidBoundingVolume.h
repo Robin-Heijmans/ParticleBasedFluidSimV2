@@ -33,7 +33,6 @@ protected:
 	virtual void BeginPlay() override;
 
 	virtual void OnRegister() override;
-
 	virtual void OnUnregister() override;
 
 	// Called every frame
@@ -65,21 +64,21 @@ public:
     UPROPERTY(EditAnywhere, Category = "Atlas/Particles")
 	float MarchStepSize = 0.02f;
     UPROPERTY(EditAnywhere, Category = "Atlas/Particles")
-	float LightStepSize = 0.4f;
+	float LightStepSize = 0.2f;
     UPROPERTY(EditAnywhere, Category = "Atlas/Particles")
-	float DensityStepSize = 0.5f;
+	float DensityStepSize = 0.25f;
     UPROPERTY(EditAnywhere, Category = "Atlas/Particles")
-	float DensityMultiplier = 25.f;
+	float DensityMultiplier = 2.f;
     UPROPERTY(EditAnywhere, Category = "Atlas/Particles")
 	float indexOfRefraction = 1.33f;
     UPROPERTY(EditAnywhere, Category = "Atlas/Particles")
 	int32 NumRefraction = 4;
     UPROPERTY(EditAnywhere, Category = "Atlas/Particles")
 	float SmoothingRadius = 3.0;
-	
+
 	UFUNCTION(CallInEditor, Category = "Atlas/Particles")
-    void GenerateParticleBuffers();	
-    
+    void GenerateParticleBuffers();
+
     UFUNCTION(CallInEditor, Category = "Atlas/Particles")
     void RemoveParticleBuffers();
 

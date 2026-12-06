@@ -68,8 +68,12 @@ void UFluidBoundingVolumeComponent::OnRegister()
 {
     Super::OnRegister();
     UpdateVolumeBounds();
-    //GEngine->AddOnScreenDebugMessage(-1, 5.f, FColor::Red, (FString::Printf(TEXT("On Register"))));
 
+    if (!IsInitialized) {
+        InitializeParticles();
+        UpdateInstances(true);
+        UpdateMaterials();
+    }
 }
 
 void UFluidBoundingVolumeComponent::OnUnregister() {
