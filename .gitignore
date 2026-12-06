@@ -81,3 +81,5 @@ DerivedDataCache/*
 
 .ignore
 fluid_simulation.code-workspace
+# Claude Code agent worktrees
+.claude/worktrees/

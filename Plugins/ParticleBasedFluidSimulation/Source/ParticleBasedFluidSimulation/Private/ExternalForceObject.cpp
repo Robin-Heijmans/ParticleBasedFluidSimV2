@@ -27,6 +27,19 @@ void UExternalForceComponent::BeginPlay() {
 
 void UExternalForceComponent::OnRegister()
 {
+    // Levels saved while ExternalForceMesh was not a UPROPERTY have it attached to the Blueprint template
+    // component. Re-attach it to this instance before it registers (same fix as UFluidBoundingVolumeComponent).
+    if (!IsTemplate() && ExternalForceMesh && ExternalForceMesh->GetAttachParent() != this)
+    {
+        if (ExternalForceMesh->IsRegistered())
+        {
+            ExternalForceMesh->AttachToComponent(this, FAttachmentTransformRules::KeepRelativeTransform);
+        }
+        else
+        {
+            ExternalForceMesh->SetupAttachment(this);
+        }
+    }
     Super::OnRegister();
 
     if (ExternalForceMesh && ExternalForceMesh->GetStaticMesh())

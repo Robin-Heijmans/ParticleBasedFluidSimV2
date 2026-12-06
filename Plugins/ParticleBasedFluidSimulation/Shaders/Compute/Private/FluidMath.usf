@@ -3,12 +3,25 @@
 #include "/Shaders/Compute/Headers/SpatialHash3D.ush"
 #include "/Shaders/Compute/Headers/SmoothingKernels.ush"
 
+// Simulation space: all positions, velocities, bounds and settings are in the UNSCALED local space of the
+// volume's Bounds box (particles in [-BoxExtent, +BoxExtent]). See FluidSimulationSystem.h.
+// Keep this file in sync with the CPU reference solver (FluidSimulationSystem.cpp).
+
+// Pressure model: see the comment at the top of FluidSimulationSystem.cpp (based on Sebastian Lague's fluid simulation).
+// Density divisors are floored at MIN_DENSITY_FRACTION * TargetDensity (FluidMinDensityFraction on the CPU).
+#define MIN_DENSITY_FRACTION 0.25f
+// Absolute floor for density and near-density divisors (FluidMinDensityAbsolute on the CPU).
+#define MIN_DENSITY_ABSOLUTE 1e-6f
+// Neighbours closer than this fraction of SmoothingRadius are coincident (FluidCoincidentDistance on the CPU).
+#define COINCIDENT_DISTANCE 1e-4f
+// Particles clamped to a wall end up 1-2x this fraction of SmoothingRadius inside it (FluidWallInset on the CPU).
+#define WALL_INSET 1e-3f
 
 struct FFluidVolumeLocal {
     // Volume Data
     float3 MinBounds;  // Min Bounds
     float3 MaxBounds;      // Max Bounds
-    
+
 };
 
 ConstantBuffer<FFluidVolumeLocal> Bounds;
@@ -18,12 +31,14 @@ RWStructuredBuffer<float3> Positions;
 RWStructuredBuffer<float3> PredictedPositions;
 RWStructuredBuffer<float3> Velocities;
 RWStructuredBuffer<float> Densities;
+RWStructuredBuffer<float> NearDensities;
 RWStructuredBuffer<uint3> SpatialIndices; //uint3(index, hash, key)
 RWStructuredBuffer<uint> SpatialOffsets;
 
 // Settings
 float PressureAmplifier;
 float TargetDensity;
+float NearPressureMultiplier;
 float CollisionDampening;
 float SmoothingRadius;
 float ViscosityStrength;
@@ -31,54 +46,90 @@ float DeltaTime;
 float3 Gravity;
 uint NumParticles;
 
-// Collision Params
-float4x4 OtherLocalTransform;
-float4x4 OtherLocalTransformInverse;
-float3 OtherLocalExtent;
-float3 LocalScale;
-float3 LocalCenter;
+// Collision Params (one collider per dispatch, see FFluidCollider in FluidSimulationSystem.h)
+// UE row-vector convention: P' = mul(float4(P, 1), M).
+float4x4 OtherLocalTransform;           // collider shape space -> simulation local space
+float4x4 OtherLocalTransformInverse;    // simulation local space -> collider shape space
+float3 OtherLocalExtent;                // box: half extent in shape space; capsule: x = cylinder half height (radius 1); sphere: unused (radius 1)
+float PenetrationStrength;              // extra push-out velocity per unit of penetration depth (local units)
 
+// Never negative: below the target density particles do not pull each other in (tensile instability / clumping).
 float ConvertDensityToPressure(float Density) {
-    return (Density - TargetDensity) * PressureAmplifier;
+    return max(Density - TargetDensity, 0.0f) * PressureAmplifier;
+}
+
+// Always >= 0: short-range repulsion that keeps particles from clumping into one point.
+float ConvertNearDensityToNearPressure(float NearDensity) {
+    return NearDensity * NearPressureMultiplier;
+}
+
+// Integer hash (lowbias32). Must match FluidHash in FluidSimulationSystem.cpp bit for bit.
+uint FluidHash(uint X) {
+    X ^= X >> 16; X *= 0x7feb352du;
+    X ^= X >> 15; X *= 0x846ca68bu;
+    X ^= X >> 16;
+    return X;
+}
+
+// Unit direction from particle A to particle B when they sit on top of each other.
+// Same pair -> same axis; swapping A and B flips the sign, so the pair is pushed apart.
+// Mirrors CoincidentDirection in FluidSimulationSystem.cpp.
+float3 CoincidentDirection(uint A, uint B) {
+    uint Lo = min(A, B);
+    uint Hi = max(A, B);
+    uint Seed = FluidHash(Lo ^ FluidHash(Hi));
+    float3 Dir = float3(
+        float(FluidHash(Seed)      & 0xFFFFu) / 32767.5f - 1.0f,
+        float(FluidHash(Seed + 1u) & 0xFFFFu) / 32767.5f - 1.0f,
+        float(FluidHash(Seed + 2u) & 0xFFFFu) / 32767.5f - 1.0f);
+    float Len = length(Dir);
+    Dir = Len > 1e-3f ? Dir / Len : float3(0.0f, 0.0f, 1.0f);
+    return A < B ? Dir : -Dir;
 }
 
 void ResolveCollisions(uint ParticleIndex) {
-    float3 LocalPos = Positions[ParticleIndex];
-    if (LocalPos.x <= Bounds.MinBounds.x || LocalPos.x >= Bounds.MaxBounds.x) {
-        Positions[ParticleIndex].x = clamp(LocalPos.x, Bounds.MinBounds.x, Bounds.MaxBounds.x);
-        Velocities[ParticleIndex].x *= -1.f * CollisionDampening;
-    }
-    if (LocalPos.y <= Bounds.MinBounds.y || LocalPos.y >= Bounds.MaxBounds.y) {
-        Positions[ParticleIndex].y = clamp(LocalPos.y, Bounds.MinBounds.y, Bounds.MaxBounds.y);
-        Velocities[ParticleIndex].y *= -1.f * CollisionDampening;
-    }
-    if (LocalPos.z <= Bounds.MinBounds.z || LocalPos.z >= Bounds.MaxBounds.z) {
-        Positions[ParticleIndex].z = clamp(LocalPos.z, Bounds.MinBounds.z, Bounds.MaxBounds.z);
-        Velocities[ParticleIndex].z *= -1.f * CollisionDampening;
-    }
+    // Clamp into the box and only bounce velocity that points out of the box, so a particle resting on a wall
+    // is not flipped back into it every step. Same as FFluidSimulationSystem::ResolveCollisions.
+    // Clamp a tiny, per-particle distance inside the wall, so particles pushed into the same corner do not land on
+    // exactly the same point every step.
+    float3 Pos = Positions[ParticleIndex];
+    float3 Vel = Velocities[ParticleIndex];
+    float Inset = SmoothingRadius * WALL_INSET * (1.0f + float(FluidHash(ParticleIndex) & 1023u) / 1023.0f);
+
+    if (Pos.x < Bounds.MinBounds.x)      { Pos.x = Bounds.MinBounds.x + Inset; Vel.x =  abs(Vel.x) * CollisionDampening; }
+    else if (Pos.x > Bounds.MaxBounds.x) { Pos.x = Bounds.MaxBounds.x - Inset; Vel.x = -abs(Vel.x) * CollisionDampening; }
+    if (Pos.y < Bounds.MinBounds.y)      { Pos.y = Bounds.MinBounds.y + Inset; Vel.y =  abs(Vel.y) * CollisionDampening; }
+    else if (Pos.y > Bounds.MaxBounds.y) { Pos.y = Bounds.MaxBounds.y - Inset; Vel.y = -abs(Vel.y) * CollisionDampening; }
+    if (Pos.z < Bounds.MinBounds.z)      { Pos.z = Bounds.MinBounds.z + Inset; Vel.z =  abs(Vel.z) * CollisionDampening; }
+    else if (Pos.z > Bounds.MaxBounds.z) { Pos.z = Bounds.MaxBounds.z - Inset; Vel.z = -abs(Vel.z) * CollisionDampening; }
+
+    Positions[ParticleIndex] = Pos;
+    Velocities[ParticleIndex] = Vel;
 }
 
 float3 ReflectVelocity(float3 Vel, float3 Normal) {
-    return Vel - 2.f * dot(Vel, Normal) * (Normal * CollisionDampening);
+    // Only bounce the velocity component that moves into the collider; keep CollisionDampening of it.
+    float NormalSpeed = dot(Vel, Normal);
+    if (NormalSpeed >= 0.0f) return Vel;
+    return Vel - (1.0f + CollisionDampening) * NormalSpeed * Normal;
 }
 
-bool CheckBoxCollision(float3 Position, float3 IntersectionMinBounds, float3 IntersectionMaxBounds) {
-    if (Position.x < IntersectionMinBounds.x || Position.x > IntersectionMaxBounds.x
-    || Position.y < IntersectionMinBounds.y || Position.y > IntersectionMaxBounds.y
-    || Position.z < IntersectionMinBounds.z || Position.z > IntersectionMaxBounds.z) {
-        return false;
-    }
-    return true;
-}
-
-bool CheckSphereCollision(float Distance, float Radius) {
-    return Distance <= Radius;
+// Applies a push-out given in collider shape space and bounces the velocity off the shape-space normal.
+void ApplyColliderResponse(uint ParticleIndex, float3 DeltaShape, float3 NormalShape) {
+    // Positions transform with OtherLocalTransform, normals with its inverse transpose:
+    // mul(M, v) == mul(v, transpose(M)).
+    float3 DeltaLocal = mul(float4(DeltaShape, 0.0f), OtherLocalTransform).xyz;
+    float3 NormalLocal = normalize(mul(OtherLocalTransformInverse, float4(NormalShape, 0.0f)).xyz);
+    Positions[ParticleIndex] += DeltaLocal;
+    // Bounce, then add momentum proportional to the penetration depth along the normal (same as the CPU solver).
+    Velocities[ParticleIndex] = ReflectVelocity(Velocities[ParticleIndex], NormalLocal) + NormalLocal * (PenetrationStrength * length(DeltaLocal));
 }
 
 [numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
 void ExternalForces (uint3 id : SV_DispatchThreadID) {
     if (id.x >= NumParticles) return;
 
+    // Gravity is already rotated into local space on the CPU (magnitude not scaled).
     Velocities[id.x] += Gravity * DeltaTime;
 
     PredictedPositions[id.x] = Positions[id.x] + Velocities[id.x] * 1.0 / 120.0; // Fixed LookAheadTimeStep
@@ -103,14 +154,16 @@ void CalculateDensity (uint3 id : SV_DispatchThreadID) {
     int3 centreCoords = PositionToCellCoords(pos, SmoothingRadius);
     float sqrRadius = SmoothingRadius * SmoothingRadius;
 
+    // Includes the particle itself (distance 0), so both densities are > 0.
     float density = 0.0f;
+    float nearDensity = 0.0f;
 
     for (int cellOffset = 0; cellOffset < 27; cellOffset++) {
         uint hash = HashCell(centreCoords + offsets3D[cellOffset]);
         uint key = GetKeyFromHash(hash, NumParticles);
         uint currIndex = SpatialOffsets[key];
 
-        for (int i = currIndex; i < NumParticles; i++) {
+        for (uint i = currIndex; i < NumParticles; i++) {
             uint3 indexData = SpatialIndices[i];
 
             if (indexData[2] != key) break;
@@ -120,10 +173,12 @@ void CalculateDensity (uint3 id : SV_DispatchThreadID) {
             if (sqrDistance <= sqrRadius) {
                 float distance = sqrt(sqrDistance);
                 density += SmoothingKernel(distance, SmoothingRadius); // assuming mass = 1.0f
+                nearDensity += NearDensityKernel(distance, SmoothingRadius);
             }
         }
     }
     Densities[id.x] = density;
+    NearDensities[id.x] = nearDensity;
 }
 
 [numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
@@ -134,8 +189,10 @@ void CalculatePressureForce (uint3 id : SV_DispatchThreadID) {
     int3 centreCoords = PositionToCellCoords(pos, SmoothingRadius);
     float sqrRadius = SmoothingRadius * SmoothingRadius;
 
+    float minDensity = max(TargetDensity * MIN_DENSITY_FRACTION, MIN_DENSITY_ABSOLUTE);
     float density = Densities[id.x];
     float pressure = ConvertDensityToPressure(density);
+    float nearPressure = ConvertNearDensityToNearPressure(NearDensities[id.x]);
     float3 pressureForce = float3(0.0f, 0.0f, 0.0f);
 
     for (int cellOffset = 0; cellOffset < 27; cellOffset++) {
@@ -143,25 +200,28 @@ void CalculatePressureForce (uint3 id : SV_DispatchThreadID) {
         uint key = GetKeyFromHash(hash, NumParticles);
         uint currIndex = SpatialOffsets[key];
 
-        for (int i = currIndex; i < NumParticles; i++) {
+        for (uint i = currIndex; i < NumParticles; i++) {
             uint3 indexData = SpatialIndices[i];
 
             if (indexData[2] != key) break;
             if (indexData[0] == id.x) continue;
-            //if (indexData[1] != hash) continue;
             uint particleIndex = indexData[0];
             float3 offset = PredictedPositions[particleIndex] - pos;
             float sqrDistance = dot(offset, offset);
             if (sqrDistance <= sqrRadius) {
                 float distance = sqrt(sqrDistance);
-                float3 direction = distance == 0 ? float3(0.0f, 0.0f, 1.0f) : offset / distance;
-                float slope = SmoothingKernelDerivative(distance, SmoothingRadius);
-                float sharedPressure = (ConvertDensityToPressure(Densities[particleIndex]) + pressure) * 0.5f;
-                pressureForce += sharedPressure * direction * slope / min(density, 0.2f);
+                // Unit vector towards the neighbour; the kernel slopes are negative, so positive pressure pushes away.
+                float3 direction = distance > COINCIDENT_DISTANCE * SmoothingRadius ? offset / distance : CoincidentDirection(id.x, particleIndex);
+                float neighbourDensity = Densities[particleIndex];
+                float neighbourNearDensity = NearDensities[particleIndex];
+                float sharedPressure = (ConvertDensityToPressure(neighbourDensity) + pressure) * 0.5f;
+                float sharedNearPressure = (ConvertNearDensityToNearPressure(neighbourNearDensity) + nearPressure) * 0.5f;
+                pressureForce += direction * (SmoothingKernelDerivative(distance, SmoothingRadius) * sharedPressure / max(neighbourDensity, minDensity));
+                pressureForce += direction * (NearDensityKernelDerivative(distance, SmoothingRadius) * sharedNearPressure / max(neighbourNearDensity, MIN_DENSITY_ABSOLUTE));
             }
         }
     }
-    float3 pressureAcceleration = -pressureForce / density;
+    float3 pressureAcceleration = pressureForce / max(density, minDensity);
     Velocities[id.x] += pressureAcceleration * DeltaTime;
 }
 
@@ -181,12 +241,11 @@ void CalculateViscosityForce (uint3 id : SV_DispatchThreadID) {
         uint key = GetKeyFromHash(hash, NumParticles);
         uint currIndex = SpatialOffsets[key];
 
-        for (int i = currIndex; i < NumParticles; i++) {
+        for (uint i = currIndex; i < NumParticles; i++) {
             uint3 indexData = SpatialIndices[i];
 
             if (indexData[2] != key) break;
             if (indexData[0] == id.x) continue;
-            //if (indexData[1] != hash) continue;
             uint particleIndex = indexData[0];
             float3 offset = PredictedPositions[particleIndex] - pos;
             float sqrDistance = dot(offset, offset);
@@ -196,7 +255,7 @@ void CalculateViscosityForce (uint3 id : SV_DispatchThreadID) {
             }
         }
     }
-    Velocities[id.x] += viscosityForce * ViscosityStrength * DeltaTime; 
+    Velocities[id.x] += viscosityForce * ViscosityStrength * DeltaTime;
 }
 
 [numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
@@ -211,79 +270,51 @@ void UpdatePositions (uint3 id : SV_DispatchThreadID) {
 void ResolveBoxCollisions (uint3 id : SV_DispatchThreadID) {
     if (id.x >= NumParticles) return;
 
-    float3 Pos = Positions[id.x];
-    float3 Offset = mul(float4(Pos, 1.0f), OtherLocalTransformInverse).xyz;
-    if (CheckBoxCollision(Offset, -OtherLocalExtent, OtherLocalExtent)) {
-        float3 Vel = Velocities[id.x];
-        float3 Direction = normalize(Offset);
+    float3 Q = mul(float4(Positions[id.x], 1.0f), OtherLocalTransformInverse).xyz;
+    float3 E = OtherLocalExtent;
+    if (any(abs(Q) > E)) return;
 
-        float3 AbsDir = abs(Direction);
-        float AxisBound = 0.f;
-        float Distance = 0.f;
-        if (AbsDir.x > AbsDir.y && AbsDir.x > AbsDir.z) {
-            float3 localAxis = float3(sign(Direction.x), 0, 0);
-            Direction = normalize(mul(float4(localAxis, 0), OtherLocalTransform).xyz);
-            AxisBound = OtherLocalExtent.x;
-            Distance = abs(Offset.x);
-        }
-        else if (AbsDir.y > AbsDir.z) {
-            float3 localAxis = float3(0, sign(Direction.y), 0);
-            Direction = normalize(mul(float4(localAxis, 0), OtherLocalTransform).xyz);
-            AxisBound = OtherLocalExtent.y;
-            Distance = abs(Offset.y);
-        }
-        else {
-            float3 localAxis = float3(0, 0, sign(Direction.z));
-            Direction = normalize(mul(float4(localAxis, 0), OtherLocalTransform).xyz);
-            AxisBound = OtherLocalExtent.z;
-            Distance = abs(Offset.z);
-        }
-        float3 OnSurfaceWorld = ((AxisBound - Distance)) * LocalScale * Direction;
-        Positions[id.x] += OnSurfaceWorld;
-        Velocities[id.x] = ReflectVelocity(Vel, Direction);
-    }
+    // Leave through the face with the smallest penetration, measured in local units.
+    float3 Depth = (E - abs(Q)) * float3(
+        length(mul(float4(1, 0, 0, 0), OtherLocalTransform).xyz),
+        length(mul(float4(0, 1, 0, 0), OtherLocalTransform).xyz),
+        length(mul(float4(0, 0, 1, 0), OtherLocalTransform).xyz));
+
+    float3 Axis = float3(1, 0, 0);
+    if (Depth.y < Depth.x && Depth.y <= Depth.z) Axis = float3(0, 1, 0);
+    else if (Depth.z < Depth.x && Depth.z < Depth.y) Axis = float3(0, 0, 1);
+
+    float QAxis = dot(Q, Axis);
+    float Sign = QAxis < 0.0f ? -1.0f : 1.0f;
+    float3 NormalShape = Axis * Sign;
+    float3 DeltaShape = NormalShape * (dot(E, Axis) - abs(QAxis));
+    ApplyColliderResponse(id.x, DeltaShape, NormalShape);
 }
 
 [numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
 void ResolveSphereCollisions (uint3 id : SV_DispatchThreadID) {
     if (id.x >= NumParticles) return;
 
-    float3 Pos = Positions[id.x];
-    float3 Offset = mul(float4(Pos, 1.0f), OtherLocalTransformInverse).xyz / OtherLocalExtent;
-    float Distance = length(Offset);
-    if (CheckSphereCollision(Distance, 1.f)) {
-        float3 Vel = Velocities[id.x];
-        // OtherLocalTransform == NormalMatrix
-        float3 Direction = normalize(mul(float4(Offset/Distance, 0), OtherLocalTransform).xyz); 
-        // LocalScale = ObjectExtent
-        float3 OnSurfaceWorld = (1.f - Distance) * LocalScale * Direction; 
-        Positions[id.x] += OnSurfaceWorld;
-        Velocities[id.x] = ReflectVelocity(Vel, Direction);
-    }
+    // Unit sphere around the shape-space origin.
+    float3 Q = mul(float4(Positions[id.x], 1.0f), OtherLocalTransformInverse).xyz;
+    float Distance = length(Q);
+    if (Distance > 1.0f) return;
+
+    float3 NormalShape = Distance > 1e-6f ? Q / Distance : float3(0.0f, 0.0f, 1.0f);
+    ApplyColliderResponse(id.x, NormalShape * (1.0f - Distance), NormalShape);
 }
 
 [numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
 void ResolveCapsuleCollisions (uint3 id : SV_DispatchThreadID) {
     if (id.x >= NumParticles) return;
 
-    float3 Pos = Positions[id.x];
-    // OtherLocalExtent = UpCapsule * HalfHeightCylinder
-    float3 Bottom = LocalCenter - OtherLocalExtent;
-    float3 Top = LocalCenter + OtherLocalExtent;
-
-    float3 AB = Top - Bottom;
-    float3 AP = Pos - Bottom;
-    float T = clamp(dot(AP, AB) / dot(AB, AB), 0.f, 1.f);
-    float3 ClosestPoint = Bottom + T * AB;
-
-    // LocalScale.x = SphereRadius
-    float3 Offset = (Pos - ClosestPoint) / LocalScale.x; 
+    // Unit-radius capsule along shape-space Z, cylinder half height OtherLocalExtent.x.
+    float3 Q = mul(float4(Positions[id.x], 1.0f), OtherLocalTransformInverse).xyz;
+    float3 Closest = float3(0.0f, 0.0f, clamp(Q.z, -OtherLocalExtent.x, OtherLocalExtent.x));
+    float3 Offset = Q - Closest;
     float Distance = length(Offset);
-    if (CheckSphereCollision(Distance, 1.f)) {
-        float3 Vel = Velocities[id.x];
-        float3 Direction = Offset/Distance;
-        float3 OnSurfaceWorld = (1.f - Distance) * LocalScale.x * Direction;
-        Positions[id.x] += OnSurfaceWorld;
-        Velocities[id.x] = ReflectVelocity(Vel, Direction);
-    }
+    if (Distance > 1.0f) return;
+
+    float3 NormalShape = Distance > 1e-6f ? Offset / Distance : float3(0.0f, 0.0f, 1.0f);
+    ApplyColliderResponse(id.x, NormalShape * (1.0f - Distance), NormalShape);
 }

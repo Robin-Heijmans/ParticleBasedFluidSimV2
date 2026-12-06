@@ -7,6 +7,7 @@
 #include "DataDrivenShaderPlatformInfo.h"
 #include "PostProcess/PostProcessMaterial.h"
 #include "SceneView.h"
+#include "UObject/ObjectKey.h"
 
 #include "ParticleLibrary.h"
 #include "Shaders.h"
@@ -31,8 +32,16 @@ private:
 
 	void ReleaseBufferComponents(UFluidBoundingVolumeComponent* FluidComp);
 	void GenerateBufferComponents(UFluidBoundingVolumeComponent* FluidComp);
+	// Game thread: copy the volume's FFluidGPUSettings to its UParticleBuffers (render thread).
+	void PushGPUSettings(UFluidBoundingVolumeComponent* FluidComp, float StepDeltaTime);
 
-	float TotalTime = 0.0f;
+	// Game thread: fixed-step accumulator per world (editor world, PIE worlds, ...).
+	struct FSimClock
+	{
+		float TotalTime = 0.0f;
+		uint64 LastFrame = MAX_uint64;
+	};
+	TMap<TObjectKey<UWorld>, FSimClock> SimClocks;
     const float FixedTimeStep = 1.f / 60.f;
 	bool bIsReleasing = false;
 };

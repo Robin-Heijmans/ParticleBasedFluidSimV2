@@ -27,6 +27,7 @@ namespace Shaders
     // Implementations ... 
     IMPLEMENT_GLOBAL_SHADER(FRenderPrepShader,                          "/Shaders/Compute/RenderPrep.usf", "Compute", SF_Compute);
     IMPLEMENT_GLOBAL_SHADER(FFluidMarchShader,                          "/Shaders/Compute/FluidMarch.usf", "Compute", SF_Compute);
+    IMPLEMENT_GLOBAL_SHADER(FDensityBlurShader,                         "/Shaders/Compute/RenderPrep.usf", "Blur", SF_Compute);
 
     // Fluid Math Kernels
     IMPLEMENT_GLOBAL_SHADER(FFluidMathExternalForces,                   "/Shaders/Compute/FluidMath.usf", "ExternalForces", SF_Compute);
@@ -60,12 +61,30 @@ namespace RenderDispatch
         ShaderType::FParameters* PassParameters = GraphBuilder.AllocParameters<ShaderType::FParameters>();
         *PassParameters = Params;
 
-        const FIntVector DispatchCount(Params.DensityMapSize / 8);
+        const FIntVector DispatchCount = FComputeShaderUtils::GetGroupCount(FIntVector(Params.DensityMapSize), 8);
         TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap);
 
         return FComputeShaderUtils::AddPass(
             GraphBuilder,
             RDG_EVENT_NAME("Execute Atlas RenderPrep"),
+            ERDGPassFlags::Compute,
+            ComputeShader,
+            PassParameters,
+            DispatchCount);
+    }
+
+    FRDGPassRef BlurDensityMap(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FDensityBlurParams Params)
+    {
+        using ShaderType = Shaders::FDensityBlurShader;
+        ShaderType::FParameters* PassParameters = GraphBuilder.AllocParameters<ShaderType::FParameters>();
+        *PassParameters = Params;
+
+        const FIntVector DispatchCount = FComputeShaderUtils::GetGroupCount(FIntVector(Params.DensityMapSize), 8);
+        TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap);
+
+        return FComputeShaderUtils::AddPass(
+            GraphBuilder,
+            RDG_EVENT_NAME("Atlas DensityBlur axis %d,%d,%d r=%d", Params.BlurAxis.X, Params.BlurAxis.Y, Params.BlurAxis.Z, Params.BlurRadius),
             ERDGPassFlags::Compute,
             ComputeShader,
             PassParameters,
@@ -145,13 +164,18 @@ namespace FluidMathDispatch
 
         using SorthaderType = Shaders::FFluidMathSortSpatialLookup;
         
-        uint32 bufferCount = Params.NumParticles;
-        
+        const uint32 bufferCount = Params.NumParticles;
 
-        const FIntVector DispatchCount(FMath::DivideAndRoundUp(Params.NumParticles, uint32(32)), 1, 1);
+        // CalculateOffsets runs one thread per entry, BitonicMergeSort.usf uses 128 threads per group.
+        const FIntVector DispatchCount(FMath::DivideAndRoundUp(bufferCount, uint32(128)), 1, 1);
         TShaderMapRef<SorthaderType> SortComputeShader(GlobalShaderMap);
 
-        int numStages = static_cast<int>(FMath::Log2(static_cast<float>(FMath::RoundUpToPowerOfTwo(bufferCount))));
+        // Bitonic sort over the next power of two. Entries past bufferCount are treated as +infinity padding:
+        // the Sort kernel skips every compare whose right index is out of range (see BitonicMergeSort.usf).
+        // Each step compares PaddedCount / 2 pairs, one thread per pair (at least one group, also for < 256 entries).
+        const uint32 PaddedCount = FMath::RoundUpToPowerOfTwo(FMath::Max(bufferCount, 2u));
+        const int numStages = static_cast<int>(FMath::FloorLog2(PaddedCount));
+        const FIntVector SortDispatchCount(FMath::DivideAndRoundUp(PaddedCount / 2, uint32(128)), 1, 1);
         FRDGPassRef oldPassRef = nullptr;
         FRDGPassRef currentPassRef;
 
@@ -176,7 +200,7 @@ namespace FluidMathDispatch
                     RDG_EVENT_NAME("Sort spatial lookup table"), 
                     SortComputeShader,
                     PassParametersSort,
-                    FIntVector(FMath::RoundUpToPowerOfTwo(bufferCount) / 128, 1, 1));
+                    SortDispatchCount);
                 if (oldPassRef) {
                     GraphBuilder.AddPassDependency(oldPassRef, currentPassRef);
                 }

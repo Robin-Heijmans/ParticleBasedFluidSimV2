@@ -30,7 +30,11 @@ public:
 
 private:
 
-	UStaticMesh* DefaultCubeMesh;
-	class UInstancedStaticMeshComponent* ExternalForceMesh;
+	UPROPERTY() // keep the mesh referenced for GC
+	TObjectPtr<UStaticMesh> DefaultCubeMesh;
+	// Must be a UPROPERTY (hidden): without it, Blueprint/level instances keep the mesh attached to the Blueprint
+	// TEMPLATE component instead of the instance ("Template Mismatch during attachment"). See UFluidBoundingVolumeComponent::Bounds.
+	UPROPERTY()
+	TObjectPtr<class UInstancedStaticMeshComponent> ExternalForceMesh;
 
 };

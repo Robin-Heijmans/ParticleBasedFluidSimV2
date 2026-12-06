@@ -51,14 +51,29 @@ void FFluidExtention::BeginRenderViewFamily(FSceneViewFamily& InViewFamily)
     UWorld* World = InViewFamily.Scene->GetWorld(); 
     if(World == nullptr) return;
 
-    // Advance simulation
-    if( CVarSimulation.GetValueOnRenderThread() == 1 && 
-        (World->WorldType == EWorldType::Game || World->WorldType == EWorldType::PIE) && 
-        !World->IsPaused()) 
+    // Advance simulation (game thread). Decide once per engine frame and world whether a fixed step
+    // is due, even if several view families render the same world this frame.
+    float StepDeltaTime = 0.f;
+    FSimClock& Clock = SimClocks.FindOrAdd(TObjectKey<UWorld>(World));
+    if (Clock.LastFrame != GFrameCounter)
     {
-        TotalTime += World->GetDeltaSeconds();
+        Clock.LastFrame = GFrameCounter;
+        if( CVarSimulation.GetValueOnGameThread() == 1 &&
+            (World->WorldType == EWorldType::Game || World->WorldType == EWorldType::PIE) &&
+            !World->IsPaused())
+        {
+            Clock.TotalTime += World->GetDeltaSeconds();
+        }
+        // Keep the remainder instead of resetting to 0: otherwise at ~60 fps every other frame is skipped and
+        // the simulation speed depends on the frame rate (e.g. on how much screen a large volume covers).
+        // Carry at most one step (one GPU step per frame).
+        if (Clock.TotalTime >= FixedTimeStep)
+        {
+            StepDeltaTime = FixedTimeStep;
+            Clock.TotalTime = FMath::Min(Clock.TotalTime - FixedTimeStep, FixedTimeStep);
+        }
     }
-    
+
     for (TActorIterator<AActor> ActorItr(World); ActorItr; ++ActorItr)
     {
         AActor* Actor = *ActorItr;
@@ -86,7 +101,29 @@ void FFluidExtention::BeginRenderViewFamily(FSceneViewFamily& InViewFamily)
             default:
                 break;
             }
+
+            // Push this frame's settings (B-009 contract) to the volume's GPU buffers.
+            // Render-thread code reads only this copy, never the component.
+            if (FluidComp->State == EAtlasVolumeState::SIMULATE)
+            {
+                PushGPUSettings(FluidComp, StepDeltaTime);
+            }
         }
+    }
+}
+
+void FFluidExtention::PushGPUSettings(UFluidBoundingVolumeComponent* FluidComp, float StepDeltaTime)
+{
+    TArray<USceneComponent*> Children;
+    FluidComp->GetChildrenComponents(false, Children);
+    for (USceneComponent* Child : Children)
+    {
+        UParticleBuffers* ParticleBuffers = Cast<UParticleBuffers>(Child);
+        if (!ParticleBuffers || !ParticleBuffers->IsRegistered()) continue;
+
+        FFluidGPUSettings Settings = FluidComp->MakeGPUSettings();
+        Settings.DeltaTime = StepDeltaTime;
+        ParticleBuffers->SetGPUSettings_GameThread(MoveTemp(Settings));
     }
 }
 
@@ -99,25 +136,21 @@ void FFluidExtention::PreRenderView_RenderThread(FRDGBuilder& GraphBuilder, FSce
     for (TObjectIterator<UParticleBuffers> ParticleBuffers; ParticleBuffers; ++ParticleBuffers)
     {
         if(!ParticleBuffers->bInitialized) continue;
+        // Only the volumes of the world this view renders (editor world and PIE worlds share this extension).
+        if (ParticleBuffers->OwnerScene && ParticleBuffers->OwnerScene != InView.Family->Scene) continue;
 
-        // Note: Rendering assumes this is called here
-        // NEED call this for ANY dispatch... 
+        // Note: Rendering assumes this is called here (registers buffers and builds this frame's uniform buffers)
+        // NEED call this for ANY dispatch...
         ParticleBuffers->Register(GraphBuilder);
 
-        // Particle Simlation
-        if(TotalTime > FixedTimeStep)
+        // Particle Simulation: only when a fixed step is due (DeltaTime pushed by BeginRenderViewFamily),
+        // or when the density map needs a (re)built spatial lookup (first frame, smoothing radius changed).
+        // Otherwise the persistent buffers from the last step are rendered as they are.
+        if (ParticleBuffers->NeedsSimulationDispatch())
         {
-            ParticleBuffers->SimulationSettings.DeltaTime = FixedTimeStep;
-            TotalTime = 0.f;
+            ParticleBuffers->DispatchFluidMath(GraphBuilder, GlobalShaderMap);
+            ParticleBuffers->OnSimulationDispatched();
         }
-        else
-        {
-            // pause simulation if we're only rendering
-            ParticleBuffers->SimulationSettings.DeltaTime = 0;
-        }
-
-        // Need to dispatch for rendering too...
-        ParticleBuffers->DispatchFluidMath(GraphBuilder, GlobalShaderMap);
     }
 }
 
@@ -129,14 +162,30 @@ void FFluidExtention::PrePostProcessPass_RenderThread(FRDGBuilder& GraphBuilder,
     if (CVarRendering.GetValueOnRenderThread() == 0) return;
     
     FGlobalShaderMap* GlobalShaderMap = GetGlobalShaderMap(InView.Family->GetFeatureLevel());
+
+    // Only volumes of the world this view renders (the editor world and PIE worlds share this extension),
+    // composited back to front: each volume is drawn over the scene colour that already contains the
+    // volumes behind it.
+    TArray<UParticleBuffers*, TInlineAllocator<4>> Visible;
     for (TObjectIterator<UParticleBuffers> ParticleBuffers; ParticleBuffers; ++ParticleBuffers)
     {
-        if(!ParticleBuffers->bInitialized) continue;
+        if (!ParticleBuffers->bInitialized) continue;
+        if (ParticleBuffers->OwnerScene && ParticleBuffers->OwnerScene != InView.Family->Scene) continue;
+        Visible.Add(*ParticleBuffers);
+    }
+    const FVector3f ViewOrigin(InView.ViewMatrices.GetViewOrigin());
+    Visible.Sort([&ViewOrigin](const UParticleBuffers& A, const UParticleBuffers& B)
+    {
+        return FVector3f::DistSquared(A.GPUSettings.LocalToWorld.GetOrigin(), ViewOrigin)
+             > FVector3f::DistSquared(B.GPUSettings.LocalToWorld.GetOrigin(), ViewOrigin);
+    });
 
+    FRDGTexture* SceneColor = Inputs.SceneTextures->GetContents()->SceneColorTexture;
+    FRDGTexture* SceneDepth = Inputs.SceneTextures->GetContents()->SceneDepthTexture;
+    for (UParticleBuffers* ParticleBuffers : Visible)
+    {
         // Note: ParticleBuffers->Register() called in the simulation step already :)
-        // Particle Rendering
-        FRDGTexture* SceneColor = Inputs.SceneTextures->GetContents()->SceneColorTexture;
-        ParticleBuffers->DispatchFluidRender(GraphBuilder, GlobalShaderMap, SceneColor, InView);
+        ParticleBuffers->DispatchFluidRender(GraphBuilder, GlobalShaderMap, SceneColor, SceneDepth, InView);
     }
 }
 
@@ -149,11 +198,10 @@ void FFluidExtention::ReleaseBufferComponents(UFluidBoundingVolumeComponent* Flu
     {
         UParticleBuffers* ParticleBuffers = nullptr;
         ParticleBuffers = dynamic_cast<UParticleBuffers*>(Child);
-        if(ParticleBuffers)
+        if(ParticleBuffers && ParticleBuffers->IsRegistered())
         {
-            FluidComp->Modify();
-            ParticleBuffers->Modify();
-            ParticleBuffers->UnregisterComponent(); // doesnt working, but doesnt break anything either
+            // No Modify(): these are runtime-only objects, touching the volume would mark the level dirty.
+            ParticleBuffers->UnregisterComponent(); // releases the GPU resources (UParticleBuffers::OnUnregister)
         }
     }
 
@@ -164,24 +212,30 @@ void FFluidExtention::ReleaseBufferComponents(UFluidBoundingVolumeComponent* Flu
 
 void FFluidExtention::GenerateBufferComponents(UFluidBoundingVolumeComponent* FluidComp)
 {
-    const uint32 NumParticles = FluidComp->GetNumParticles();
-    if(NumParticles > 5000 || NumParticles == 0)     
+    // The GPU buffers are filled from the particles the volume generated, so check that count.
+    const int32 NumParticles = FluidComp->Simulation ? FluidComp->Simulation->GetParticles().Num() : 0;
+    if(NumParticles > UFluidBoundingVolumeComponent::MaxGPUParticles || NumParticles <= 0)
     {
-        UE_LOG(LogTemp, Warning, TEXT("Atlas: Illegal NumParticles: %d"), NumParticles);
+        // Normally caught earlier by UFluidBoundingVolumeComponent::RequestGPUBuffers (with a clearer message).
+        UE_LOG(LogTemp, Warning, TEXT("Atlas: %s: cannot create GPU buffers for %d particles (allowed 1 - %d)"),
+            FluidComp->GetOwner() ? *FluidComp->GetOwner()->GetActorNameOrLabel() : *FluidComp->GetName(),
+            NumParticles, UFluidBoundingVolumeComponent::MaxGPUParticles);
+        // Do not retry every frame.
+        FluidComp->State = EAtlasVolumeState::EMPTY;
         return;
     }
 
-    UParticleBuffers* NewParticleBuffers = NewObject<UParticleBuffers>(FluidComp);
-
+    // Transient: buffers are now also generated in the level editor (B-003); they must never be saved with the
+    // level, and creating them must not mark the level dirty (no Modify()).
+    UParticleBuffers* NewParticleBuffers = NewObject<UParticleBuffers>(FluidComp, NAME_None, RF_Transient);
+    NewParticleBuffers->SetupAttachment(FluidComp);
     NewParticleBuffers->RegisterComponent();
 
-    FluidComp->Modify();
-    NewParticleBuffers->Modify();
-    NewParticleBuffers->AttachToComponent(FluidComp, FAttachmentTransformRules::KeepRelativeTransform);
+    // Render only into views of this volume's world.
+    NewParticleBuffers->OwnerScene = FluidComp->GetWorld() ? FluidComp->GetWorld()->Scene : nullptr;
 
     // Allocate Particle Buffer
     NewParticleBuffers->Initialize(FluidComp);
-    NewParticleBuffers->SimulationSettings.DeltaTime = FixedTimeStep;
 
     FluidComp->State = EAtlasVolumeState::SIMULATE;
     

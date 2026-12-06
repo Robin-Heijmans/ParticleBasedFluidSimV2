@@ -80,8 +80,41 @@ void Compute(
         DispatchThreadId.z >= DensityMapSize.z)
         return;
 
-    const float3 UVW = (float3(DispatchThreadId)) / DensityMapSize;
-    const float density = CalcDensity((UVW - 0.5) * (Bounds.MaxBounds * 2.0));
+    // Texel centre -> [0, 1]^3 -> unscaled local simulation box (same space as Positions).
+    // FluidMarch.usf SampleDensity uses the inverse of this mapping.
+    const float3 UVW = (float3(DispatchThreadId) + 0.5) / float3(DensityMapSize);
+    const float density = CalcDensity(lerp(Bounds.MinBounds, Bounds.MaxBounds, UVW));
 
     DensityMap[DispatchThreadId] = density;
+}
+
+// ---------
+// Blur: one axis of a separable Gaussian over the density map (SourceDensity -> DensityMap).
+// Render only: the simulation never reads the density map. Smooths the bump every particle leaves in
+// the iso-surface, so the water surface reads as one continuous body instead of a pile of balls.
+// Texels outside the map repeat the edge texel, so fluid resting on a box wall keeps touching it
+// (zero padding would pull the surface away from the floor and walls).
+// ---------
+Texture3D<float> SourceDensity;
+int3 BlurAxis;
+int BlurRadius;
+float BlurSigma;
+
+[numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
+void Blur(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+    if (any(DispatchThreadId >= DensityMapSize)) return;
+
+    const int3 Centre = int3(DispatchThreadId);
+    const float InvTwoSigmaSq = 1.0 / (2.0 * BlurSigma * BlurSigma);
+    float Sum = 0;
+    float WeightSum = 0;
+    for (int i = -BlurRadius; i <= BlurRadius; i++)
+    {
+        const int3 P = clamp(Centre + BlurAxis * i, 0, int3(DensityMapSize) - 1);
+        const float W = exp(-(i * i) * InvTwoSigmaSq);
+        WeightSum += W;
+        Sum += SourceDensity.Load(int4(P, 0)) * W;
+    }
+    DensityMap[DispatchThreadId] = Sum / WeightSum;
 }
