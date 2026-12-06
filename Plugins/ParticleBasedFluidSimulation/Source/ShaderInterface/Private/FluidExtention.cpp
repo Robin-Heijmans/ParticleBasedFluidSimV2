@@ -64,10 +64,13 @@ void FFluidExtention::BeginRenderViewFamily(FSceneViewFamily& InViewFamily)
         {
             Clock.TotalTime += World->GetDeltaSeconds();
         }
-        if (Clock.TotalTime > FixedTimeStep)
+        // Keep the remainder instead of resetting to 0: otherwise at ~60 fps every other frame is skipped and
+        // the simulation speed depends on the frame rate (e.g. on how much screen a large volume covers).
+        // Carry at most one step (one GPU step per frame).
+        if (Clock.TotalTime >= FixedTimeStep)
         {
             StepDeltaTime = FixedTimeStep;
-            Clock.TotalTime = 0.f;
+            Clock.TotalTime = FMath::Min(Clock.TotalTime - FixedTimeStep, FixedTimeStep);
         }
     }
 

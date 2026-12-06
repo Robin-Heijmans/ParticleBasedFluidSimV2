@@ -134,10 +134,10 @@ void UFluidBoundingVolumeComponent::InitializeParticles()
     // Spread the particles evenly over the spawn box (centred cells + 10% jitter to break symmetry).
     // The grid is built in the spawn box's own space and mapped into the simulation space with matrices,
     // so it is exact for any relative transform/scale between the spawn box and Bounds.
-    Bounds->ConditionalUpdateComponentToWorld();
-    SpawnParticlesBounds->ConditionalUpdateComponentToWorld();
-    const FMatrix SpawnToLocal = SpawnParticlesBounds->GetComponentTransform().ToMatrixWithScale()
-        * Bounds->GetComponentTransform().ToInverseMatrixWithScale();
+    // Both boxes are attached to this component (FixSubobjectAttachment), so use their RELATIVE transforms:
+    // the result cannot depend on the actor transform/scale or on world transforms that are not updated yet.
+    const FMatrix SpawnToLocal = SpawnParticlesBounds->GetRelativeTransform().ToMatrixWithScale()
+        * Bounds->GetRelativeTransform().ToInverseMatrixWithScale();
     const FVector SpawnExtent = SpawnParticlesBounds->GetUnscaledBoxExtent();
     const FIntVector Count(FMath::Max(NumParticlesX, 1), FMath::Max(NumParticlesY, 1), FMath::Max(NumParticlesZ, 1));
     const FVector Spacing = (SpawnExtent * 2.0) / FVector(Count.X, Count.Y, Count.Z);
@@ -213,13 +213,15 @@ void UFluidBoundingVolumeComponent::TickComponent(float DeltaTime, ELevelTick Ti
 
     if (RunCPU && Simulation)
     {
+        // Fixed step; keep the remainder (resetting to 0 made the step rate depend on the frame rate) but
+        // never carry more than one step, so a slow frame does not cause a burst of catch-up steps.
         if (TotalTime >= FixedTimeStep)
         {
             GetExternalForce();
             Simulation->StepSimulation(FixedTimeStep, Bounds->GetComponentQuat());
             CollisionsCheck();
             Particles = Simulation->GetParticles();
-            TotalTime = 0.0f;
+            TotalTime = FMath::Min(TotalTime - FixedTimeStep, FixedTimeStep);
             UpdateInstances();
             UpdateMaterials();
         }
