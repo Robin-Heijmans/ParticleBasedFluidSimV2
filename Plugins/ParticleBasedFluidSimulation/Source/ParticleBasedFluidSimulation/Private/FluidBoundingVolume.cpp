@@ -106,16 +106,16 @@ void UFluidBoundingVolumeComponent::OnRegister()
 
     if (IsTemplate()) return;
 
-    if (!IsInitialized) {
-        IsInitialized = true;
-        InitializeParticles();
-    }
-
     // Buffers were unregistered behind our back (level streaming, world cleanup): start again.
     if (State == EAtlasVolumeState::SIMULATE && !HasRegisteredGPUBuffers())
     {
         State = EAtlasVolumeState::EMPTY;
     }
+    // Blueprint actors register this component TWICE when they are constructed (editor property edit, World
+    // Partition load, PIE of a World Partition map): first with the Blueprint defaults, then again after the
+    // per-instance values were applied. Respawn whenever the values differ from the ones the particles were made
+    // with, otherwise the GPU buffers keep the Blueprint default particle count.
+    SyncParticlesWithProperties();
     // GPU fluid is the default: create the buffers right away, also in the level editor, so a freshly placed
     // volume shows raymarched fluid without pressing "Regenerate Fluid".
     RequestGPUBuffers();
@@ -165,6 +165,31 @@ void UFluidBoundingVolumeComponent::RegenerateFluid()
     ReleaseGPUBuffersNow();
     UpdateVolumeBounds();
     InitializeParticles();
+    RequestGPUBuffers();
+}
+
+UFluidBoundingVolumeComponent::FSpawnParams UFluidBoundingVolumeComponent::GetSpawnParams() const
+{
+    FSpawnParams Params;
+    Params.Counts = FIntVector(NumParticlesX, NumParticlesY, NumParticlesZ);
+    Params.BoxExtents = BoxExtents;
+    Params.SpawnBoxExtents = SpawnBoxExtents;
+    Params.SpawnBoxOffset = SpawnBoxOffset;
+    return Params;
+}
+
+void UFluidBoundingVolumeComponent::SyncParticlesWithProperties()
+{
+    if (Simulation) Simulation->ApplySettings(Settings);
+    if (IsInitialized && SpawnedWith == GetSpawnParams()) return;
+
+    // Buffers made from the old particles must go: GPU buffers are sized and filled once, at generation.
+    if (State == EAtlasVolumeState::SIMULATE)
+    {
+        ReleaseGPUBuffersNow();
+    }
+    UpdateVolumeBounds();
+    InitializeParticles(); // a pending GENERATE picks up these particles
     RequestGPUBuffers();
 }
 
@@ -283,6 +308,8 @@ void UFluidBoundingVolumeComponent::InitializeParticles()
 {
     Particles.Empty();
     UpdateTotalParticles();
+    IsInitialized = true;
+    SpawnedWith = GetSpawnParams();
     // Too many particles: spawn none (the GPU buffers are refused too, with a warning in RequestGPUBuffers).
     const bool bValidCount = CheckParticleCount(/*bReport*/ false);
     if (bValidCount)
@@ -353,11 +380,8 @@ void UFluidBoundingVolumeComponent::BeginPlay()
 {
 	Super::BeginPlay();
 
-    if (!IsInitialized) {
-        IsInitialized = true;
-        InitializeParticles();
-    }
-
+    // Values may have been changed after registration (construction script, spawn parameters).
+    SyncParticlesWithProperties();
     if (Simulation){
         Simulation->ApplySettings(Settings);
     }
@@ -481,11 +505,6 @@ FLinearColor UFluidBoundingVolumeComponent::VelocityToColor(const float& Speed) 
 #if WITH_EDITOR
 void UFluidBoundingVolumeComponent::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent)
 {
-    // Super re-registers the component (OnRegister). The running fluid is kept unless we regenerate below.
-    // (For a Blueprint actor instance the actor reruns its construction script instead: the component is
-    // replaced by a new one, which releases/generates via OnUnregister/OnRegister.)
-    Super::PostEditChangeProperty(PropertyChangedEvent);
-
     const FName PropertyName = PropertyChangedEvent.GetPropertyName();
     const FName MemberName = PropertyChangedEvent.GetMemberPropertyName();
     const bool bInteractive = PropertyChangedEvent.ChangeType == EPropertyChangeType::Interactive;
@@ -495,6 +514,8 @@ void UFluidBoundingVolumeComponent::PostEditChangeProperty(FPropertyChangedEvent
     if (MemberName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, NumParticlesY)) EditedAxis = &NumParticlesY;
     if (MemberName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, NumParticlesZ)) EditedAxis = &NumParticlesZ;
 
+    // Clamp BEFORE Super: for a Blueprint actor instance, Super reruns the construction script, which copies
+    // this component's values into a brand-new component and destroys this one.
     if (EditedAxis)
     {
         // Keep X * Y * Z within the GPU limit: lower the axis that was just edited.
@@ -520,6 +541,13 @@ void UFluidBoundingVolumeComponent::PostEditChangeProperty(FPropertyChangedEvent
         UpdateTotalParticles();
     }
 
+    // Native component: Super re-registers it (OnRegister respawns if the spawn values changed).
+    // Blueprint instance: Super replaces this component by a new one, whose OnRegister does the same.
+    Super::PostEditChangeProperty(PropertyChangedEvent);
+
+    // This component was replaced (construction script rerun): nothing more to do here.
+    if (!IsValid(this) || !IsRegistered()) return;
+
     if (bInteractive) return; // wait until the slider is released before respawning
 
     if (EditedAxis ||
@@ -527,8 +555,8 @@ void UFluidBoundingVolumeComponent::PostEditChangeProperty(FPropertyChangedEvent
         MemberName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, SpawnBoxExtents) ||
         MemberName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, SpawnBoxOffset))
     {
-        // Particle count/positions depend on these: release the old buffers and spawn fresh ones.
-        RegenerateFluid();
+        // Particle count/positions depend on these (no-op if OnRegister already respawned).
+        SyncParticlesWithProperties();
     }
     else if (MemberName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, Settings))
     {
@@ -547,7 +575,7 @@ void UFluidBoundingVolumeComponent::PostEditChangeProperty(FPropertyChangedEvent
 void UFluidBoundingVolumeComponent::PostEditUndo()
 {
     Super::PostEditUndo();
-    if (IsRegistered() && !IsTemplate())
+    if (IsValid(this) && IsRegistered() && !IsTemplate())
     {
         UpdateTotalParticles();
         RegenerateFluid();

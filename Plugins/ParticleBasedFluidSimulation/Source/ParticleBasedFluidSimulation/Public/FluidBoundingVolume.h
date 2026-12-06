@@ -151,6 +151,8 @@ private:
 	void UpdateTotalParticles();
 	/** Ask the render thread to create GPU buffers if this world shows fluid (Game, PIE, level editor when not playing). */
 	void RequestGPUBuffers(bool bIgnorePlayingInEditor = false);
+	/** Respawn particles (and regenerate GPU buffers) if the spawn values changed since the last spawn. */
+	void SyncParticlesWithProperties();
 	bool HasRegisteredGPUBuffers() const;
 	void UpdateDebugSpheres();
 	void InitializeParticles();
@@ -181,4 +183,18 @@ private:
 	const float FixedTimeStep = 1.f/60.f;
 	float TotalTime = 0.0f;
 	bool IsInitialized = false;
+	/** Property values the current particles were spawned with (see SyncParticlesWithProperties). */
+	struct FSpawnParams
+	{
+		FIntVector Counts = FIntVector::ZeroValue;
+		FVector BoxExtents = FVector::ZeroVector;
+		FVector SpawnBoxExtents = FVector::ZeroVector;
+		FVector SpawnBoxOffset = FVector::ZeroVector;
+		bool operator==(const FSpawnParams& Other) const
+		{
+			return Counts == Other.Counts && BoxExtents == Other.BoxExtents && SpawnBoxExtents == Other.SpawnBoxExtents && SpawnBoxOffset == Other.SpawnBoxOffset;
+		}
+	};
+	FSpawnParams GetSpawnParams() const;
+	FSpawnParams SpawnedWith;
 };
