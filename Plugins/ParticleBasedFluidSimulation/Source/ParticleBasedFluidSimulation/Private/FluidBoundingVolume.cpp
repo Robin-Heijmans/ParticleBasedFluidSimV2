@@ -357,6 +357,19 @@ void UFluidBoundingVolumeComponent::InitializeParticles()
     Simulation->ApplySettings(Settings);
 	Simulation->InitializeParticles(Particles, LocalMin, LocalMax);
 
+    // Target Density is absolute (particles per cubic unit). Far above what the spawned particles have, the pressure
+    // never pushes back and the fluid is squeezed into a flat, clumpy layer. Warn once per spawn.
+    const double SpawnVolume = 8.0 * SpawnExtent.X * SpawnExtent.Y * SpawnExtent.Z;
+    if (Particles.Num() > 0 && SpawnVolume > UE_SMALL_NUMBER)
+    {
+        const double SpawnDensity = Particles.Num() / SpawnVolume;
+        if (Settings.TargetDensity > 4.0 * SpawnDensity)
+        {
+            UE_LOG(LogTemp, Warning, TEXT("Atlas: %s: Target Density %.3f is %.0fx the density of the spawned particles (%.3f per cubic unit). The fluid will be squeezed into a dense, clumpy layer. Lower Target Density (about %.2f) or spawn the particles closer together."),
+                *GetPathName(), Settings.TargetDensity, Settings.TargetDensity / SpawnDensity, SpawnDensity, SpawnDensity);
+        }
+    }
+
     // Debug spheres only when the CPU debug option is on (thousands of instances are slow to create in the editor).
     // The GPU fluid takes its initial positions from Simulation, independent of RunCPU.
     UpdateDebugSpheres();
