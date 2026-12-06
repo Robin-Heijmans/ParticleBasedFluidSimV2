@@ -80,8 +80,10 @@ void Compute(
         DispatchThreadId.z >= DensityMapSize.z)
         return;
 
-    const float3 UVW = (float3(DispatchThreadId)) / DensityMapSize;
-    const float density = CalcDensity((UVW - 0.5) * (Bounds.MaxBounds * 2.0));
+    // Texel centre -> [0, 1]^3 -> unscaled local simulation box (same space as Positions).
+    // FluidMarch.usf SampleDensity uses the inverse of this mapping.
+    const float3 UVW = (float3(DispatchThreadId) + 0.5) / float3(DensityMapSize);
+    const float density = CalcDensity(lerp(Bounds.MinBounds, Bounds.MaxBounds, UVW));
 
     DensityMap[DispatchThreadId] = density;
 }

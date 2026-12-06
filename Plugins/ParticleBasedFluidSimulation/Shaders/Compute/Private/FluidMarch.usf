@@ -65,15 +65,18 @@ static const float DensityStepAdjustment = 0.2;
 
 static const float iorAir = 1.0;
 
-// Bounds (FFluidVolumeLocal) is the UNSCALED local simulation box. The world-space ray/box tests below
-// need the world-space half size instead (axis aligned for now; rotation is handled in B-010).
-float3 VolumeHalfSizeWS() { return FluidVolume.BoundsSize * 0.5; }
+// Space: particles and the density map live in the UNSCALED local space of the Bounds box,
+// [Bounds.MinBounds, Bounds.MaxBounds]. Rays are in world space; Environment.CubeWorldToLocal (Bounds
+// transform incl. rotation and scale) maps them into local space. UE packs matrices row-major and uses
+// row vectors, hence mul(v, M).
+float3 WorldToLocalPos(float3 WorldPos) { return mul(float4(WorldPos, 1), Environment.CubeWorldToLocal).xyz; }
+float3 WorldToLocalDir(float3 WorldDir) { return mul(float4(WorldDir, 0), Environment.CubeWorldToLocal).xyz; }
 
 const float SampleDensity(const float3 RayPos)
 {
-    // THis WORKS ?!   
-    float3 posLocal = RayPos - FluidVolume.BoundsPosition;
-    float3 UVW = (posLocal + FluidVolume.BoundsSize * 0.5) / FluidVolume.BoundsSize;
+    // Same mapping as RenderPrep.usf: local box -> [0, 1]^3 texture coordinates.
+    float3 posLocal = WorldToLocalPos(RayPos);
+    float3 UVW = (posLocal - Bounds.MinBounds) / (Bounds.MaxBounds - Bounds.MinBounds);
 
     const float3 epsilon = 0.0001;
     bool isEdge = any(UVW >= 1 - epsilon || UVW <= epsilon);
@@ -116,10 +119,12 @@ float3 GetRayDirection(float2 UV)
 }
 
 // Returns (dstToBox, dstInsideBox). If ray misses box, dstInsideBox will be zero
+// boundsMin/Max are in local space; rayOrigin/rayDir in world space. The ray is moved into local space
+// without renormalising the direction, so the returned distances stay world-space distances.
 float2 RayBoxDst(float3 boundsMin, float3 boundsMax, float3 rayOrigin, float3 rayDir)
 {
-    boundsMin += FluidVolume.BoundsPosition;
-    boundsMax += FluidVolume.BoundsPosition;
+    rayOrigin = WorldToLocalPos(rayOrigin);
+    rayDir = WorldToLocalDir(rayDir);
 
     float3 invRayDir = 1 / rayDir;
     // Adapted from: http://jcgt.org/published/0007/03/04/
@@ -146,7 +151,7 @@ float2 RayBoxDst(float3 boundsMin, float3 boundsMax, float3 rayOrigin, float3 ra
 
 bool FluidContains(const float3 RayPos)
 {
-    float2 boundsDstInfo = RayBoxDst(-VolumeHalfSizeWS(), VolumeHalfSizeWS(), RayPos, float3(0, 0, 1));
+    float2 boundsDstInfo = RayBoxDst(Bounds.MinBounds, Bounds.MaxBounds, RayPos, float3(0, 0, 1));
     return (boundsDstInfo.x <= 0 && boundsDstInfo.y > 0) && SampleDensity(RayPos) > 0;
 }
 
@@ -229,7 +234,7 @@ SurfaceInfo FindNextSurface(float3 origin, float3 RayDir, bool findNextFluidEntr
     SurfaceInfo info = (SurfaceInfo)0;
     if (dot(RayDir, RayDir) < 0.5) return info;
 
-    float2 boundsDstInfo = RayBoxDst(-VolumeHalfSizeWS(), VolumeHalfSizeWS(), origin, RayDir);
+    float2 boundsDstInfo = RayBoxDst(Bounds.MinBounds, Bounds.MaxBounds, origin, RayDir);
     float r = (RandomValue(RNG)) * Environment.MarchStepSize * 0.4 * 1.0;
     bool hasExittedFluid = !FluidContains(origin);
     origin = origin + RayDir * (boundsDstInfo.x + r);
@@ -319,7 +324,7 @@ float3 CalculateClosestFaceNormal(float3 boxSize, float3 p)
 
 float3 CalculateNormal(float3 RayPos)
 {   
-    float3 pos = RayPos - FluidVolume.BoundsPosition;
+    float3 pos = WorldToLocalPos(RayPos);
 
     const float s = 0.1;
     float3 offsetX = float3(1, 0, 0) * s;
@@ -327,18 +332,21 @@ float3 CalculateNormal(float3 RayPos)
     float3 offsetZ = float3(0, 0, 1) * s;
 
     float dx = SampleDensity(RayPos - offsetX) - SampleDensity(RayPos + offsetX);
-    float dy = SampleDensity(RayPos - offsetY) + SampleDensity(RayPos + offsetY);
+    float dy = SampleDensity(RayPos - offsetY) - SampleDensity(RayPos + offsetY);
     float dz = SampleDensity(RayPos - offsetZ) - SampleDensity(RayPos + offsetZ);
 
     float3 volumeNormal = normalize(float3(dx, dy, dz));
 
-    // Smoothly flatten normals out at boundary edges
-    float3 o = pos;
+    // Smoothly flatten normals out at boundary edges (distances in local box space)
+    const float3 boxSizeLocal = Bounds.MaxBounds - Bounds.MinBounds;
+    float3 o = boxSizeLocal * 0.5 - abs(pos);
     float faceWeight = min(o.x, min(o.y, o.z));
-    float3 faceNormal = normalize(CalculateClosestFaceNormal(FluidVolume.BoundsSize, pos));
+    // Local face normal -> world: normals transform with the inverse transpose, i.e. mul(WorldToLocal, n).
+    float3 faceNormal = normalize(mul(Environment.CubeWorldToLocal, float4(CalculateClosestFaceNormal(boxSizeLocal, pos), 0)).xyz);
     const float smoothDst = 0.3;
     const float smoothPow = 5;
-    faceWeight = (1 - smoothstep(0, smoothDst, faceWeight)) * (1 - pow(saturate(volumeNormal.y), smoothPow));
+    // UE is Z-up (Lague's original used .y)
+    faceWeight = (1 - smoothstep(0, smoothDst, faceWeight)) * (1 - pow(saturate(volumeNormal.z), smoothPow));
 
     return normalize(volumeNormal * (1 - faceWeight) + faceNormal * (faceWeight));
 }
@@ -349,7 +357,7 @@ float CalculateDensityAlongRay(float3 RayPos, float3 RayDir, float stepSize, ino
     // This happens when refract direction is calculated, but ray is totally reflected
     if (dot(RayDir, RayDir) < 0.9) return 0;
 
-    float2 boundsDstInfo = RayBoxDst(-VolumeHalfSizeWS(), VolumeHalfSizeWS(), RayPos, RayDir);
+    float2 boundsDstInfo = RayBoxDst(Bounds.MinBounds, Bounds.MaxBounds, RayPos, RayDir);
     float dstToBounds = boundsDstInfo[0];
     float dstThroughBounds = boundsDstInfo[1];
     if (dstThroughBounds <= 0) return 0;
@@ -547,7 +555,8 @@ float3 FluidMarch(float3 RayPos, float3 RayDir, float3 Scene, uint UVRNG)
 
         // If light hits the floor it will be scattered in all directions (in hemisphere)
         // Not sure how to handle this in real-time, so just break out of loop here
-        if (surfaceInfo.pos.y < -VolumeHalfSizeWS().y + 0.05)
+        // (local Z is up in UE; Lague's original tested Y)
+        if (WorldToLocalPos(surfaceInfo.pos).z < Bounds.MinBounds.z + 0.05)
         {
             break;
         }
