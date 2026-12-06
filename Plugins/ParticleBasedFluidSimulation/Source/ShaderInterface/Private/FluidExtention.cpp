@@ -181,11 +181,10 @@ void FFluidExtention::ReleaseBufferComponents(UFluidBoundingVolumeComponent* Flu
     {
         UParticleBuffers* ParticleBuffers = nullptr;
         ParticleBuffers = dynamic_cast<UParticleBuffers*>(Child);
-        if(ParticleBuffers)
+        if(ParticleBuffers && ParticleBuffers->IsRegistered())
         {
-            FluidComp->Modify();
-            ParticleBuffers->Modify();
-            ParticleBuffers->UnregisterComponent(); // doesnt working, but doesnt break anything either
+            // No Modify(): these are runtime-only objects, touching the volume would mark the level dirty.
+            ParticleBuffers->UnregisterComponent(); // releases the GPU resources (UParticleBuffers::OnUnregister)
         }
     }
 
@@ -200,19 +199,20 @@ void FFluidExtention::GenerateBufferComponents(UFluidBoundingVolumeComponent* Fl
     const int32 NumParticles = FluidComp->Simulation ? FluidComp->Simulation->GetParticles().Num() : 0;
     if(NumParticles > UFluidBoundingVolumeComponent::MaxGPUParticles || NumParticles <= 0)
     {
-        UE_LOG(LogTemp, Warning, TEXT("Atlas: Illegal NumParticles: %d (allowed 1 - %d)"), NumParticles, UFluidBoundingVolumeComponent::MaxGPUParticles);
+        // Normally caught earlier by UFluidBoundingVolumeComponent::RequestGPUBuffers (with a clearer message).
+        UE_LOG(LogTemp, Warning, TEXT("Atlas: %s: cannot create GPU buffers for %d particles (allowed 1 - %d)"),
+            FluidComp->GetOwner() ? *FluidComp->GetOwner()->GetActorNameOrLabel() : *FluidComp->GetName(),
+            NumParticles, UFluidBoundingVolumeComponent::MaxGPUParticles);
         // Do not retry every frame.
         FluidComp->State = EAtlasVolumeState::EMPTY;
         return;
     }
 
-    UParticleBuffers* NewParticleBuffers = NewObject<UParticleBuffers>(FluidComp);
-
+    // Transient: buffers are now also generated in the level editor (B-003); they must never be saved with the
+    // level, and creating them must not mark the level dirty (no Modify()).
+    UParticleBuffers* NewParticleBuffers = NewObject<UParticleBuffers>(FluidComp, NAME_None, RF_Transient);
+    NewParticleBuffers->SetupAttachment(FluidComp);
     NewParticleBuffers->RegisterComponent();
-
-    FluidComp->Modify();
-    NewParticleBuffers->Modify();
-    NewParticleBuffers->AttachToComponent(FluidComp, FAttachmentTransformRules::KeepRelativeTransform);
 
     // Allocate Particle Buffer
     NewParticleBuffers->Initialize(FluidComp);
