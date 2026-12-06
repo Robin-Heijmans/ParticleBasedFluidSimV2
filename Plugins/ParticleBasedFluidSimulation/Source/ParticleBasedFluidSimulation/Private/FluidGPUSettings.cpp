@@ -45,7 +45,8 @@ FFluidGPUSettings UFluidBoundingVolumeComponent::MakeGPUSettings() const
 	Out.NumRefractions    = static_cast<uint32>(FMath::Max(0, NumRefraction));
 
 	// --- Collisions ---
-	// Out.Colliders: filled in by B-022 (fluid-gpu-sim).
+	// World overlap query + transform into local space happen here, on the game thread.
+	Out.Colliders = GetLocalColliders();
 
 	return Out;
 }

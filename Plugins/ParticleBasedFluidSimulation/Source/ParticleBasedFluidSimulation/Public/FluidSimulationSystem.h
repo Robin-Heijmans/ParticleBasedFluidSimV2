@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "FluidParticle.h"
 #include "SpatialLookup.h"
+#include "FluidGPUSettings.h"
 
 #include "FluidSimulationSystem.generated.h"
 
@@ -43,28 +44,8 @@ struct FFluidSimSettings
 /** Densities are clamped to at least this value before dividing by them (CPU and GPU, see FluidMath.usf MIN_DENSITY). */
 static constexpr float FluidMinDensity = 1e-6f;
 
-enum class EFluidColliderShape : uint8
-{
-    Box = 0,
-    Sphere = 1,
-    Capsule = 2,
-};
-
-/**
- * A collider expressed in the simulation's unscaled local space. Matrices use the UE row-vector convention
- * (P' = P * M), the same convention the shaders use with mul(float4(P, 1), M).
- *  - Box:     shape space = the box component's local space (incl. its scale); Extent = unscaled box extent.
- *  - Sphere:  shape space = unit sphere (radius 1) at the sphere's centre; Extent unused.
- *  - Capsule: shape space = capsule frame scaled by its radius (radius 1, axis = Z); Extent.X = half height
- *             of the cylinder part in that space.
- */
-struct FFluidCollider
-{
-    EFluidColliderShape Shape = EFluidColliderShape::Box;
-    FMatrix44f ShapeToLocal = FMatrix44f::Identity;
-    FMatrix44f LocalToShape = FMatrix44f::Identity;
-    FVector3f Extent = FVector3f::ZeroVector;
-};
+// Colliders are defined in FluidGPUSettings.h (FFluidColliderGPU); the CPU solver uses the same struct.
+using FFluidCollider = FFluidColliderGPU;
 
 class FFluidSimulationSystem
 {

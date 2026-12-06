@@ -112,9 +112,9 @@ public:
 	uint32 GetNumParticles();
 	/** Min/max corner of the simulation box in the unscaled local space of Bounds (= -/+ unscaled box extent). */
 	TArray<FVector> GetVolumeBounds();
-	TArray<FOverlapResult> GetCollisionOverlaps();
+	TArray<FOverlapResult> GetCollisionOverlaps() const;
 	/** Overlapping box/sphere/capsule colliders, transformed into the unscaled local simulation space. */
-	TArray<FFluidCollider> GetLocalColliders();
+	TArray<FFluidCollider> GetLocalColliders() const;
 	// Game thread only. Snapshot of everything the GPU simulation and renderer need this frame
 	// (transform, unscaled extent, Settings, render settings). Implemented in FluidGPUSettings.cpp.
 	FFluidGPUSettings MakeGPUSettings() const;

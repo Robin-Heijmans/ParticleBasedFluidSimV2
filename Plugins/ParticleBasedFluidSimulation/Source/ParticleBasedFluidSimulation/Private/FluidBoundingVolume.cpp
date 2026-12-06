@@ -360,7 +360,7 @@ void UFluidBoundingVolumeComponent::CollisionsCheck() {
     Simulation->ResolveColliders(GetLocalColliders());
 }
 
-TArray<FFluidCollider> UFluidBoundingVolumeComponent::GetLocalColliders()
+TArray<FFluidCollider> UFluidBoundingVolumeComponent::GetLocalColliders() const
 {
     TArray<FFluidCollider> Colliders;
     if (!Bounds || !GetWorld()) return Colliders;
@@ -415,7 +415,7 @@ TArray<FFluidCollider> UFluidBoundingVolumeComponent::GetLocalColliders()
     return Colliders;
 }
 
-TArray<FOverlapResult> UFluidBoundingVolumeComponent::GetCollisionOverlaps() {
+TArray<FOverlapResult> UFluidBoundingVolumeComponent::GetCollisionOverlaps() const {
     TArray<FOverlapResult> Overlaps;
     UWorld* World = GetWorld();
     if (!World || !Bounds) return Overlaps;

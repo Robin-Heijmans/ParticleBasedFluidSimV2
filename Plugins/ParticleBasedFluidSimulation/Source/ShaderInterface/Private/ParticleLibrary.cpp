@@ -299,14 +299,10 @@ void UParticleBuffers::DispatchFluidMath(FRDGBuilder& GraphBuilder, FGlobalShade
 }
 
 void UParticleBuffers::DispatchPOCollisionResolution(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams& FluidMath) {
-    if(!ParentVolume) return;
-
-    // Colliders already transformed into the unscaled local simulation space (same data the CPU solver uses).
-    // TODO(B-022): gather these on the game thread and pass them in via the settings copy.
-    const TArray<FFluidCollider> Colliders = ParentVolume->GetLocalColliders();
+    // Colliders were gathered and transformed into the unscaled local simulation space on the game thread
+    // (MakeGPUSettings -> GetLocalColliders, same data the CPU solver uses). No world/UObject access here.
     // FluidMath.PenetrationStrength is filled from the settings copy in DispatchFluidMath.
-
-    for (const FFluidCollider& Collider : Colliders)
+    for (const FFluidColliderGPU& Collider : GPUSettings.Colliders)
     {
         FluidMath.OtherLocalTransform = Collider.ShapeToLocal;
         FluidMath.OtherLocalTransformInverse = Collider.LocalToShape;

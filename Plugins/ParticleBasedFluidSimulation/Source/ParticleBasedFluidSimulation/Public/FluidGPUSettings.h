@@ -14,10 +14,28 @@
 // (incl. scale) is only applied when drawing.
 // ---------
 
-// One collider overlapping the volume, already expressed in the volume's local simulation space.
-// Placeholder: filled in by B-022 (fluid-gpu-sim). Unused until then.
+enum class EFluidColliderShape : uint8
+{
+	Box = 0,
+	Sphere = 1,
+	Capsule = 2,
+};
+
+/**
+ * One collider overlapping the volume, already expressed in the volume's unscaled local simulation space.
+ * Used by both solvers (FFluidCollider in FluidSimulationSystem.h is an alias). Matrices use the UE
+ * row-vector convention (P' = P * M), the same convention the shaders use with mul(float4(P, 1), M).
+ *  - Box:     shape space = the box component's local space (incl. its scale); Extent = unscaled box extent.
+ *  - Sphere:  shape space = unit sphere (radius 1) at the sphere's centre; Extent unused.
+ *  - Capsule: shape space = capsule frame scaled by its radius (radius 1, axis = Z); Extent.X = half height
+ *             of the cylinder part in that space.
+ */
 struct FFluidColliderGPU
 {
+	EFluidColliderShape Shape = EFluidColliderShape::Box;
+	FMatrix44f ShapeToLocal = FMatrix44f::Identity;
+	FMatrix44f LocalToShape = FMatrix44f::Identity;
+	FVector3f Extent = FVector3f::ZeroVector;
 };
 
 struct FFluidGPUSettings
@@ -55,6 +73,6 @@ struct FFluidGPUSettings
 	uint32 NumRefractions = 4;
 
 	// --- Collisions (B-022) ---
-	// Colliders overlapping the volume this frame, in local simulation space. Empty until B-022 fills it.
+	// Colliders overlapping the volume this frame, in local simulation space (gathered on the game thread).
 	TArray<FFluidColliderGPU> Colliders;
 };
