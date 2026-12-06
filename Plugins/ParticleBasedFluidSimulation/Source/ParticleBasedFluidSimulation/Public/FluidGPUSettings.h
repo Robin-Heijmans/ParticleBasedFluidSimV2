@@ -51,9 +51,12 @@ struct FFluidGPUSettings
 	// --- Simulation (local units) ---
 	// Settings.Gravity rotated into local space (rotation only, magnitude not scaled).
 	FVector3f GravityLocal = FVector3f(0.f, 0.f, -98.1f);
-	float PressureAmplifier = 100.f;
-	float TargetDensity = 3.f;
-	float ViscosityStrength = 1.f;
+	// Defaults below only matter before MakeGPUSettings runs; the real values come from FFluidSimSettings.
+	float PressureAmplifier = 0.f;
+	float TargetDensity = 0.f;
+	// Settings.NearPressureMultiplier (always-repulsive short-range pressure).
+	float NearPressureMultiplier = 0.f;
+	float ViscosityStrength = 0.f;
 	float CollisionDampening = 0.6f;
 	float SmoothingRadius = 4.f;
 	// How hard particles are pushed out of colliders (Settings.PenetrationStrength).

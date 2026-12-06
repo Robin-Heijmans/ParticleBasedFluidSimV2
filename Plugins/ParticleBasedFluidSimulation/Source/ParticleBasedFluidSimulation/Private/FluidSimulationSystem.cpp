@@ -1,7 +1,51 @@
 #include "FluidSimulationSystem.h"
 
 FFluidSimulationSystem::FFluidSimulationSystem() {
+    FFluidSimSettings Defaults;
+    ApplySettings(Defaults);
+}
 
+// Pressure model (same as FluidMath.usf, based on Sebastian Lague's fluid simulation):
+//  - Density uses the spiky (R-r)^2 kernel, near density the sharper spiky (R-r)^3 kernel. Both include the
+//    particle itself, so they are never 0.
+//  - Pressure = max(Density - TargetDensity, 0) * PressureAmplifier only pushes: it resists compression above the
+//    rest density. It is not allowed to go negative: a negative pressure attracts neighbours, and when
+//    TargetDensity is higher than the particles can reach (it depends on the spawn spacing), that attraction
+//    pulls the particles into tight clumps (tensile instability), even with the near pressure below.
+//  - NearPressure = NearDensity * NearPressureMultiplier (also >= 0) is a sharper short-range repulsion that keeps
+//    particles from clumping or collapsing into a single point when they are squeezed together.
+//  - Acceleration of particle i (Dir = unit vector from i to neighbour j; the kernel derivatives are negative,
+//    so a positive pressure pushes i away from j):
+//      a_i = sum_j [ Dir * W'(r) * (P_i + P_j) / 2 / rho_j + Dir * Wnear'(r) * (Pn_i + Pn_j) / 2 / rhoNear_j ] / rho_i
+//  - Density divisors are floored at FluidMinDensityFraction * TargetDensity.
+//  - Coincident particles (r ~ 0) get a deterministic pseudo-random direction that is opposite for i and j,
+//    so the pair is pushed apart instead of both moving the same way.
+
+namespace
+{
+    // Integer hash (lowbias32). Must match FluidHash in FluidMath.usf bit for bit.
+    uint32 FluidHash(uint32 X)
+    {
+        X ^= X >> 16; X *= 0x7feb352du;
+        X ^= X >> 15; X *= 0x846ca68bu;
+        X ^= X >> 16;
+        return X;
+    }
+
+    // Unit direction from particle A to particle B when they sit on top of each other.
+    // Same pair -> same axis; swapping A and B flips the sign. Mirrors CoincidentDirection in FluidMath.usf.
+    FVector CoincidentDirection(uint32 A, uint32 B)
+    {
+        const uint32 Lo = FMath::Min(A, B), Hi = FMath::Max(A, B);
+        const uint32 Seed = FluidHash(Lo ^ FluidHash(Hi));
+        FVector3f Dir(
+            float(FluidHash(Seed)      & 0xFFFFu) / 32767.5f - 1.f,
+            float(FluidHash(Seed + 1u) & 0xFFFFu) / 32767.5f - 1.f,
+            float(FluidHash(Seed + 2u) & 0xFFFFu) / 32767.5f - 1.f);
+        const float Len = Dir.Size();
+        Dir = Len > 1e-3f ? Dir / Len : FVector3f(0.f, 0.f, 1.f);
+        return FVector(A < B ? Dir : -Dir);
+    }
 }
 
 void FFluidSimulationSystem::InitializeParticles(TArray<FParticle>& InParticles, FVector& MinB, FVector& MaxB) {
@@ -9,6 +53,7 @@ void FFluidSimulationSystem::InitializeParticles(TArray<FParticle>& InParticles,
     TableSize = Particles.Num();
     SpatialLookup.SetNum(TableSize);
     StartIndices.SetNum(TableSize);
+    NearDensities.Init(0.f, TableSize);
     ExternalForces.Init(FVector::ZeroVector, TableSize);
 
     MinBounds = MinB;
@@ -37,13 +82,12 @@ void FFluidSimulationSystem::StepSimulation(float DeltaTime, const FQuat& Bounds
     UpdateSpatialLookup(SmoothingRadius);
 
     for (int i = 0; i < Particles.Num(); i++) {
-        Particles[i].Density = CalculateDensity(Particles[i].PredictedPosition, i);
+        CalculateDensity(Particles[i].PredictedPosition, i);
     }
 
     for (int i = 0; i < Particles.Num(); i++) {
-        FVector PressureForce = CalculatePressureForce(Particles[i].PredictedPosition, i);
-        FVector PressureAcceleration = -PressureForce / FMath::Max(Particles[i].Density, FluidMinDensity);
-        Particles[i].Velocity += PressureAcceleration * DeltaTime;
+        // CalculatePressureForce already returns the acceleration (divided by this particle's density).
+        Particles[i].Velocity += CalculatePressureForce(Particles[i].PredictedPosition, i) * DeltaTime;
     }
 
     for (int i = 0; i < Particles.Num(); i++) {
@@ -51,9 +95,9 @@ void FFluidSimulationSystem::StepSimulation(float DeltaTime, const FQuat& Bounds
         Particles[i].Velocity += ViscosityForce * DeltaTime;
     }
 
-    for (auto& particle : Particles) {
-        particle.Position += particle.Velocity * DeltaTime;
-        ResolveCollisions(particle);
+    for (int i = 0; i < Particles.Num(); i++) {
+        Particles[i].Position += Particles[i].Velocity * DeltaTime;
+        ResolveCollisions(Particles[i], i);
     }
 }
 
@@ -61,22 +105,26 @@ void FFluidSimulationSystem::ApplySettings(FFluidSimSettings& settings) {
     Gravity = settings.Gravity;
     PressureAmplifier = settings.PressureAmplifier;
     TargetDensity = settings.TargetDensity;
+    NearPressureMultiplier = settings.NearPressureMultiplier;
     CollisionDampening = settings.CollisionDampening;
     SmoothingRadius = settings.SmoothingRadius;
     ViscosityStrength = settings.ViscosityStrength;
     PenetrationStrength = settings.PenetrationStrength;
 }
 
-void FFluidSimulationSystem::ResolveCollisions(FParticle& particle) {
+void FFluidSimulationSystem::ResolveCollisions(FParticle& particle, const int Index) {
     // Same as ResolveCollisions in FluidMath.usf: clamp into the box and only bounce velocity that points out
     // of the box, so a particle resting on a wall is not flipped back into it every step.
+    // Particles are clamped a tiny, per-particle distance inside the wall: two particles pushed into the same
+    // corner would otherwise land on exactly the same point every step and never separate.
+    const float Inset = SmoothingRadius * FluidWallInset * (1.f + float(FluidHash(uint32(Index)) & 1023u) / 1023.f);
     for (int Axis = 0; Axis < 3; Axis++) {
         if (particle.Position[Axis] < MinBounds[Axis]) {
-            particle.Position[Axis] = MinBounds[Axis];
+            particle.Position[Axis] = MinBounds[Axis] + Inset;
             particle.Velocity[Axis] = FMath::Abs(particle.Velocity[Axis]) * CollisionDampening;
         }
         else if (particle.Position[Axis] > MaxBounds[Axis]) {
-            particle.Position[Axis] = MaxBounds[Axis];
+            particle.Position[Axis] = MaxBounds[Axis] - Inset;
             particle.Velocity[Axis] = -FMath::Abs(particle.Velocity[Axis]) * CollisionDampening;
         }
     }
@@ -100,38 +148,59 @@ void FFluidSimulationSystem::UpdateSpatialLookup(const float& Radius) {
     }
 }
 
-float FFluidSimulationSystem::ConvertDensityToPressure(const float& Density) {
-    float DensityError = Density - TargetDensity;
-    return DensityError * PressureAmplifier;
+float FFluidSimulationSystem::ConvertDensityToPressure(const float& Density) const {
+    // Never negative: below the target density particles do not pull each other in (see the comment at the top).
+    return FMath::Max(Density - TargetDensity, 0.f) * PressureAmplifier;
 }
 
-float FFluidSimulationSystem::CalculateSharedPressure(const float& DensityA, const float& DensityB) {
-    float PressureA = ConvertDensityToPressure(DensityA);
-    float PressureB = ConvertDensityToPressure(DensityB);
-    return (PressureA + PressureB) *0.5f;
+float FFluidSimulationSystem::ConvertNearDensityToNearPressure(const float& NearDensity) const {
+    return NearDensity * NearPressureMultiplier;
 }
 
+// Spiky (R-r)^2, normalised over a 3D sphere: integral of 4*pi*r^2*(R-r)^2 dr = 2*pi*R^5/15.
 float FFluidSimulationSystem::SmoothingKernel(const float& Distance, const float& Radius) {
-    float Volume =  15 / (2 * PI * FMath::Pow(Radius, 5));
-    float Value = Radius-Distance;
+    if (Distance >= Radius) return 0.f;
+    const float Volume = 15.f / (2.f * PI * FMath::Pow(Radius, 5.f));
+    const float Value = Radius - Distance;
     return Value * Value * Volume;
 }
 
+// d/dr of SmoothingKernel (negative inside the radius).
 float FFluidSimulationSystem::SmoothingKernelDerivative(const float& Distance, const float& Radius) {
-    float Volume = 15 / (FMath::Pow(Radius, 5) * PI);
-    float Value = Radius - Distance;
-    return -Value * Volume;
+    if (Distance >= Radius) return 0.f;
+    const float Volume = 15.f / (PI * FMath::Pow(Radius, 5.f));
+    return -(Radius - Distance) * Volume;
 }
 
-float FFluidSimulationSystem::SmoothingKernelViscosity(const float& Distance, const float& Radius) {
-    float Volume = 315 / (64 * PI * FMath::Pow(Radius, 9));
-    float Value = Radius * Radius - Distance * Distance;
+// Spiky (R-r)^3, normalised over a 3D sphere: integral of 4*pi*r^2*(R-r)^3 dr = pi*R^6/15.
+float FFluidSimulationSystem::NearDensityKernel(const float& Distance, const float& Radius) {
+    if (Distance >= Radius) return 0.f;
+    const float Volume = 15.f / (PI * FMath::Pow(Radius, 6.f));
+    const float Value = Radius - Distance;
     return Value * Value * Value * Volume;
 }
 
-float FFluidSimulationSystem::CalculateDensity(const FVector& Position, const int Index) {
-    float Density = 0.0f;
+// d/dr of NearDensityKernel (negative inside the radius).
+float FFluidSimulationSystem::NearDensityKernelDerivative(const float& Distance, const float& Radius) {
+    if (Distance >= Radius) return 0.f;
+    const float Volume = 45.f / (PI * FMath::Pow(Radius, 6.f));
+    const float Value = Radius - Distance;
+    return -Value * Value * Volume;
+}
 
+// Poly6, normalised over a 3D sphere.
+float FFluidSimulationSystem::SmoothingKernelViscosity(const float& Distance, const float& Radius) {
+    if (Distance >= Radius) return 0.f;
+    const float Volume = 315.f / (64.f * PI * FMath::Pow(Radius, 9.f));
+    const float Value = Radius * Radius - Distance * Distance;
+    return Value * Value * Value * Volume;
+}
+
+void FFluidSimulationSystem::CalculateDensity(const FVector& Position, const int Index) {
+    float Density = 0.0f;
+    float NearDensity = 0.0f;
+
+    // Includes the particle itself (distance 0), so both densities are > 0.
     FIntVector CentreCoords = PositionToCellCoords(Position, SmoothingRadius);
     for (const auto& cellOffset : Offsets3D) {
         uint32 Key = GetKeyFromHash(HashCell(CentreCoords + cellOffset));
@@ -139,21 +208,26 @@ float FFluidSimulationSystem::CalculateDensity(const FVector& Position, const in
         for (uint32 i = StartIndex; i < TableSize; i++) {
             if (SpatialLookup[i].Key != Key) break;
             int ParticleIndex = SpatialLookup[i].ParticleIndex;
-            //if (ParticleIndex == Index) continue;
             FVector Offset = Particles[ParticleIndex].PredictedPosition - Position;
             float SqrDistance = FVector::DotProduct(Offset, Offset);
             if (SqrDistance <= (SmoothingRadius * SmoothingRadius)) {
                 float Distance = FMath::Sqrt(SqrDistance);
-                float Influence = SmoothingKernel(Distance, SmoothingRadius);
-                Density += Influence * Particles[ParticleIndex].Mass;
+                Density += SmoothingKernel(Distance, SmoothingRadius) * Particles[ParticleIndex].Mass;
+                NearDensity += NearDensityKernel(Distance, SmoothingRadius) * Particles[ParticleIndex].Mass;
             }
         }
     }
-    return Density;
+    Particles[Index].Density = Density;
+    NearDensities[Index] = NearDensity;
 }
 
 FVector FFluidSimulationSystem::CalculatePressureForce(const FVector& Position, const int Index) {
-    FVector PressureForce = FVector::ZeroVector; 
+    const float MinDensity = FMath::Max(TargetDensity * FluidMinDensityFraction, FluidMinDensityAbsolute);
+    const float Density = Particles[Index].Density;
+    const float Pressure = ConvertDensityToPressure(Density);
+    const float NearPressure = ConvertNearDensityToNearPressure(NearDensities[Index]);
+
+    FVector PressureForce = FVector::ZeroVector;
     FIntVector CentreCoords = PositionToCellCoords(Position, SmoothingRadius);
     for (const auto& cellOffset : Offsets3D) {
         uint32 Key = GetKeyFromHash(HashCell(CentreCoords + cellOffset));
@@ -166,17 +240,23 @@ FVector FFluidSimulationSystem::CalculatePressureForce(const FVector& Position, 
             float SqrDistance = FVector::DotProduct(Offset, Offset);
             if (SqrDistance <= (SmoothingRadius * SmoothingRadius)) {
                 float Distance = FMath::Sqrt(SqrDistance);
-                FVector Direction = Distance == 0 ? FVector::UpVector : Offset / Distance;
-                float Slope = SmoothingKernelDerivative(Distance, SmoothingRadius);
-                float Density = Particles[ParticleIndex].Density;
-                float SharedPressure = CalculateSharedPressure(Density, Particles[Index].Density);
-                // Divide by the neighbour's density (SPH pressure term); the clamp only prevents a division by zero.
-                PressureForce += SharedPressure * Direction * Slope * Particles[ParticleIndex].Mass / FMath::Max(Density, FluidMinDensity);
+                // Unit vector towards the neighbour; the kernel slopes are negative, so positive pressure pushes away.
+                FVector Direction = Distance > FluidCoincidentDistance * SmoothingRadius
+                    ? Offset / Distance
+                    : CoincidentDirection(uint32(Index), uint32(ParticleIndex));
+                float NeighbourDensity = Particles[ParticleIndex].Density;
+                float NeighbourNearDensity = NearDensities[ParticleIndex];
+                float SharedPressure = (Pressure + ConvertDensityToPressure(NeighbourDensity)) * 0.5f;
+                float SharedNearPressure = (NearPressure + ConvertNearDensityToNearPressure(NeighbourNearDensity)) * 0.5f;
+                float Mass = Particles[ParticleIndex].Mass;
+                PressureForce += Direction * (SmoothingKernelDerivative(Distance, SmoothingRadius) * SharedPressure * Mass / FMath::Max(NeighbourDensity, MinDensity));
+                PressureForce += Direction * (NearDensityKernelDerivative(Distance, SmoothingRadius) * SharedNearPressure * Mass / FMath::Max(NeighbourNearDensity, FluidMinDensityAbsolute));
             }
         }
     }
 
-    return PressureForce;
+    // Acceleration (force per unit density).
+    return PressureForce / FMath::Max(Density, MinDensity);
 }
 
 FVector FFluidSimulationSystem::CalculateViscosityForce(const FVector& Position, const int Index) {

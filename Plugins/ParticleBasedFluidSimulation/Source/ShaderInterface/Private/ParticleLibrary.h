@@ -66,6 +66,7 @@ private:
 	TRefCountPtr<FRDGPooledBuffer> PredictedPositions;
 	TRefCountPtr<FRDGPooledBuffer> Velocities;
 	TRefCountPtr<FRDGPooledBuffer> Densities;
+	TRefCountPtr<FRDGPooledBuffer> NearDensities;
 	TRefCountPtr<FRDGPooledBuffer> SpatialIndices;
 	TRefCountPtr<FRDGPooledBuffer> SpatialOffsets;
 	
@@ -84,6 +85,7 @@ private:
 	FRDGBufferRef PredictedPositionsRef = nullptr;
 	FRDGBufferRef VelocitiesRef = nullptr;
 	FRDGBufferRef DensitiesRef = nullptr;
+	FRDGBufferRef NearDensitiesRef = nullptr;
 	FRDGBufferRef SpatialIndicesRef = nullptr;
 	FRDGBufferRef SpatialOffsetsRef = nullptr;
 	

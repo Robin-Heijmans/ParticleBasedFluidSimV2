@@ -90,6 +90,7 @@ void UParticleBuffers::Initialize(UFluidBoundingVolumeComponent* Volume)
         FRDGBufferRef TmpPredictedPositionsRef   = GraphBuilder.CreateBuffer(PredictedPositionsDesc,    TEXT("Atlas PredictedPositions " + (buffer_count)));
         FRDGBufferRef TmpVelocitiesRef           = GraphBuilder.CreateBuffer(VelocitiesDesc,            TEXT("Atlas Velocities " + (buffer_count)));
         FRDGBufferRef TmpDensitiesRef            = GraphBuilder.CreateBuffer(DensitiesDesc,             TEXT("Atlas Densities " + (buffer_count)));
+        FRDGBufferRef TmpNearDensitiesRef        = GraphBuilder.CreateBuffer(DensitiesDesc,             TEXT("Atlas NearDensities " + (buffer_count)));
         FRDGBufferRef TmpSpatialIndicesRef       = GraphBuilder.CreateBuffer(SpatialIndicesDesc,        TEXT("Atlas SpatialIndices " + (buffer_count)));
         FRDGBufferRef TmpSpatialOffsetsRef       = GraphBuilder.CreateBuffer(SpatialOffsetsDesc,        TEXT("Atlas SpatialOffsets " + (buffer_count)));
 
@@ -97,6 +98,7 @@ void UParticleBuffers::Initialize(UFluidBoundingVolumeComponent* Volume)
         PredictedPositions    = GraphBuilder.ConvertToExternalBuffer(TmpPredictedPositionsRef);
         Velocities            = GraphBuilder.ConvertToExternalBuffer(TmpVelocitiesRef        );
         Densities             = GraphBuilder.ConvertToExternalBuffer(TmpDensitiesRef         );
+        NearDensities         = GraphBuilder.ConvertToExternalBuffer(TmpNearDensitiesRef     );
         SpatialIndices        = GraphBuilder.ConvertToExternalBuffer(TmpSpatialIndicesRef    );
         SpatialOffsets        = GraphBuilder.ConvertToExternalBuffer(TmpSpatialOffsetsRef    );
 
@@ -104,6 +106,7 @@ void UParticleBuffers::Initialize(UFluidBoundingVolumeComponent* Volume)
         PredictedPositionsRef   = GraphBuilder.RegisterExternalBuffer(PredictedPositions,   TEXT("Atlas PredictedPositions " + (buffer_count)));
         VelocitiesRef           = GraphBuilder.RegisterExternalBuffer(Velocities        ,   TEXT("Atlas Velocities " + (buffer_count)));
         DensitiesRef            = GraphBuilder.RegisterExternalBuffer(Densities         ,   TEXT("Atlas Densities " + (buffer_count)));
+        NearDensitiesRef        = GraphBuilder.RegisterExternalBuffer(NearDensities     ,   TEXT("Atlas NearDensities " + (buffer_count)));
         SpatialIndicesRef       = GraphBuilder.RegisterExternalBuffer(SpatialIndices    ,   TEXT("Atlas SpatialIndices " + (buffer_count)));
         SpatialOffsetsRef       = GraphBuilder.RegisterExternalBuffer(SpatialOffsets    ,   TEXT("Atlas SpatialOffsets " + (buffer_count)));
         
@@ -119,6 +122,7 @@ void UParticleBuffers::Initialize(UFluidBoundingVolumeComponent* Volume)
         GraphBuilder.QueueBufferUpload(PredictedPositionsRef, InitialPositions.GetData(), InitialPositions.NumBytes());
         GraphBuilder.QueueBufferUpload(VelocitiesRef, InitialVelocities.GetData(), InitialVelocities.NumBytes());
         GraphBuilder.QueueBufferUpload(DensitiesRef,_densities.GetData(), _densities.NumBytes());
+        GraphBuilder.QueueBufferUpload(NearDensitiesRef,_densities.GetData(), _densities.NumBytes());
         GraphBuilder.QueueBufferUpload(SpatialIndicesRef,_spatialindicies.GetData(), _spatialindicies.NumBytes());
         GraphBuilder.QueueBufferUpload(SpatialOffsetsRef,_spatialoffsets.GetData(), _spatialoffsets.NumBytes());
 
@@ -148,6 +152,7 @@ void UParticleBuffers::OnUnregister()
             PredictedPositions.SafeRelease();
             Velocities.SafeRelease();
             Densities.SafeRelease();
+            NearDensities.SafeRelease();
             SpatialIndices.SafeRelease();
             SpatialOffsets.SafeRelease();
         }
@@ -180,6 +185,7 @@ void UParticleBuffers::Register(FRDGBuilder& GraphBuilder)
         PredictedPositionsRef   = GraphBuilder.RegisterExternalBuffer(PredictedPositions, TEXT("Atlas PredictedPositions " + (buffer_count)));
         VelocitiesRef           = GraphBuilder.RegisterExternalBuffer(Velocities, TEXT("Atlas Velocities " + (buffer_count)));
         DensitiesRef            = GraphBuilder.RegisterExternalBuffer(Densities, TEXT("Atlas Densities " + (buffer_count)));
+        NearDensitiesRef        = GraphBuilder.RegisterExternalBuffer(NearDensities, TEXT("Atlas NearDensities " + (buffer_count)));
         SpatialIndicesRef       = GraphBuilder.RegisterExternalBuffer(SpatialIndices, TEXT("Atlas SpatialIndices " + (buffer_count)));
         SpatialOffsetsRef       = GraphBuilder.RegisterExternalBuffer(SpatialOffsets, TEXT("Atlas SpatialOffsets " + (buffer_count)));
 
@@ -258,6 +264,7 @@ void UParticleBuffers::DispatchFluidMath(FRDGBuilder& GraphBuilder, FGlobalShade
     FluidMath.PredictedPositions = GraphBuilder.CreateUAV(PredictedPositionsRef);
     FluidMath.Velocities = GraphBuilder.CreateUAV(VelocitiesRef);
     FluidMath.Densities = GraphBuilder.CreateUAV(DensitiesRef);
+    FluidMath.NearDensities = GraphBuilder.CreateUAV(NearDensitiesRef);
     FluidMath.SpatialIndices = GraphBuilder.CreateUAV(SpatialIndicesRef);
     FluidMath.SpatialOffsets = GraphBuilder.CreateUAV(SpatialOffsetsRef);
 
@@ -269,6 +276,7 @@ void UParticleBuffers::DispatchFluidMath(FRDGBuilder& GraphBuilder, FGlobalShade
     FluidMath.PressureAmplifier     = GPUSettings.PressureAmplifier;
     FluidMath.SmoothingRadius       = GPUSettings.SmoothingRadius;
     FluidMath.TargetDensity         = GPUSettings.TargetDensity;
+    FluidMath.NearPressureMultiplier = GPUSettings.NearPressureMultiplier;
     FluidMath.ViscosityStrength     = GPUSettings.ViscosityStrength;
     FluidMath.PenetrationStrength   = GPUSettings.PenetrationStrength;
     FluidMath.FluidBounds           = UBFluidBounds;

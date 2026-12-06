@@ -28,6 +28,7 @@ FFluidGPUSettings UFluidBoundingVolumeComponent::MakeGPUSettings() const
 	// --- Simulation ---
 	Out.PressureAmplifier  = Settings.PressureAmplifier;
 	Out.TargetDensity      = Settings.TargetDensity;
+	Out.NearPressureMultiplier = Settings.NearPressureMultiplier;
 	Out.ViscosityStrength  = Settings.ViscosityStrength;
 	Out.CollisionDampening = Settings.CollisionDampening;
 	Out.SmoothingRadius    = FMath::Max(Settings.SmoothingRadius, UE_KINDA_SMALL_NUMBER);

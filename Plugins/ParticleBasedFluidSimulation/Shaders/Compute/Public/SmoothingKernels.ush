@@ -1,17 +1,41 @@
+// SPH kernels, 3D-normalised. Same formulas as FFluidSimulationSystem (FluidSimulationSystem.cpp).
+// Based on Sebastian Lague's fluid simulation.
+
+// Spiky (R-r)^2: integral of 4*pi*r^2*(R-r)^2 dr = 2*pi*R^5/15. Used for the density.
 float SmoothingKernel(float distance, float radius) {
-    float volume =  15 / (2 * PI * pow(radius, 5));
-    float value = radius-distance;
+    if (distance >= radius) return 0.0f;
+    float volume = 15.0f / (2.0f * PI * pow(radius, 5));
+    float value = radius - distance;
     return value * value * volume;
 }
 
+// d/dr of SmoothingKernel (negative inside the radius).
 float SmoothingKernelDerivative(float distance, float radius) {
-    float volume = 15 / (pow(radius, 5) * PI);
-    float value = radius - distance;
-    return -value * volume;
+    if (distance >= radius) return 0.0f;
+    float volume = 15.0f / (PI * pow(radius, 5));
+    return -(radius - distance) * volume;
 }
 
+// Spiky (R-r)^3: integral of 4*pi*r^2*(R-r)^3 dr = pi*R^6/15. Used for the near density.
+float NearDensityKernel(float distance, float radius) {
+    if (distance >= radius) return 0.0f;
+    float volume = 15.0f / (PI * pow(radius, 6));
+    float value = radius - distance;
+    return value * value * value * volume;
+}
+
+// d/dr of NearDensityKernel (negative inside the radius).
+float NearDensityKernelDerivative(float distance, float radius) {
+    if (distance >= radius) return 0.0f;
+    float volume = 45.0f / (PI * pow(radius, 6));
+    float value = radius - distance;
+    return -value * value * volume;
+}
+
+// Poly6. Used for viscosity.
 float SmoothingKernelViscosity(float distance, float radius) {
-    float volume = 315 / (64 * PI * pow(radius, 9));
+    if (distance >= radius) return 0.0f;
+    float volume = 315.0f / (64.0f * PI * pow(radius, 9));
     float value = radius * radius - distance * distance;
     return value * value * value * volume;
 }

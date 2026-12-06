@@ -7,8 +7,15 @@
 // volume's Bounds box (particles in [-BoxExtent, +BoxExtent]). See FluidSimulationSystem.h.
 // Keep this file in sync with the CPU reference solver (FluidSimulationSystem.cpp).
 
-// Densities are clamped to at least this before dividing by them (FluidMinDensity on the CPU).
-#define MIN_DENSITY 1e-6f
+// Pressure model: see the comment at the top of FluidSimulationSystem.cpp (based on Sebastian Lague's fluid simulation).
+// Density divisors are floored at MIN_DENSITY_FRACTION * TargetDensity (FluidMinDensityFraction on the CPU).
+#define MIN_DENSITY_FRACTION 0.25f
+// Absolute floor for density and near-density divisors (FluidMinDensityAbsolute on the CPU).
+#define MIN_DENSITY_ABSOLUTE 1e-6f
+// Neighbours closer than this fraction of SmoothingRadius are coincident (FluidCoincidentDistance on the CPU).
+#define COINCIDENT_DISTANCE 1e-4f
+// Particles clamped to a wall end up 1-2x this fraction of SmoothingRadius inside it (FluidWallInset on the CPU).
+#define WALL_INSET 1e-3f
 
 struct FFluidVolumeLocal {
     // Volume Data
@@ -24,12 +31,14 @@ RWStructuredBuffer<float3> Positions;
 RWStructuredBuffer<float3> PredictedPositions;
 RWStructuredBuffer<float3> Velocities;
 RWStructuredBuffer<float> Densities;
+RWStructuredBuffer<float> NearDensities;
 RWStructuredBuffer<uint3> SpatialIndices; //uint3(index, hash, key)
 RWStructuredBuffer<uint> SpatialOffsets;
 
 // Settings
 float PressureAmplifier;
 float TargetDensity;
+float NearPressureMultiplier;
 float CollisionDampening;
 float SmoothingRadius;
 float ViscosityStrength;
@@ -44,22 +53,55 @@ float4x4 OtherLocalTransformInverse;    // simulation local space -> collider sh
 float3 OtherLocalExtent;                // box: half extent in shape space; capsule: x = cylinder half height (radius 1); sphere: unused (radius 1)
 float PenetrationStrength;              // extra push-out velocity per unit of penetration depth (local units)
 
+// Never negative: below the target density particles do not pull each other in (tensile instability / clumping).
 float ConvertDensityToPressure(float Density) {
-    return (Density - TargetDensity) * PressureAmplifier;
+    return max(Density - TargetDensity, 0.0f) * PressureAmplifier;
+}
+
+// Always >= 0: short-range repulsion that keeps particles from clumping into one point.
+float ConvertNearDensityToNearPressure(float NearDensity) {
+    return NearDensity * NearPressureMultiplier;
+}
+
+// Integer hash (lowbias32). Must match FluidHash in FluidSimulationSystem.cpp bit for bit.
+uint FluidHash(uint X) {
+    X ^= X >> 16; X *= 0x7feb352du;
+    X ^= X >> 15; X *= 0x846ca68bu;
+    X ^= X >> 16;
+    return X;
+}
+
+// Unit direction from particle A to particle B when they sit on top of each other.
+// Same pair -> same axis; swapping A and B flips the sign, so the pair is pushed apart.
+// Mirrors CoincidentDirection in FluidSimulationSystem.cpp.
+float3 CoincidentDirection(uint A, uint B) {
+    uint Lo = min(A, B);
+    uint Hi = max(A, B);
+    uint Seed = FluidHash(Lo ^ FluidHash(Hi));
+    float3 Dir = float3(
+        float(FluidHash(Seed)      & 0xFFFFu) / 32767.5f - 1.0f,
+        float(FluidHash(Seed + 1u) & 0xFFFFu) / 32767.5f - 1.0f,
+        float(FluidHash(Seed + 2u) & 0xFFFFu) / 32767.5f - 1.0f);
+    float Len = length(Dir);
+    Dir = Len > 1e-3f ? Dir / Len : float3(0.0f, 0.0f, 1.0f);
+    return A < B ? Dir : -Dir;
 }
 
 void ResolveCollisions(uint ParticleIndex) {
     // Clamp into the box and only bounce velocity that points out of the box, so a particle resting on a wall
     // is not flipped back into it every step. Same as FFluidSimulationSystem::ResolveCollisions.
+    // Clamp a tiny, per-particle distance inside the wall, so particles pushed into the same corner do not land on
+    // exactly the same point every step.
     float3 Pos = Positions[ParticleIndex];
     float3 Vel = Velocities[ParticleIndex];
+    float Inset = SmoothingRadius * WALL_INSET * (1.0f + float(FluidHash(ParticleIndex) & 1023u) / 1023.0f);
 
-    if (Pos.x < Bounds.MinBounds.x)      { Pos.x = Bounds.MinBounds.x; Vel.x =  abs(Vel.x) * CollisionDampening; }
-    else if (Pos.x > Bounds.MaxBounds.x) { Pos.x = Bounds.MaxBounds.x; Vel.x = -abs(Vel.x) * CollisionDampening; }
-    if (Pos.y < Bounds.MinBounds.y)      { Pos.y = Bounds.MinBounds.y; Vel.y =  abs(Vel.y) * CollisionDampening; }
-    else if (Pos.y > Bounds.MaxBounds.y) { Pos.y = Bounds.MaxBounds.y; Vel.y = -abs(Vel.y) * CollisionDampening; }
-    if (Pos.z < Bounds.MinBounds.z)      { Pos.z = Bounds.MinBounds.z; Vel.z =  abs(Vel.z) * CollisionDampening; }
-    else if (Pos.z > Bounds.MaxBounds.z) { Pos.z = Bounds.MaxBounds.z; Vel.z = -abs(Vel.z) * CollisionDampening; }
+    if (Pos.x < Bounds.MinBounds.x)      { Pos.x = Bounds.MinBounds.x + Inset; Vel.x =  abs(Vel.x) * CollisionDampening; }
+    else if (Pos.x > Bounds.MaxBounds.x) { Pos.x = Bounds.MaxBounds.x - Inset; Vel.x = -abs(Vel.x) * CollisionDampening; }
+    if (Pos.y < Bounds.MinBounds.y)      { Pos.y = Bounds.MinBounds.y + Inset; Vel.y =  abs(Vel.y) * CollisionDampening; }
+    else if (Pos.y > Bounds.MaxBounds.y) { Pos.y = Bounds.MaxBounds.y - Inset; Vel.y = -abs(Vel.y) * CollisionDampening; }
+    if (Pos.z < Bounds.MinBounds.z)      { Pos.z = Bounds.MinBounds.z + Inset; Vel.z =  abs(Vel.z) * CollisionDampening; }
+    else if (Pos.z > Bounds.MaxBounds.z) { Pos.z = Bounds.MaxBounds.z - Inset; Vel.z = -abs(Vel.z) * CollisionDampening; }
 
     Positions[ParticleIndex] = Pos;
     Velocities[ParticleIndex] = Vel;
@@ -112,7 +154,9 @@ void CalculateDensity (uint3 id : SV_DispatchThreadID) {
     int3 centreCoords = PositionToCellCoords(pos, SmoothingRadius);
     float sqrRadius = SmoothingRadius * SmoothingRadius;
 
+    // Includes the particle itself (distance 0), so both densities are > 0.
     float density = 0.0f;
+    float nearDensity = 0.0f;
 
     for (int cellOffset = 0; cellOffset < 27; cellOffset++) {
         uint hash = HashCell(centreCoords + offsets3D[cellOffset]);
@@ -129,10 +173,12 @@ void CalculateDensity (uint3 id : SV_DispatchThreadID) {
             if (sqrDistance <= sqrRadius) {
                 float distance = sqrt(sqrDistance);
                 density += SmoothingKernel(distance, SmoothingRadius); // assuming mass = 1.0f
+                nearDensity += NearDensityKernel(distance, SmoothingRadius);
             }
         }
     }
     Densities[id.x] = density;
+    NearDensities[id.x] = nearDensity;
 }
 
 [numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
@@ -143,8 +189,10 @@ void CalculatePressureForce (uint3 id : SV_DispatchThreadID) {
     int3 centreCoords = PositionToCellCoords(pos, SmoothingRadius);
     float sqrRadius = SmoothingRadius * SmoothingRadius;
 
+    float minDensity = max(TargetDensity * MIN_DENSITY_FRACTION, MIN_DENSITY_ABSOLUTE);
     float density = Densities[id.x];
     float pressure = ConvertDensityToPressure(density);
+    float nearPressure = ConvertNearDensityToNearPressure(NearDensities[id.x]);
     float3 pressureForce = float3(0.0f, 0.0f, 0.0f);
 
     for (int cellOffset = 0; cellOffset < 27; cellOffset++) {
@@ -162,16 +210,18 @@ void CalculatePressureForce (uint3 id : SV_DispatchThreadID) {
             float sqrDistance = dot(offset, offset);
             if (sqrDistance <= sqrRadius) {
                 float distance = sqrt(sqrDistance);
-                float3 direction = distance == 0 ? float3(0.0f, 0.0f, 1.0f) : offset / distance;
-                float slope = SmoothingKernelDerivative(distance, SmoothingRadius);
+                // Unit vector towards the neighbour; the kernel slopes are negative, so positive pressure pushes away.
+                float3 direction = distance > COINCIDENT_DISTANCE * SmoothingRadius ? offset / distance : CoincidentDirection(id.x, particleIndex);
                 float neighbourDensity = Densities[particleIndex];
+                float neighbourNearDensity = NearDensities[particleIndex];
                 float sharedPressure = (ConvertDensityToPressure(neighbourDensity) + pressure) * 0.5f;
-                // Divide by the neighbour's density (SPH pressure term); the clamp only prevents a division by zero.
-                pressureForce += sharedPressure * direction * slope / max(neighbourDensity, MIN_DENSITY);
+                float sharedNearPressure = (ConvertNearDensityToNearPressure(neighbourNearDensity) + nearPressure) * 0.5f;
+                pressureForce += direction * (SmoothingKernelDerivative(distance, SmoothingRadius) * sharedPressure / max(neighbourDensity, minDensity));
+                pressureForce += direction * (NearDensityKernelDerivative(distance, SmoothingRadius) * sharedNearPressure / max(neighbourNearDensity, MIN_DENSITY_ABSOLUTE));
             }
         }
     }
-    float3 pressureAcceleration = -pressureForce / max(density, MIN_DENSITY);
+    float3 pressureAcceleration = pressureForce / max(density, minDensity);
     Velocities[id.x] += pressureAcceleration * DeltaTime;
 }
 
