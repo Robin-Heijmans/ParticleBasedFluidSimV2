@@ -76,12 +76,34 @@ void UFluidBoundingVolumeComponent::OnUnregister()
 
 void UFluidBoundingVolumeComponent::OnRegister()
 {
+    // Before Super: our subobjects register after us and attach to whatever AttachParent says.
+    FixSubobjectAttachment();
     Super::OnRegister();
     UpdateVolumeBounds();
 
     if (!IsInitialized) {
         InitializeParticles();
         UpdateMaterials();
+    }
+}
+
+void UFluidBoundingVolumeComponent::FixSubobjectAttachment()
+{
+    // Levels/Blueprints saved while Bounds/SpawnParticlesBounds/ParticleMesh were not UPROPERTYs have these subobjects attached
+    // to the Blueprint template component instead of this instance. Then they ignore the actor transform (the
+    // fluid does not move/rotate/scale with the actor). Re-attach them to this instance.
+    if (IsTemplate()) return;
+    for (USceneComponent* Child : { static_cast<USceneComponent*>(Bounds), static_cast<USceneComponent*>(SpawnParticlesBounds), static_cast<USceneComponent*>(ParticleMesh) })
+    {
+        if (!Child || Child->GetAttachParent() == this) continue;
+        if (Child->IsRegistered())
+        {
+            Child->AttachToComponent(this, FAttachmentTransformRules::KeepRelativeTransform);
+        }
+        else
+        {
+            Child->SetupAttachment(this);
+        }
     }
 }
 

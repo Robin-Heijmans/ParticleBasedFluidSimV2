@@ -41,12 +41,17 @@ protected:
 
 	virtual void PostLoad() override;
 
-public:	
+public:
+	// Must be a UPROPERTY (hidden, no edit flags): without it, Blueprint/level instances of this component keep
+	// the subobject attached to the Blueprint TEMPLATE component instead of the instance, so Bounds ignores the
+	// actor transform (location/rotation/scale) and the fluid does not scale with the actor.
+	UPROPERTY()
 	TObjectPtr<class UBoxComponent> Bounds;
 	/** Half size of the simulation box in unscaled local units (applied to Bounds). Actor scale scales the fluid visually only. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Bounds", meta = (ToolTip = "Half size of the simulation box in unscaled local units. Scaling the actor scales the fluid visually without changing its behaviour."))
 	FVector BoxExtents = FVector(32.0f);
 
+	UPROPERTY() // see Bounds
 	TObjectPtr<class UBoxComponent> SpawnParticlesBounds;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Bounds", meta = (ToolTip = "Half size of the box the particles spawn in (same unscaled local units as BoxExtents). Particles are spread evenly over it."))
 	FVector SpawnBoxExtents = FVector(10.f);
@@ -114,6 +119,7 @@ public:
 	// (transform, unscaled extent, Settings, render settings). Implemented in FluidGPUSettings.cpp.
 	FFluidGPUSettings MakeGPUSettings() const;
 private:
+	void FixSubobjectAttachment();
 	void InitializeParticles();
 	void UpdateVolumeBounds();
 	void UpdateMaterials();
@@ -127,7 +133,9 @@ private:
 	virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;
 	#endif
 
+	UPROPERTY() // keep the mesh referenced for GC
 	TObjectPtr<UStaticMesh> DefaultSphereMesh;
+	UPROPERTY() // see Bounds
 	TObjectPtr<class UInstancedStaticMeshComponent> ParticleMesh;
 
 	const float FixedTimeStep = 1.f/60.f;
