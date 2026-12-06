@@ -8,7 +8,6 @@ IDs never change. Format: `- [ ] ID Title — owner — files — done when`.
 - [ ] B-002 GPU solver ignores the editor's simulation settings — owner: gpu-sim — `ParticleLibrary.cpp/.h` (`UParticleBuffers::FSimulationSettings` uses hard-coded gravity, pressure, target density, viscosity, dampening; only `SmoothingRadius` is copied) — done when: changing `Settings` on the volume changes the GPU fluid, also during PIE.
 - [ ] B-003 Decide one main simulation path — owner: lead → gpu-sim + usability — today the CPU solver (`RunCPU` defaults to true, drawn as spheres) and the GPU solver (raymarched) both run on the same volume independently — done when: GPU is the default, CPU is an explicit "debug/reference" toggle off by default, and the docs say so.
 - [ ] B-004 Two different smoothing radius properties — owner: usability + gpu-sim — `SmoothingRadius` on the component (3.0, used by GPU + render) vs `Settings.SmoothingRadius` (4.0, used by CPU) — done when: there is one property used by both.
-- [ ] B-018 `RenderTestGym` has no working fluid volume — owner: user (binary map) + rendering — map was saved before the actor→component change (fb883e3), so it references the removed `FluidBoundingVolume` actor class ("CreateExport: Failed to load Outer for resource 'Bounds' / 'ParticleMesh'") — done when: broken actor deleted, `BP_FluidVolume` placed and render settings re-tuned, map loads without errors and saved. Blocks rendering checks (B-010).
 
 ## P1 (important)
 - [ ] B-005 Check pressure-force divisor `min(density, ...)` — owner: gpu-sim — `FluidMath.usf:160` (`min(density, 0.2f)`) and `FluidSimulationSystem.cpp` (`FMath::Min(Density, Sven)`); probably meant `max` to avoid dividing by ~0 — done when: decided, both solvers match, fluid is stable in `PhysicsTestGym`.
@@ -28,3 +27,4 @@ IDs never change. Format: `- [ ] ID Title — owner — files — done when`.
 - [ ] B-017 Example content — owner: usability — one clean demo map + `BP_FluidVolume` preset that looks good out of the box (user creates the assets; agent writes the steps).
 
 ## Done
+- [x] B-018 `RenderTestGym` has no working fluid volume — owner: user (binary map) + rendering — map was saved before the actor→component change (fb883e3), so it references the removed `FluidBoundingVolume` actor class ("CreateExport: Failed to load Outer for resource 'Bounds' / 'ParticleMesh'") — done when: broken actor deleted, `BP_FluidVolume` placed and render settings re-tuned, map loads without errors and saved. Blocks rendering checks (B-010). (commit 2939499)
