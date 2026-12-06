@@ -45,7 +45,13 @@ public:
 	// Render-thread copy of the volume settings. Only read/written on the render thread.
 	FFluidGPUSettings GPUSettings;
 	bool bInitialized = false;
+	// Scene of the world that owns this volume (set on the game thread before Initialize). Only compared against
+	// FSceneView::Family->Scene on the render thread, never dereferenced.
+	const class FSceneInterface* OwnerScene = nullptr;
 private:
+	// Render thread: (re)create the density map when the requested resolution changed (or on first use).
+	FRDGTextureRef GetOrCreateDensityMap(FRDGBuilder& GraphBuilder);
+
 	// Render thread: (re)create the uniform buffers from GPUSettings.
 	void UpdateUniformBuffers(EUniformBufferUsage Usage);
 
@@ -63,8 +69,10 @@ private:
 	TRefCountPtr<FRDGPooledBuffer> SpatialIndices;
 	TRefCountPtr<FRDGPooledBuffer> SpatialOffsets;
 	
-	const FUintVector3 DensityMapSize = FUintVector3(128, 128, 128);
+	const FUintVector3 DensityMapSize = FUintVector3(128, 128, 128); // initial allocation only, see GetOrCreateDensityMap
 	TRefCountPtr<IPooledRenderTarget> DensityMap;
+	// Size the density map was (re)created with by GetOrCreateDensityMap (0 = not yet).
+	uint32 DensityMapResolution = 0;
 
 	// Uniform Buffers
 	TUniformBufferRef<FFluidEnvironment> UBFluidEnvironment;

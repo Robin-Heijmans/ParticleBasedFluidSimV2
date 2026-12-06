@@ -6,6 +6,7 @@
 
 //#define STEP_VISUAL
 //#define NORMAL_VISUAL
+//#define DENSITY_VISUAL
 #define MARCH_STEP_ADJUSTMENT
 #define DENSITY_STEP_ADJUSTMENT
 
@@ -13,9 +14,10 @@
 // Space convention (scale invariant):
 // Particles and the density map live in the UNSCALED local space of the Bounds box,
 // [Bounds.MinBounds, Bounds.MaxBounds]. The camera ray is moved into that local space once (through
-// Environment.CubeWorldToLocal, incl. rotation and scale) and normalised there. Everything below
-// (step sizes, nudges, optical depth = density * DensityMultiplier * local distance, refraction) is in
-// local units, so a scaled volume looks like the same fluid, just bigger.
+// Environment.CubeWorldToLocal, incl. rotation and scale) and normalised there. Marching, step sizes,
+// optical depth (density * DensityMultiplier * local distance) and refraction are in local units, so a
+// scaled volume looks like the same fluid, just bigger.
+// Lighting (sky, sun, scene colour behind/around the water) is looked up in world space.
 // Scene depth is converted to a local distance along the ray, so fluid behind geometry is hidden.
 // ---------
 
@@ -73,21 +75,37 @@ static const float MaxMarchStepGrowth = 4.0;
 static const float DensityStepAdjustment = 0.2;
 #endif
 
+// Bisection steps that move a found surface point onto the iso-surface (removes step-size banding).
+static const int SurfaceRefineSteps = 6;
+
 static const float iorAir = 1.0;
+
+// Surface shading. Water is very smooth; a little roughness keeps the sun highlight from aliasing on
+// the (texel sized) surface detail.
+static const float SunRoughness = 0.07;
+
+// Fallback sky colour (linear, before pre-exposure) when the scene has neither a sky atmosphere nor a sky light.
+static const float3 FallbackSkyColor = float3(0.35, 0.5, 0.75);
 
 // ---------
 // Space helpers (UE packs matrices row-major and uses row vectors: mul(v, M))
 // ---------
 float3 WorldToLocalPos(float3 WorldPos) { return mul(float4(WorldPos, 1), Environment.CubeWorldToLocal).xyz; }
 float3 WorldToLocalDir(float3 WorldDir) { return mul(float4(WorldDir, 0), Environment.CubeWorldToLocal).xyz; }
+float3 LocalToWorldPos(float3 LocalPos) { return mul(float4(LocalPos, 1), Environment.CubeLocalToWorld).xyz; }
+float3 LocalToWorldDir(float3 LocalDir) { return normalize(mul(float4(LocalDir, 0), Environment.CubeLocalToWorld).xyz); }
+// Normals use the inverse transpose: n_world = n_local * transpose(WorldToLocal).
+float3 LocalToWorldNormal(float3 LocalNormal) { return normalize(mul(Environment.CubeWorldToLocal, float4(LocalNormal, 0)).xyz); }
 
 float3 BoxSize() { return Bounds.MaxBounds - Bounds.MinBounds; }
+
+float3 TexelSize() { return BoxSize() / float3(DensityMapSize); }
 
 // Smallest useful step: half a density-map texel (in local units). Smaller steps add cost, not detail,
 // and would exhaust MaxSteps on long rays.
 float MinStep()
 {
-    const float3 Texel = BoxSize() / float3(DensityMapSize);
+    const float3 Texel = TexelSize();
     return 0.5 * min(Texel.x, min(Texel.y, Texel.z));
 }
 
@@ -109,22 +127,23 @@ float3 Transmittance(float thickness)
     return exp(-thickness * Environment.ExtinctionCoeff);
 }
 
-uint NextRandom(inout uint state)
+// Per-pixel, per-frame noise in [0, 1) (interleaved gradient noise). Varies every frame so TAA/TSR
+// averages the march jitter away instead of leaving a fixed grain.
+float PixelNoise(uint2 Pixel)
 {
-    state = state * 747796405 + 2891336453;
-    uint result = ((state >> ((state >> 28) + 4)) ^ state) * 277803737;
-    result = (result >> 22) ^ result;
-    return result;
-}
-float RandomValue(inout uint state)
-{
-    return NextRandom(state) / 4294967295.0; // 2^32 - 1
+    const float2 P = float2(Pixel) + 5.588238 * float(View.StateFrameIndexMod8);
+    return frac(52.9829189 * frac(dot(P, float2(0.06711056, 0.00583715))));
 }
 
+// ---------
+// View helpers
+// ---------
 // UV inside the view rect (Pixel is in buffer coordinates).
 float2 GetPixelUV(const uint2 Pixel) { return (float2(Pixel - View.ViewRectMinAndSize.xy) + 0.5 - View.TemporalAAJitter.xy) * View.ViewSizeAndInvSize.zw; }
 
 float3 GetRayOrigin() { return View.WorldViewOriginHigh + View.WorldViewOriginLow; }
+
+float3 PreViewTranslation() { return View.PreViewTranslationHigh + View.PreViewTranslationLow; }
 
 float3 GetRayDirection(float2 UV)
 {
@@ -140,6 +159,132 @@ float3 GetRayDirection(float2 UV)
     return normalize(mul(float4(ViewPos.xyz, 0.0f), View.ViewToTranslatedWorld).xyz);
 }
 
+// World position -> buffer UV of the scene textures (and view depth). bOnScreen: in front of the camera and inside the view rect.
+float2 WorldToBufferUV(float3 WorldPos, out float ViewDepth, out bool bOnScreen)
+{
+    const float4 Clip = mul(float4(WorldPos + PreViewTranslation(), 1), View.TranslatedWorldToClip);
+    ViewDepth = Clip.w;
+    float2 ScreenUV = Clip.w > 0 ? (Clip.xy / Clip.w) * float2(0.5, -0.5) + 0.5 : float2(-1, -1);
+    bOnScreen = Clip.w > 0 && all(ScreenUV >= 0) && all(ScreenUV <= 1);
+    ScreenUV = saturate(ScreenUV);
+    // Stay half a pixel inside the view rect so bilinear filtering never reads outside it.
+    const float2 Pixel = clamp(ScreenUV * View.ViewSizeAndInvSize.xy, 0.5, View.ViewSizeAndInvSize.xy - 0.5);
+    return (View.ViewRectMinAndSize.xy + Pixel) * View.BufferSizeAndInvSize.zw;
+}
+
+float SceneDeviceZAt(float2 BufferUV) { return InputSceneDepth.SampleLevel(GlobalPointClampedSampler, BufferUV, 0); }
+float3 SceneColorAt(float2 BufferUV) { return SceneColor.SampleLevel(GlobalBilinearClampedSampler, BufferUV, 0); }
+
+// ---------
+// Sky (pre-exposed, same units as SceneColor)
+// ---------
+float2 RaySphere(float3 RayOrigin, float3 RayDir, float Radius)
+{
+    const float b = dot(RayOrigin, RayDir);
+    const float c = dot(RayOrigin, RayOrigin) - Radius * Radius;
+    const float h = b * b - c;
+    if (h < 0) return float2(-1, -1);
+    const float s = sqrt(h);
+    return float2(-b - s, -b + s);
+}
+
+// Same lookup as the material node "SkyAtmosphereViewLuminance": the sky view LUT around the camera.
+float3 SkyAtmosphereLuminance(float3 WorldDir)
+{
+    const float3x3 Referential = (float3x3)View.SkyViewLutReferential;
+    const float ViewHeight = View.SkyPlanetTranslatedWorldCenterAndViewHeight.w * 0.00001; // cm -> km
+    const float BottomRadius = View.SkyAtmosphereBottomRadiusKm;
+    const float3 Dir = mul(Referential, WorldDir);
+    const float3 Pos = float3(0, 0, ViewHeight);
+    const float2 Sol = RaySphere(Pos, Dir, BottomRadius);
+    const bool bGround = any(Sol > 0);
+
+    const float CosBeta = sqrt(max(ViewHeight * ViewHeight - BottomRadius * BottomRadius, 0)) / ViewHeight;
+    const float Beta = acos(clamp(CosBeta, -1, 1));
+    const float ZenithHorizonAngle = PI - Beta;
+    const float ViewZenithAngle = acos(clamp(Dir.z, -1, 1));
+    float2 UV;
+    if (!bGround)
+    {
+        float Coord = 1.0 - sqrt(saturate(1.0 - ViewZenithAngle / ZenithHorizonAngle));
+        UV.y = Coord * 0.5;
+    }
+    else
+    {
+        UV.y = sqrt(saturate((ViewZenithAngle - ZenithHorizonAngle) / Beta)) * 0.5 + 0.5;
+    }
+    UV.x = (atan2(-Dir.y, -Dir.x) + PI) / (2.0 * PI);
+    const float4 SizeAndInvSize = View.SkyViewLutSizeAndInvSize;
+    UV = (UV + 0.5 * SizeAndInvSize.zw) * (SizeAndInvSize.xy / (SizeAndInvSize.xy + 1.0));
+    // The LUT is stored pre-exposed.
+    return View.SkyViewLutTexture.SampleLevel(View.SkyViewLutTextureSampler, UV, 0).rgb * View.SkyAtmosphereSkyLuminanceFactor.rgb;
+}
+
+// Sky light SH (diffuse, low frequency) as a fallback when there is no sky atmosphere.
+float3 SkyLightSH(float3 Dir)
+{
+    const float4 N = float4(Dir, 1);
+    float3 I0, I1;
+    I0.x = dot(View.SkyIrradianceEnvironmentMap[0], N);
+    I0.y = dot(View.SkyIrradianceEnvironmentMap[1], N);
+    I0.z = dot(View.SkyIrradianceEnvironmentMap[2], N);
+    const float4 vB = N.xyzz * N.yzzx;
+    I1.x = dot(View.SkyIrradianceEnvironmentMap[3], vB);
+    I1.y = dot(View.SkyIrradianceEnvironmentMap[4], vB);
+    I1.z = dot(View.SkyIrradianceEnvironmentMap[5], vB);
+    const float3 I2 = View.SkyIrradianceEnvironmentMap[6].xyz * (N.x * N.x - N.y * N.y);
+    return max(0, I0 + I1 + I2) * View.SkyLightColor.rgb;
+}
+
+float3 SkyColor(float3 WorldDir)
+{
+    if (View.SkyAtmospherePresentInScene > 0)
+    {
+        return SkyAtmosphereLuminance(WorldDir);
+    }
+    const float3 SH = SkyLightSH(WorldDir) * View.PreExposure;
+    if (dot(SH, 1) > 1e-4) return SH;
+    return FallbackSkyColor * lerp(0.4, 1.0, saturate(WorldDir.z * 0.5 + 0.5)) * View.PreExposure;
+}
+
+// ---------
+// Sun (first atmosphere light): direction towards the light and illuminance at the ground (pre-exposed)
+// ---------
+bool GetSun(out float3 L, out float3 E)
+{
+    L = View.AtmosphereLightDirection[0].xyz;
+    E = View.AtmosphereLightIlluminanceOnGroundPostTransmittance[0].rgb * View.PreExposure;
+    return dot(L, L) > 0.5 && dot(E, 1) > 0;
+}
+
+float FresnelSchlick(float CosTheta, float F0)
+{
+    return F0 + (1 - F0) * pow(1 - saturate(CosTheta), 5);
+}
+
+// Sun highlight on the water surface (GGX, Schlick Fresnel). N and V (towards the eye) in world space.
+float3 SunSpecular(float3 N, float3 V)
+{
+    float3 L, E;
+    if (!GetSun(L, E)) return 0;
+    const float NoL = dot(N, L);
+    const float NoV = dot(N, V);
+    if (NoL <= 0 || NoV <= 0) return 0;
+    const float3 H = normalize(L + V);
+    const float NoH = saturate(dot(N, H));
+    const float a2 = Pow4(SunRoughness);
+    const float d = (NoH * a2 - NoH) * NoH + 1;
+    const float D = a2 / (PI * d * d);
+    const float F = FresnelSchlick(dot(V, H), 0.02);
+    // Smith-GGX visibility (height correlated, approximate)
+    const float a = Pow2(SunRoughness);
+    const float Vis = 0.5 / (NoL * (NoV * (1 - a) + a) + NoV * (NoL * (1 - a) + a));
+    return D * Vis * F * NoL * E;
+}
+
+// ---------
+// Raymarching through the density map (local space)
+// ---------
 // Local space. Returns (dstToBox, dstInsideBox). If ray misses box, dstInsideBox will be zero
 float2 RayBoxDst(float3 boundsMin, float3 boundsMax, float3 rayOrigin, float3 rayDir)
 {
@@ -176,6 +321,19 @@ bool FluidContains(const float3 PosLocal)
     return InsideBox(PosLocal) && SampleDensity(PosLocal) > 0;
 }
 
+// Bisection between a point inside the fluid and one outside it: returns a point just inside the
+// iso-surface.
+float3 RefineSurface(float3 PosInside, float3 PosOutside)
+{
+    for (int i = 0; i < SurfaceRefineSteps; i++)
+    {
+        const float3 Mid = (PosInside + PosOutside) * 0.5;
+        if (SampleDensity(Mid) > 0) PosInside = Mid;
+        else PosOutside = Mid;
+    }
+    return PosInside;
+}
+
 struct LightResponse
 {
     float3 reflectDir;
@@ -190,11 +348,14 @@ struct SurfaceInfo
     float3 normal;
     float densityAlongRay;
     bool foundSurface;
+    // The ray was still inside the fluid where it reached the box wall: the "surface" is the flat wall the
+    // fluid is resting against, not the iso-surface.
+    bool reachedBoxWall;
 };
 
 // March from origin (local) along RayDir (local, normalised) until the next fluid surface.
 // maxDst limits the search (scene geometry); density is only integrated up to there.
-SurfaceInfo FindNextSurface(float3 origin, float3 RayDir, bool findNextFluidEntryPoint, inout uint RNG, float maxDst, inout uint num_steps)
+SurfaceInfo FindNextSurface(float3 origin, float3 RayDir, bool findNextFluidEntryPoint, float Jitter, float maxDst, inout uint num_steps)
 {
     SurfaceInfo info = (SurfaceInfo)0;
     if (dot(RayDir, RayDir) < 0.5) return info;
@@ -202,7 +363,7 @@ SurfaceInfo FindNextSurface(float3 origin, float3 RayDir, bool findNextFluidEntr
     const float baseStep = max(Environment.MarchStepSize, MinStep());
 
     float2 boundsDstInfo = RayBoxDst(Bounds.MinBounds, Bounds.MaxBounds, origin, RayDir);
-    float r = RandomValue(RNG) * baseStep * 0.4;
+    float r = Jitter * baseStep * 0.4;
     bool hasExittedFluid = !FluidContains(origin);
     const float startDst = boundsDstInfo.x + r;
     origin = origin + RayDir * startDst;
@@ -211,6 +372,7 @@ SurfaceInfo FindNextSurface(float3 origin, float3 RayDir, bool findNextFluidEntr
 
     bool hasEnteredFluid = false;
     float3 lastPosInFluid = origin;
+    float3 lastPosOutside = origin;
 
     float dstToTest = min(boundsDstInfo.y - TinyNudge * 2, maxDst - startDst);
 
@@ -237,8 +399,6 @@ SurfaceInfo FindNextSurface(float3 origin, float3 RayDir, bool findNextFluidEntr
         }
 #endif
 
-        if (!insideFluid) hasExittedFluid = true;
-
         bool found;
         if (findNextFluidEntryPoint) found = insideFluid && hasExittedFluid;
         else found = hasEnteredFluid && (!insideFluid || isLastStep);
@@ -247,9 +407,20 @@ SurfaceInfo FindNextSurface(float3 origin, float3 RayDir, bool findNextFluidEntr
 
         if (found)
         {
-            info.pos = lastPosInFluid;
+            // Entering: between the last outside sample and this one. Leaving: between the last inside
+            // sample and this one (unless the ray simply ended inside the fluid).
+            if (findNextFluidEntryPoint) info.pos = (localSteps > 1) ? RefineSurface(samplePos, lastPosOutside) : samplePos;
+            else info.pos = insideFluid ? lastPosInFluid : RefineSurface(lastPosInFluid, samplePos);
             info.foundSurface = true;
+            // (Ended inside the fluid because the box ended, not because of scene depth or the step budget.)
+            info.reachedBoxWall = !findNextFluidEntryPoint && insideFluid && !outOfSteps
+                && (boundsDstInfo.y - TinyNudge * 2 <= maxDst - startDst);
             break;
+        }
+        if (!insideFluid)
+        {
+            hasExittedFluid = true;
+            lastPosOutside = samplePos;
         }
         if (outOfSteps) break;
     }
@@ -268,26 +439,24 @@ float3 CalculateClosestFaceNormal(float3 boxSize, float3 p)
     float3(0, 0, sign(p.z));
 }
 
-// Local space normal of the fluid surface at pos.
+// Local space normal of the fluid surface at pos (central differences over one texel; the density map
+// is already smoothed by the blur pass).
 float3 CalculateNormal(float3 pos)
 {
-    const float s = MinStep();
-    float3 offsetX = float3(1, 0, 0) * s;
-    float3 offsetY = float3(0, 1, 0) * s;
-    float3 offsetZ = float3(0, 0, 1) * s;
+    const float3 s = TexelSize();
+    float dx = SampleDensity(pos - float3(s.x, 0, 0)) - SampleDensity(pos + float3(s.x, 0, 0));
+    float dy = SampleDensity(pos - float3(0, s.y, 0)) - SampleDensity(pos + float3(0, s.y, 0));
+    float dz = SampleDensity(pos - float3(0, 0, s.z)) - SampleDensity(pos + float3(0, 0, s.z));
 
-    float dx = SampleDensity(pos - offsetX) - SampleDensity(pos + offsetX);
-    float dy = SampleDensity(pos - offsetY) - SampleDensity(pos + offsetY);
-    float dz = SampleDensity(pos - offsetZ) - SampleDensity(pos + offsetZ);
-
-    float3 volumeNormal = normalize(float3(dx, dy, dz));
+    float3 volumeNormal = normalize(float3(dx, dy, dz) / s);
 
     // Smoothly flatten normals out at boundary edges
     const float3 boxSize = BoxSize();
-    float3 o = boxSize * 0.5 - abs(pos - (Bounds.MinBounds + Bounds.MaxBounds) * 0.5);
+    const float3 centre = (Bounds.MinBounds + Bounds.MaxBounds) * 0.5;
+    float3 o = boxSize * 0.5 - abs(pos - centre);
     float faceWeight = min(o.x, min(o.y, o.z));
-    float3 faceNormal = CalculateClosestFaceNormal(boxSize, pos - (Bounds.MinBounds + Bounds.MaxBounds) * 0.5);
-    const float smoothDst = 0.3;
+    float3 faceNormal = CalculateClosestFaceNormal(boxSize, pos - centre);
+    const float smoothDst = 2.0 * max(s.x, max(s.y, s.z));
     const float smoothPow = 5;
     // UE is Z-up (Lague's original used .y)
     faceWeight = (1 - smoothstep(0, smoothDst, faceWeight)) * (1 - pow(saturate(volumeNormal.z), smoothPow));
@@ -384,15 +553,60 @@ LightResponse CalculateReflectionAndRefraction(float3 inDir, float3 normal, floa
     return result;
 }
 
-// Environment lookup. For now the scene colour behind the pixel (no screen-space refraction offset yet).
-float3 Light(float3 pos, float3 dir, float3 Scene)
+// ---------
+// Environment lookup for a ray that leaves the water at PosLocal in direction DirLocal.
+// ---------
+struct FPixelContext
 {
-    return Scene;
+    float3 CameraWS;
+    float3 PrimaryDirWS;
+    float SceneDstWS;   // distance along the primary ray to the opaque scene (huge for sky)
+    float3 Scene;       // scene colour behind this pixel
+    bool bSkyBehind;
+};
+
+static const float SkyDeviceZ = 1e-6; // reversed Z: the far plane / sky is at device Z ~0
+
+float3 Light(float3 PosLocal, float3 DirLocal, FPixelContext Ctx)
+{
+    if (dot(DirLocal, DirLocal) < 0.5) return 0;
+    const float3 PosWS = LocalToWorldPos(PosLocal);
+    const float3 DirWS = LocalToWorldDir(DirLocal);
+
+    float ViewDepth; bool bOnScreen;
+    if (dot(DirWS, Ctx.PrimaryDirWS) > 0)
+    {
+        // Transmitted (refracted) light: the scene behind the water, seen along the bent ray.
+        // The ray is assumed to travel as far as the primary ray still had to go to reach the scene.
+        if (Ctx.bSkyBehind)
+        {
+            const float2 UV = WorldToBufferUV(PosWS + DirWS * 1e6, ViewDepth, bOnScreen);
+            if (bOnScreen && SceneDeviceZAt(UV) < SkyDeviceZ) return SceneColorAt(UV);
+            return SkyColor(DirWS);
+        }
+        const float Remaining = max(Ctx.SceneDstWS - distance(Ctx.CameraWS, PosWS), 1.0);
+        const float3 HitWS = PosWS + DirWS * Remaining;
+        const float2 UV = WorldToBufferUV(HitWS, ViewDepth, bOnScreen);
+        // Something in front of the water exit point covers that pixel: keep the straight-through colour.
+        const float ExitDepth = dot(PosWS - Ctx.CameraWS, View.ViewForward);
+        const float SampleDepth = ConvertFromDeviceZ(SceneDeviceZAt(UV));
+        if (SampleDepth < ExitDepth) return Ctx.Scene;
+        return SceneColorAt(UV);
+    }
+
+    // Reflected light: the sky in that direction. Directions below the horizon would see the ground or
+    // the water itself, which we cannot look up: fold them up to just above the horizon.
+    const float3 SkyDir = normalize(float3(DirWS.xy, max(DirWS.z, 0.05)));
+    // Prefer the sky as rendered on screen (includes clouds, fog, sun disc), clamped to the screen edge
+    // when the direction leaves the view. Falls back to the sky atmosphere LUT when that pixel is not sky.
+    const float2 UV = WorldToBufferUV(PosWS + SkyDir * 1e6, ViewDepth, bOnScreen);
+    if (ViewDepth > 0 && SceneDeviceZAt(UV) < SkyDeviceZ) return SceneColorAt(UV);
+    return SkyColor(SkyDir);
 }
 
 // RayPos/RayDir in local space (RayDir normalised in local space). SceneDst: local distance along the
 // primary ray to the opaque scene (fluid beyond it is hidden).
-float3 FluidMarch(float3 RayPos, float3 RayDir, float3 Scene, uint UVRNG, float SceneDst)
+float3 FluidMarch(float3 RayPos, float3 RayDir, FPixelContext Ctx, float Jitter, float SceneDst)
 {
     bool bInsideFluid = FluidContains(RayPos);
 
@@ -412,7 +626,7 @@ float3 FluidMarch(float3 RayPos, float3 RayDir, float3 Scene, uint UVRNG, float 
         bool searchForNextFluidEntryPoint = !bInsideFluid;
         const float maxDst = bPrimaryRay ? primaryDstLeft : BigDistance;
 
-        SurfaceInfo surfaceInfo = FindNextSurface(RayPos, RayDir, searchForNextFluidEntryPoint, UVRNG, maxDst, num_steps);
+        SurfaceInfo surfaceInfo = FindNextSurface(RayPos, RayDir, searchForNextFluidEntryPoint, Jitter, maxDst, num_steps);
         if (!surfaceInfo.foundSurface) break;
 
         transmittance *= Transmittance(surfaceInfo.densityAlongRay);
@@ -420,14 +634,18 @@ float3 FluidMarch(float3 RayPos, float3 RayDir, float3 Scene, uint UVRNG, float 
         // If light hits the floor it will be scattered in all directions (in hemisphere)
         // Not sure how to handle this in real-time, so just break out of loop here
         // (local Z is up in UE; Lague's original tested Y)
-        if (surfaceInfo.pos.z < Bounds.MinBounds.z + 0.05)
+        const float3 centre = (Bounds.MinBounds + Bounds.MaxBounds) * 0.5;
+        const float3 wallNormal = CalculateClosestFaceNormal(BoxSize(), surfaceInfo.pos - centre);
+        const bool bOnFloor = surfaceInfo.pos.z < Bounds.MinBounds.z + TinyNudge * 2 + 2 * MinStep();
+        if (bOnFloor || (surfaceInfo.reachedBoxWall && wallNormal.z < -0.5))
         {
             if (bPrimaryRay) primaryDstLeft = max(0, primaryDstLeft - length(surfaceInfo.pos - RayPos));
             RayPos = surfaceInfo.pos;
             break;
         }
 
-        float3 normal = CalculateNormal(surfaceInfo.pos);
+        // Fluid held by a side wall of the box: a flat water face.
+        float3 normal = surfaceInfo.reachedBoxWall ? wallNormal : CalculateNormal(surfaceInfo.pos);
         if (dot(normal, RayDir) > 0) normal = -normal;
 
         #ifdef NORMAL_VISUAL
@@ -438,6 +656,12 @@ float3 FluidMarch(float3 RayPos, float3 RayDir, float3 Scene, uint UVRNG, float 
         float iorA = bInsideFluid ? Environment.indexOfRefraction : iorAir;
         float iorB = bInsideFluid ? iorAir : Environment.indexOfRefraction;
 
+        // Sun highlight where the ray enters the water from the air.
+        if (!bInsideFluid)
+        {
+            light += SunSpecular(LocalToWorldNormal(normal), -LocalToWorldDir(RayDir)) * transmittance;
+        }
+
         // Calculate reflection and refraction, and choose which path to follow
         LightResponse lightResponse = CalculateReflectionAndRefraction(RayDir, normal, iorA, iorB);
         float densityAlongRefractRay = CalculateDensityAlongRay(surfaceInfo.pos, lightResponse.refractDir, densityStepSize, BigDistance, num_steps);
@@ -446,8 +670,8 @@ float3 FluidMarch(float3 RayPos, float3 RayDir, float3 Scene, uint UVRNG, float 
         bInsideFluid = traceRefractedRay != bInsideFluid;
 
         // Approximate less interesting path
-        if (traceRefractedRay) light += Light(surfaceInfo.pos, lightResponse.reflectDir, Scene) * transmittance * Transmittance(densityAlongReflectRay) * lightResponse.reflectWeight;
-        else light += Light(surfaceInfo.pos, lightResponse.refractDir, Scene) * transmittance * Transmittance(densityAlongRefractRay) * lightResponse.refractWeight;
+        if (traceRefractedRay) light += Light(surfaceInfo.pos, lightResponse.reflectDir, Ctx) * transmittance * Transmittance(densityAlongReflectRay) * lightResponse.reflectWeight;
+        else light += Light(surfaceInfo.pos, lightResponse.refractDir, Ctx) * transmittance * Transmittance(densityAlongRefractRay) * lightResponse.refractWeight;
 
         // Set up ray for more interesting path
         RayPos = surfaceInfo.pos;
@@ -459,7 +683,9 @@ float3 FluidMarch(float3 RayPos, float3 RayDir, float3 Scene, uint UVRNG, float 
     // Approximate remaining path
     uint dummy = 0;
     float densityRemainder = CalculateDensityAlongRay(RayPos, RayDir, Environment.LightStepSize, bPrimaryRay ? primaryDstLeft : BigDistance, dummy);
-    light += Light(RayPos, RayDir, Scene) * transmittance * Transmittance(densityRemainder);
+    // A primary ray that never bent sees the scene straight behind the pixel.
+    const float3 Background = bPrimaryRay ? Ctx.Scene : Light(RayPos, RayDir, Ctx);
+    light += Background * transmittance * Transmittance(densityRemainder);
 
 #ifdef STEP_VISUAL
     if(num_steps > 0)
@@ -506,7 +732,8 @@ void Compute(
     }
 
     // Opaque scene: view depth -> world distance along this ray -> local distance.
-    const float SceneViewDepth = ConvertFromDeviceZ(InputSceneDepth[Pixel]);
+    const float DeviceZ = InputSceneDepth[Pixel];
+    const float SceneViewDepth = ConvertFromDeviceZ(DeviceZ);
     const float SceneDstWS = SceneViewDepth / max(dot(RayDirWS, View.ViewForward), 1e-4);
     const float SceneDst = SceneDstWS * LocalPerWorld;
 
@@ -517,5 +744,21 @@ void Compute(
         return;
     }
 
-    Target[Pixel] = FluidMarch(RayOrigin, RayDir, Scene, (uint)(UV.x * 1243 + UV.y * 96456), SceneDst);
+#ifdef DENSITY_VISUAL
+    {
+        float MaxD = 0;
+        for (float t = BoxHit.x; t < BoxHit.x + BoxHit.y; t += MinStep()) MaxD = max(MaxD, SampleDensity(RayOrigin + RayDir * t) + volumeValueOffset);
+        Target[Pixel] = float3(MaxD > 0.01, MaxD > 0.03, MaxD > 0.1) * 0.5 + (MaxD > 0.3 ? 0.5 : 0) + (MaxD > 1.0 ? float3(10, 0, 10) : 0);
+        return;
+    }
+#endif
+
+    FPixelContext Ctx;
+    Ctx.CameraWS = RayOriginWS;
+    Ctx.PrimaryDirWS = RayDirWS;
+    Ctx.SceneDstWS = SceneDstWS;
+    Ctx.Scene = Scene;
+    Ctx.bSkyBehind = DeviceZ < SkyDeviceZ;
+
+    Target[Pixel] = FluidMarch(RayOrigin, RayDir, Ctx, PixelNoise(Pixel), SceneDst);
 }

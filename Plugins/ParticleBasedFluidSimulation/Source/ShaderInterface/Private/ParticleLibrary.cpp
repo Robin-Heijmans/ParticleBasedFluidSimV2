@@ -323,6 +323,24 @@ void UParticleBuffers::DispatchPOCollisionResolution(FRDGBuilder& GraphBuilder, 
     }
 }
 
+FRDGTextureRef UParticleBuffers::GetOrCreateDensityMap(FRDGBuilder& GraphBuilder)
+{
+    const uint32 Resolution = FMath::Clamp<uint32>(GPUSettings.DensityMapResolution, 16, 256);
+    if (!DensityMap.IsValid() || DensityMapResolution != Resolution)
+    {
+        // Half float: the SPH density is unbounded and small (often < 0.1), an 8-bit UNORM texture
+        // quantises it into visible terraces and clamps it at 1.
+        const FRDGTextureDesc Desc = FRDGTextureDesc::Create3D(
+            FIntVector(Resolution), PF_R16F, FClearValueBinding::Black,
+            TexCreate_ShaderResource | TexCreate_UAV);
+        FRDGTextureRef Texture = GraphBuilder.CreateTexture(Desc, TEXT("Atlas DensityMap"));
+        DensityMap = GraphBuilder.ConvertToExternalTexture(Texture);
+        DensityMapResolution = Resolution;
+        return Texture;
+    }
+    return GraphBuilder.RegisterExternalTexture(DensityMap);
+}
+
 void UParticleBuffers::DispatchFluidRender(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FRDGTexture* SceneColor, FRDGTexture* SceneDepth, const FSceneView& InView)
 {
     if(!bInitialized) return;
@@ -342,11 +360,39 @@ void UParticleBuffers::DispatchFluidRender(FRDGBuilder& GraphBuilder, FGlobalSha
     RenderPrep.FluidBounds = UBFluidBounds;
     RenderPrep.FluidVolume = UBFluidVolume;
 
-    FRDGTextureRef DensityMapRef = GraphBuilder.RegisterExternalTexture(DensityMap);
+    FRDGTextureRef DensityMapRef = GetOrCreateDensityMap(GraphBuilder);
     RenderPrep.DensityMap = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(DensityMapRef));
     RenderPrep.DensityMapSize = FUintVector3(DensityMap->GetDesc().GetSize());
 
     RenderDispatch::GenerateDensityMap(GraphBuilder, GlobalShaderMap, RenderPrep);
+
+    // Smooth the density field (separable Gaussian, X -> Y -> Z). SurfaceSmoothing is in local units.
+    {
+        const FVector3f BoxSize = GPUSettings.LocalExtent * 2.f;
+        const float TexelSize = FMath::Max(BoxSize.GetMax() / float(DensityMapResolution), UE_KINDA_SMALL_NUMBER);
+        const float SigmaTexels = GPUSettings.SurfaceSmoothing / TexelSize;
+        const int32 Radius = FMath::Min(FMath::CeilToInt(SigmaTexels * 2.f), 12);
+        if (SigmaTexels > 0.25f && Radius > 0)
+        {
+            FRDGTextureRef Temp = GraphBuilder.CreateTexture(DensityMapRef->Desc, TEXT("Atlas DensityMap Blur"));
+            const FIntVector Axes[3] = { FIntVector(1, 0, 0), FIntVector(0, 1, 0), FIntVector(0, 0, 1) };
+            FRDGTextureRef Src = DensityMapRef;
+            FRDGTextureRef Dst = Temp;
+            for (const FIntVector& Axis : Axes)
+            {
+                FDensityBlurParams Blur;
+                Blur.SourceDensity = GraphBuilder.CreateSRV(FRDGTextureSRVDesc(Src));
+                Blur.DensityMap = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(Dst));
+                Blur.DensityMapSize = RenderPrep.DensityMapSize;
+                Blur.BlurAxis = Axis;
+                Blur.BlurRadius = Radius;
+                Blur.BlurSigma = SigmaTexels;
+                RenderDispatch::BlurDensityMap(GraphBuilder, GlobalShaderMap, Blur);
+                Swap(Src, Dst);
+            }
+            DensityMapRef = Src; // result of the last pass
+        }
+    }
 
     // Render
     FFluidMarchParams FluidParams;

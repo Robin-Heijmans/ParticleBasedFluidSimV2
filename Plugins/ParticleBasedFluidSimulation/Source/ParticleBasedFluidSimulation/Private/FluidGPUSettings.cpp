@@ -43,6 +43,8 @@ FFluidGPUSettings UFluidBoundingVolumeComponent::MakeGPUSettings() const
 	Out.DensityMultiplier = DensityMultiplier;
 	Out.IndexOfRefraction = indexOfRefraction;
 	Out.NumRefractions    = static_cast<uint32>(FMath::Max(0, NumRefraction));
+	Out.DensityMapResolution = static_cast<uint32>(FMath::Clamp(DensityMapResolution, 16, 256));
+	Out.SurfaceSmoothing  = FMath::Max(SurfaceSmoothing, 0.f);
 
 	// --- Collisions ---
 	// World overlap query + transform into local space happen here, on the game thread.
