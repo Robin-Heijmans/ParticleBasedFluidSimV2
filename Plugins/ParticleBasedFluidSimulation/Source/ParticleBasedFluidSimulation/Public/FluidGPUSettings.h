@@ -1,0 +1,58 @@
+#pragma once
+
+#include "CoreMinimal.h"
+
+// ---------
+// Game thread -> render thread contract (see BACKLOG.md, "Game thread -> render thread contract").
+//
+// Built on the game thread by UFluidBoundingVolumeComponent::MakeGPUSettings(), copied into
+// UParticleBuffers with ENQUEUE_RENDER_COMMAND every frame. Render-thread code reads only this copy,
+// never the UObject. Keep this struct plain: no UObject pointers, no references to game-thread data.
+//
+// Space: the simulation runs in the UNSCALED local space of the volume's Bounds box. Particles live in
+// [-LocalExtent, +LocalExtent]; all simulation parameters are in those local units. LocalToWorld
+// (incl. scale) is only applied when drawing.
+// ---------
+
+// One collider overlapping the volume, already expressed in the volume's local simulation space.
+// Placeholder: filled in by B-022 (fluid-gpu-sim). Unused until then.
+struct FFluidColliderGPU
+{
+};
+
+struct FFluidGPUSettings
+{
+	// --- Space ---
+	// Bounds component transform, including scale. Local (simulation) space -> world space.
+	FMatrix44f LocalToWorld = FMatrix44f::Identity;
+	// Inverse of LocalToWorld. World space -> local (simulation) space.
+	FMatrix44f WorldToLocal = FMatrix44f::Identity;
+	// Unscaled half size of the Bounds box (UBoxComponent::GetUnscaledBoxExtent). Simulation domain is [-LocalExtent, +LocalExtent].
+	FVector3f LocalExtent = FVector3f(100.f);
+
+	// --- Simulation (local units) ---
+	// Settings.Gravity rotated into local space (rotation only, magnitude not scaled).
+	FVector3f GravityLocal = FVector3f(0.f, 0.f, -98.1f);
+	float PressureAmplifier = 100.f;
+	float TargetDensity = 3.f;
+	float ViscosityStrength = 1.f;
+	float CollisionDampening = 0.6f;
+	float SmoothingRadius = 4.f;
+	uint32 NumParticles = 0;
+	// Simulation step for this frame. Not set by MakeGPUSettings: FFluidExtention fills it in
+	// (fixed time step when a step is due, 0 when the simulation is paused / not stepping).
+	float DeltaTime = 0.f;
+
+	// --- Rendering ---
+	FVector3f ExtinctionCoeff = FVector3f(1.f, 0.55f, 0.35f);
+	float MarchStepSize = 0.02f;
+	float LightStepSize = 0.2f;
+	float DensityStepSize = 0.25f;
+	float DensityMultiplier = 2.f;
+	float IndexOfRefraction = 1.33f;
+	uint32 NumRefractions = 4;
+
+	// --- Collisions (B-022) ---
+	// Colliders overlapping the volume this frame, in local simulation space. Empty until B-022 fills it.
+	TArray<FFluidColliderGPU> Colliders;
+};

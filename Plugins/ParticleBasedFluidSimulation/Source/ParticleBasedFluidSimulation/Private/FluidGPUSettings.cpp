@@ -1,0 +1,50 @@
+#include "FluidGPUSettings.h"
+
+#include "FluidBoundingVolume.h"
+#include "Components/BoxComponent.h"
+
+FFluidGPUSettings UFluidBoundingVolumeComponent::MakeGPUSettings() const
+{
+	check(IsInGameThread());
+
+	FFluidGPUSettings Out;
+
+	// --- Space ---
+	if (Bounds)
+	{
+		const FTransform BoundsTransform = Bounds->GetComponentTransform();
+		Out.LocalToWorld = FMatrix44f(BoundsTransform.ToMatrixWithScale());
+		Out.WorldToLocal = FMatrix44f(BoundsTransform.ToInverseMatrixWithScale());
+		Out.LocalExtent  = FVector3f(Bounds->GetUnscaledBoxExtent());
+
+		// Rotate gravity into local space; do not scale its magnitude (space decision in BACKLOG.md).
+		Out.GravityLocal = FVector3f(BoundsTransform.GetRotation().UnrotateVector(Settings.Gravity));
+	}
+	else
+	{
+		Out.GravityLocal = FVector3f(Settings.Gravity);
+	}
+
+	// --- Simulation ---
+	Out.PressureAmplifier  = Settings.PressureAmplifier;
+	Out.TargetDensity      = Settings.TargetDensity;
+	Out.ViscosityStrength  = Settings.ViscosityStrength;
+	Out.CollisionDampening = Settings.CollisionDampening;
+	Out.SmoothingRadius    = FMath::Max(Settings.SmoothingRadius, UE_KINDA_SMALL_NUMBER);
+	Out.NumParticles       = static_cast<uint32>(FMath::Max(0, NumParticlesX * NumParticlesY * NumParticlesZ));
+	Out.DeltaTime          = 0.f; // filled in by FFluidExtention
+
+	// --- Rendering ---
+	Out.ExtinctionCoeff   = ExtinctionCoeff;
+	Out.MarchStepSize     = FMath::Max(MarchStepSize, UE_KINDA_SMALL_NUMBER);
+	Out.LightStepSize     = FMath::Max(LightStepSize, UE_KINDA_SMALL_NUMBER);
+	Out.DensityStepSize   = FMath::Max(DensityStepSize, UE_KINDA_SMALL_NUMBER);
+	Out.DensityMultiplier = DensityMultiplier;
+	Out.IndexOfRefraction = indexOfRefraction;
+	Out.NumRefractions    = static_cast<uint32>(FMath::Max(0, NumRefraction));
+
+	// --- Collisions ---
+	// Out.Colliders: filled in by B-022 (fluid-gpu-sim).
+
+	return Out;
+}

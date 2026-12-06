@@ -5,6 +5,7 @@
 #include "CoreMinimal.h"
 #include "Components/SceneComponent.h"
 #include "FluidSimulationSystem.h"
+#include "FluidGPUSettings.h"
 #include "Templates/UniquePtr.h"
 
 // Has to be last include in header
@@ -93,6 +94,10 @@ public:
 	uint32 GetNumParticles();
 	TArray<FVector> GetVolumeBounds();
 	TArray<FOverlapResult> GetCollisionOverlaps();
+
+	// Game thread only. Snapshot of everything the GPU simulation and renderer need this frame
+	// (transform, unscaled extent, Settings, render settings). Implemented in FluidGPUSettings.cpp.
+	FFluidGPUSettings MakeGPUSettings() const;
 private:
 	void InitializeParticles();
 	void UpdateVolumeBounds();
