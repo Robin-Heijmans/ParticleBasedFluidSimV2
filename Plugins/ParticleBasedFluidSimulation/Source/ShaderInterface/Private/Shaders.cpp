@@ -27,6 +27,7 @@ namespace Shaders
     // Implementations ... 
     IMPLEMENT_GLOBAL_SHADER(FRenderPrepShader,                          "/Shaders/Compute/RenderPrep.usf", "Compute", SF_Compute);
     IMPLEMENT_GLOBAL_SHADER(FFluidMarchShader,                          "/Shaders/Compute/FluidMarch.usf", "Compute", SF_Compute);
+    IMPLEMENT_GLOBAL_SHADER(FDensityBlurShader,                         "/Shaders/Compute/RenderPrep.usf", "Blur", SF_Compute);
 
     // Fluid Math Kernels
     IMPLEMENT_GLOBAL_SHADER(FFluidMathExternalForces,                   "/Shaders/Compute/FluidMath.usf", "ExternalForces", SF_Compute);
@@ -60,12 +61,30 @@ namespace RenderDispatch
         ShaderType::FParameters* PassParameters = GraphBuilder.AllocParameters<ShaderType::FParameters>();
         *PassParameters = Params;
 
-        const FIntVector DispatchCount(Params.DensityMapSize / 8);
+        const FIntVector DispatchCount = FComputeShaderUtils::GetGroupCount(FIntVector(Params.DensityMapSize), 8);
         TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap);
 
         return FComputeShaderUtils::AddPass(
             GraphBuilder,
             RDG_EVENT_NAME("Execute Atlas RenderPrep"),
+            ERDGPassFlags::Compute,
+            ComputeShader,
+            PassParameters,
+            DispatchCount);
+    }
+
+    FRDGPassRef BlurDensityMap(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FDensityBlurParams Params)
+    {
+        using ShaderType = Shaders::FDensityBlurShader;
+        ShaderType::FParameters* PassParameters = GraphBuilder.AllocParameters<ShaderType::FParameters>();
+        *PassParameters = Params;
+
+        const FIntVector DispatchCount = FComputeShaderUtils::GetGroupCount(FIntVector(Params.DensityMapSize), 8);
+        TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap);
+
+        return FComputeShaderUtils::AddPass(
+            GraphBuilder,
+            RDG_EVENT_NAME("Atlas DensityBlur axis %d,%d,%d r=%d", Params.BlurAxis.X, Params.BlurAxis.Y, Params.BlurAxis.Z, Params.BlurRadius),
             ERDGPassFlags::Compute,
             ComputeShader,
             PassParameters,

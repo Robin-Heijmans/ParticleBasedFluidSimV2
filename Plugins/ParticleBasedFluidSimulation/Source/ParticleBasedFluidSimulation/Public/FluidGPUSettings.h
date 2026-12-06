@@ -46,13 +46,17 @@ struct FFluidGPUSettings
 	float DeltaTime = 0.f;
 
 	// --- Rendering ---
-	FVector3f ExtinctionCoeff = FVector3f(1.f, 0.55f, 0.35f);
-	float MarchStepSize = 0.02f;
-	float LightStepSize = 0.2f;
+	FVector3f ExtinctionCoeff = FVector3f(0.9f, 0.32f, 0.14f);
+	float MarchStepSize = 0.25f;
+	float LightStepSize = 0.25f;
 	float DensityStepSize = 0.25f;
-	float DensityMultiplier = 2.f;
+	float DensityMultiplier = 3.f;
 	float IndexOfRefraction = 1.33f;
 	uint32 NumRefractions = 4;
+	// Density map texels per axis (cube). Changing it recreates the texture on the render thread.
+	uint32 DensityMapResolution = 128;
+	// Gaussian blur of the density map (sigma, local units). 0 = off.
+	float SurfaceSmoothing = 1.5f;
 
 	// --- Collisions (B-022) ---
 	// Colliders overlapping the volume this frame, in local simulation space. Empty until B-022 fills it.

@@ -70,20 +70,24 @@ public:
 
 	/** Maximum number of particles the GPU solver accepts (NumParticlesX * Y * Z). */
 	static constexpr int32 MaxGPUParticles = 262144;
-    UPROPERTY(EditAnywhere, Category = "Atlas/Rendering", meta = (ToolTip = "Light absorption per colour channel (R, G, B). Higher values absorb that colour faster; the default absorbs red most, giving a blue tint."))
-	FVector3f ExtinctionCoeff = FVector3f(1.f,0.55f,0.35f);
-    UPROPERTY(EditAnywhere, Category = "Atlas/Rendering", meta = (ClampMin = "0.001", ToolTip = "Raymarch step size when searching for the fluid surface. Smaller is sharper but slower."))
-	float MarchStepSize = 0.02f;
-    UPROPERTY(EditAnywhere, Category = "Atlas/Rendering", meta = (ClampMin = "0.001", ToolTip = "Step size for the final light/absorption ray after the last refraction. Smaller is more accurate but slower."))
-	float LightStepSize = 0.2f;
-    UPROPERTY(EditAnywhere, Category = "Atlas/Rendering", meta = (ClampMin = "0.001", ToolTip = "Step size used to measure fluid thickness along refracted/reflected rays. Smaller is more accurate but slower."))
+    UPROPERTY(EditAnywhere, Category = "Atlas/Rendering", meta = (ToolTip = "Light absorption per colour channel (R, G, B), per unit of fluid thickness. Higher values absorb that colour faster. The default absorbs red most and blue least, like real water: shallow water looks clear, deep water turns cyan to blue."))
+	FVector3f ExtinctionCoeff = FVector3f(0.9f, 0.32f, 0.14f);
+    UPROPERTY(EditAnywhere, Category = "Atlas/Rendering", meta = (ClampMin = "0.001", ToolTip = "Raymarch step size (local units) when searching for the fluid surface. Smaller finds thin splashes more reliably but is slower. Never smaller than half a density map texel (that is used instead)."))
+	float MarchStepSize = 0.25f;
+    UPROPERTY(EditAnywhere, Category = "Atlas/Rendering", meta = (ClampMin = "0.001", ToolTip = "Step size (local units) for the final light/absorption ray after the last refraction. Smaller is more accurate but slower. Never smaller than half a density map texel."))
+	float LightStepSize = 0.25f;
+    UPROPERTY(EditAnywhere, Category = "Atlas/Rendering", meta = (ClampMin = "0.001", ToolTip = "Step size (local units) used to measure fluid thickness along refracted/reflected rays. Smaller is more accurate but slower. Never smaller than half a density map texel."))
 	float DensityStepSize = 0.25f;
-    UPROPERTY(EditAnywhere, Category = "Atlas/Rendering", meta = (ToolTip = "Scales the density map before absorption is applied. Higher values make the fluid look thicker/darker."))
-	float DensityMultiplier = 2.f;
+    UPROPERTY(EditAnywhere, Category = "Atlas/Rendering", meta = (ClampMin = "0.0", ToolTip = "Scales the fluid density before absorption (ExtinctionCoeff) is applied. Higher values make the water look deeper and more coloured, lower values clearer."))
+	float DensityMultiplier = 3.f;
     UPROPERTY(EditAnywhere, Category = "Atlas/Rendering", meta = (ClampMin = "1.0", ToolTip = "Index of refraction of the fluid (water is 1.33)."))
 	float indexOfRefraction = 1.33f;
     UPROPERTY(EditAnywhere, Category = "Atlas/Rendering", meta = (ClampMin = "0", ClampMax = "16", ToolTip = "Maximum number of surface refractions/reflections followed per pixel. Higher is more realistic but slower."))
 	int32 NumRefraction = 4;
+    UPROPERTY(EditAnywhere, Category = "Atlas/Rendering", meta = (ClampMin = "16", ClampMax = "256", UIMin = "32", UIMax = "192", ToolTip = "Resolution (texels per axis) of the 3D density texture the water surface is raymarched through. Higher gives finer detail but costs GPU time and memory (cost grows with the cube of this value). 128 is a good default."))
+	int32 DensityMapResolution = 128;
+    UPROPERTY(EditAnywhere, Category = "Atlas/Rendering", meta = (ClampMin = "0.0", UIMax = "4.0", ToolTip = "How much the water surface is smoothed, in the same local units as the smoothing radius. 0 shows every particle as its own bump; higher values merge them into one smooth body of water (too high rounds off splashes)."))
+	float SurfaceSmoothing = 2.5f;
 	// Deprecated (B-004): the density map now uses Settings.SmoothingRadius, the same radius as the simulation.
 	// Kept only so saved levels / Blueprints that still store "SmoothingRadius" load without warnings. Not used.
     UPROPERTY(meta = (DeprecatedProperty, DeprecationMessage = "Use Settings.SmoothingRadius. One smoothing radius now drives the CPU and GPU simulation and the density map."))

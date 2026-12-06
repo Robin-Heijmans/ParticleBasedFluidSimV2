@@ -119,6 +119,17 @@ BEGIN_SHADER_PARAMETER_STRUCT(FRenderPrepParams, )
 
 END_SHADER_PARAMETER_STRUCT()
 
+// RenderPrep.usf "Blur": one axis of a separable Gaussian blur of the density map (render only, smooths
+// the per-particle bumps of the surface). SourceDensity -> DensityMap.
+BEGIN_SHADER_PARAMETER_STRUCT(FDensityBlurParams, )
+    SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture3D<float>, SourceDensity)
+    SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<float>, DensityMap)
+    SHADER_PARAMETER(FUintVector3, DensityMapSize)
+    SHADER_PARAMETER(FIntVector, BlurAxis)
+    SHADER_PARAMETER(int32, BlurRadius)
+    SHADER_PARAMETER(float, BlurSigma)
+END_SHADER_PARAMETER_STRUCT()
+
 // FluidMarch
 BEGIN_SHADER_PARAMETER_STRUCT(FFluidMarchParams, )
     SHADER_PARAMETER_STRUCT_REF(FFluidVolume, FluidVolume)
@@ -140,6 +151,7 @@ END_SHADER_PARAMETER_STRUCT()
 namespace RenderDispatch
 {
     FRDGPassRef GenerateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FRenderPrepParams Params);
+    FRDGPassRef BlurDensityMap(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FDensityBlurParams Params);
     FRDGPassRef Raymarch(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMarchParams Params);
 }
 
@@ -407,6 +419,26 @@ namespace Shaders
     	using FParameters = FRenderPrepParams;
 
         // Basic shader initialization
+        static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) {
+            return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+        }
+
+    	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+    	{
+    		OutEnvironment.SetDefine(TEXT("THREADS_X"), 8);
+    		OutEnvironment.SetDefine(TEXT("THREADS_Y"), 8);
+    		OutEnvironment.SetDefine(TEXT("THREADS_Z"), 8);
+    	}
+    };
+
+    class FDensityBlurShader : public FGlobalShader
+    {
+    public:
+    	DECLARE_GLOBAL_SHADER(FDensityBlurShader);
+    	SHADER_USE_PARAMETER_STRUCT(FDensityBlurShader, FGlobalShader);
+
+    	using FParameters = FDensityBlurParams;
+
         static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) {
             return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
         }

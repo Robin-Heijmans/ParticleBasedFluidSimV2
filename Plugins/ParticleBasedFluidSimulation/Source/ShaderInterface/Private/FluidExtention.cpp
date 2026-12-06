@@ -133,6 +133,8 @@ void FFluidExtention::PreRenderView_RenderThread(FRDGBuilder& GraphBuilder, FSce
     for (TObjectIterator<UParticleBuffers> ParticleBuffers; ParticleBuffers; ++ParticleBuffers)
     {
         if(!ParticleBuffers->bInitialized) continue;
+        // Only the volumes of the world this view renders (editor world and PIE worlds share this extension).
+        if (ParticleBuffers->OwnerScene && ParticleBuffers->OwnerScene != InView.Family->Scene) continue;
 
         // Note: Rendering assumes this is called here (registers buffers and builds this frame's uniform buffers)
         // NEED call this for ANY dispatch...
@@ -157,14 +159,29 @@ void FFluidExtention::PrePostProcessPass_RenderThread(FRDGBuilder& GraphBuilder,
     if (CVarRendering.GetValueOnRenderThread() == 0) return;
     
     FGlobalShaderMap* GlobalShaderMap = GetGlobalShaderMap(InView.Family->GetFeatureLevel());
+
+    // Only volumes of the world this view renders (the editor world and PIE worlds share this extension),
+    // composited back to front: each volume is drawn over the scene colour that already contains the
+    // volumes behind it.
+    TArray<UParticleBuffers*, TInlineAllocator<4>> Visible;
     for (TObjectIterator<UParticleBuffers> ParticleBuffers; ParticleBuffers; ++ParticleBuffers)
     {
-        if(!ParticleBuffers->bInitialized) continue;
+        if (!ParticleBuffers->bInitialized) continue;
+        if (ParticleBuffers->OwnerScene && ParticleBuffers->OwnerScene != InView.Family->Scene) continue;
+        Visible.Add(*ParticleBuffers);
+    }
+    const FVector3f ViewOrigin(InView.ViewMatrices.GetViewOrigin());
+    Visible.Sort([&ViewOrigin](const UParticleBuffers& A, const UParticleBuffers& B)
+    {
+        return FVector3f::DistSquared(A.GPUSettings.LocalToWorld.GetOrigin(), ViewOrigin)
+             > FVector3f::DistSquared(B.GPUSettings.LocalToWorld.GetOrigin(), ViewOrigin);
+    });
 
+    FRDGTexture* SceneColor = Inputs.SceneTextures->GetContents()->SceneColorTexture;
+    FRDGTexture* SceneDepth = Inputs.SceneTextures->GetContents()->SceneDepthTexture;
+    for (UParticleBuffers* ParticleBuffers : Visible)
+    {
         // Note: ParticleBuffers->Register() called in the simulation step already :)
-        // Particle Rendering
-        FRDGTexture* SceneColor = Inputs.SceneTextures->GetContents()->SceneColorTexture;
-        FRDGTexture* SceneDepth = Inputs.SceneTextures->GetContents()->SceneDepthTexture;
         ParticleBuffers->DispatchFluidRender(GraphBuilder, GlobalShaderMap, SceneColor, SceneDepth, InView);
     }
 }
@@ -210,6 +227,8 @@ void FFluidExtention::GenerateBufferComponents(UFluidBoundingVolumeComponent* Fl
     FluidComp->Modify();
     NewParticleBuffers->Modify();
     NewParticleBuffers->AttachToComponent(FluidComp, FAttachmentTransformRules::KeepRelativeTransform);
+    // Render only into views of this volume's world.
+    NewParticleBuffers->OwnerScene = FluidComp->GetWorld() ? FluidComp->GetWorld()->Scene : nullptr;
 
     // Allocate Particle Buffer
     NewParticleBuffers->Initialize(FluidComp);
