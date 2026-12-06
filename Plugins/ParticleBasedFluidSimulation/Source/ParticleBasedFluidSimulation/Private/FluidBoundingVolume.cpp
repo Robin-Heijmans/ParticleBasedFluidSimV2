@@ -16,6 +16,14 @@
 #include "Engine/World.h"
 #include "ExternalForceObject.h"
 #include "Engine/OverlapResult.h"
+#include "Engine/Engine.h"
+
+#if WITH_EDITOR
+#include "Editor.h"
+#include "Framework/Application/SlateApplication.h"
+#include "Framework/Notifications/NotificationManager.h"
+#include "Widgets/Notifications/SNotificationList.h"
+#endif
 
 // Sets default values
 UFluidBoundingVolumeComponent::UFluidBoundingVolumeComponent()
@@ -65,12 +73,26 @@ UFluidBoundingVolumeComponent::UFluidBoundingVolumeComponent()
 }
 UFluidBoundingVolumeComponent::~UFluidBoundingVolumeComponent()
 {
-    RemoveParticleBuffers();
 }
 
 void UFluidBoundingVolumeComponent::OnUnregister()
 {
-    RemoveParticleBuffers();
+#if WITH_EDITOR
+    FEditorDelegates::BeginPIE.Remove(BeginPIEHandle);
+    FEditorDelegates::EndPIE.Remove(EndPIEHandle);
+    BeginPIEHandle.Reset();
+    EndPIEHandle.Reset();
+#endif
+
+    // Only release when this component really goes away (actor deleted, Blueprint construction script rerun on
+    // a property edit). The GPU buffer component would otherwise outlive us and keep rendering stale fluid.
+    // A plain re-register (native property edit) keeps the running fluid; PostEditChangeProperty regenerates
+    // when a setting that needs new particles changed. World teardown unregisters the buffers by itself.
+    const AActor* Owner = GetOwner();
+    if (IsBeingDestroyed() || (Owner && Owner->IsActorBeingDestroyed()))
+    {
+        ReleaseGPUBuffersNow();
+    }
     Super::OnUnregister();
 }
 
@@ -80,11 +102,32 @@ void UFluidBoundingVolumeComponent::OnRegister()
     FixSubobjectAttachment();
     Super::OnRegister();
     UpdateVolumeBounds();
+    UpdateTotalParticles();
+
+    if (IsTemplate()) return;
 
     if (!IsInitialized) {
+        IsInitialized = true;
         InitializeParticles();
-        UpdateMaterials();
     }
+
+    // Buffers were unregistered behind our back (level streaming, world cleanup): start again.
+    if (State == EAtlasVolumeState::SIMULATE && !HasRegisteredGPUBuffers())
+    {
+        State = EAtlasVolumeState::EMPTY;
+    }
+    // GPU fluid is the default: create the buffers right away, also in the level editor, so a freshly placed
+    // volume shows raymarched fluid without pressing "Regenerate Fluid".
+    RequestGPUBuffers();
+
+#if WITH_EDITOR
+    UWorld* World = GetWorld();
+    if (World && World->WorldType == EWorldType::Editor && !BeginPIEHandle.IsValid())
+    {
+        BeginPIEHandle = FEditorDelegates::BeginPIE.AddUObject(this, &UFluidBoundingVolumeComponent::OnBeginPIE);
+        EndPIEHandle = FEditorDelegates::EndPIE.AddUObject(this, &UFluidBoundingVolumeComponent::OnEndPIE);
+    }
+#endif
 }
 
 void UFluidBoundingVolumeComponent::FixSubobjectAttachment()
@@ -109,21 +152,143 @@ void UFluidBoundingVolumeComponent::FixSubobjectAttachment()
 
 void UFluidBoundingVolumeComponent::GenerateParticleBuffers()
 {
-    if(State == EAtlasVolumeState::EMPTY)
-        State = EAtlasVolumeState::GENERATE;
+    RegenerateFluid();
 }
 
 void UFluidBoundingVolumeComponent::RemoveParticleBuffers()
 {
-    if(State == EAtlasVolumeState::SIMULATE)
-        State = EAtlasVolumeState::RELEASE;
+    ReleaseGPUBuffersNow();
 }
+
+void UFluidBoundingVolumeComponent::RegenerateFluid()
+{
+    ReleaseGPUBuffersNow();
+    UpdateVolumeBounds();
+    InitializeParticles();
+    RequestGPUBuffers();
+}
+
+void UFluidBoundingVolumeComponent::ReleaseGPUBuffersNow()
+{
+    // The GPU buffer components (UParticleBuffers, ShaderInterface module) are created by FFluidExtention with this
+    // component as Outer and attached to it. This module cannot name that class, so find them by Outer.
+    // Unregistering releases their GPU resources on the render thread and stops them from rendering.
+    TArray<USceneComponent*> Children(GetAttachChildren());
+    for (USceneComponent* Child : Children)
+    {
+        if (!Child || Child->GetOuter() != this || Child->IsDefaultSubobject()) continue;
+        if (Child->IsRegistered())
+        {
+            Child->UnregisterComponent();
+        }
+        // No Modify: runtime-only objects must not mark the level dirty.
+        Child->DetachFromComponent(FDetachmentTransformRules(EDetachmentRule::KeepRelative, /*bInCallModify*/ false));
+    }
+    State = EAtlasVolumeState::EMPTY;
+}
+
+bool UFluidBoundingVolumeComponent::HasRegisteredGPUBuffers() const
+{
+    for (const USceneComponent* Child : GetAttachChildren())
+    {
+        if (Child && Child->GetOuter() == this && !Child->IsDefaultSubobject() && Child->IsRegistered()) return true;
+    }
+    return false;
+}
+
+void UFluidBoundingVolumeComponent::RequestGPUBuffers(bool bIgnorePlayingInEditor)
+{
+    if (IsTemplate() || !IsRegistered() || State != EAtlasVolumeState::EMPTY) return;
+    UWorld* World = GetWorld();
+    if (!World) return;
+
+    // Only worlds that are actually shown: not Blueprint editor previews, thumbnails, etc.
+    const bool bGameWorld = World->WorldType == EWorldType::Game || World->WorldType == EWorldType::PIE;
+    bool bEditorWorld = World->WorldType == EWorldType::Editor;
+#if WITH_EDITOR
+    // While playing in the editor only the PIE world shows fluid (see OnBeginPIE).
+    if (bEditorWorld && !bIgnorePlayingInEditor && GEditor && GEditor->PlayWorld)
+    {
+        bEditorWorld = false;
+    }
+#endif
+    if (!bGameWorld && !bEditorWorld) return;
+
+    if (!CheckParticleCount(/*bReport*/ true)) return;
+    State = EAtlasVolumeState::GENERATE;
+}
+
+bool UFluidBoundingVolumeComponent::CheckParticleCount(bool bReport) const
+{
+    const int64 Total = int64(NumParticlesX) * int64(NumParticlesY) * int64(NumParticlesZ);
+    if (NumParticlesX >= 1 && NumParticlesY >= 1 && NumParticlesZ >= 1 && Total <= MaxGPUParticles)
+    {
+        return true;
+    }
+    if (bReport)
+    {
+        const FString Name = GetOwner() ? GetOwner()->GetActorNameOrLabel() : GetName();
+        const FString Message = FString::Printf(
+            TEXT("Atlas: %s has %lld particles (%d x %d x %d), allowed is 1 - %d. Fluid not generated: lower Num Particles X/Y/Z."),
+            *Name, Total, NumParticlesX, NumParticlesY, NumParticlesZ, MaxGPUParticles);
+        UE_LOG(LogTemp, Warning, TEXT("%s"), *Message);
+        if (GEngine)
+        {
+            GEngine->AddOnScreenDebugMessage(-1, 10.f, FColor::Orange, Message);
+        }
+#if WITH_EDITOR
+        if (GIsEditor && FSlateApplication::IsInitialized())
+        {
+            FNotificationInfo Info(FText::FromString(Message));
+            Info.ExpireDuration = 8.f;
+            FSlateNotificationManager::Get().AddNotification(Info);
+        }
+#endif
+    }
+    return false;
+}
+
+void UFluidBoundingVolumeComponent::UpdateTotalParticles()
+{
+    const int64 Total = int64(FMath::Max(NumParticlesX, 0)) * int64(FMath::Max(NumParticlesY, 0)) * int64(FMath::Max(NumParticlesZ, 0));
+    TotalParticles = static_cast<int32>(FMath::Min<int64>(Total, MAX_int32));
+}
+
+void UFluidBoundingVolumeComponent::UpdateDebugSpheres()
+{
+    if (RunCPU)
+    {
+        UpdateInstances();
+        UpdateMaterials();
+    }
+    else if (ParticleMesh && ParticleMesh->GetInstanceCount() > 0)
+    {
+        ParticleMesh->ClearInstances();
+    }
+}
+
+#if WITH_EDITOR
+void UFluidBoundingVolumeComponent::OnBeginPIE(const bool bIsSimulating)
+{
+    ReleaseGPUBuffersNow();
+}
+
+void UFluidBoundingVolumeComponent::OnEndPIE(const bool bIsSimulating)
+{
+    RequestGPUBuffers(/*bIgnorePlayingInEditor*/ true);
+}
+#endif
 
 void UFluidBoundingVolumeComponent::InitializeParticles()
 {
     Particles.Empty();
-    const int TotalNumParticles = FMath::Max(NumParticlesX, 0) * FMath::Max(NumParticlesY, 0) * FMath::Max(NumParticlesZ, 0);
-    Particles.Reserve(TotalNumParticles);
+    UpdateTotalParticles();
+    // Too many particles: spawn none (the GPU buffers are refused too, with a warning in RequestGPUBuffers).
+    const bool bValidCount = CheckParticleCount(/*bReport*/ false);
+    if (bValidCount)
+    {
+        Particles.Reserve(TotalParticles);
+    }
 
     // Everything here is in the UNSCALED local space of Bounds (see FluidSimulationSystem.h).
     // The Bounds world transform is only applied when drawing / transforming colliders.
@@ -143,7 +308,7 @@ void UFluidBoundingVolumeComponent::InitializeParticles()
     const FVector Spacing = (SpawnExtent * 2.0) / FVector(Count.X, Count.Y, Count.Z);
     const FVector Jitter = Spacing * 0.1;
 
-    for (int x = 0; x < NumParticlesX; x++)
+    for (int x = 0; bValidCount && x < NumParticlesX; x++)
     {
         for (int y = 0; y < NumParticlesY; y++)
         {
@@ -162,17 +327,12 @@ void UFluidBoundingVolumeComponent::InitializeParticles()
     if (!Simulation) {
 	    Simulation = MakeUnique<FFluidSimulationSystem>();
     }
+    Simulation->ApplySettings(Settings);
 	Simulation->InitializeParticles(Particles, LocalMin, LocalMax);
 
-    // Debug spheres are only built for the CPU solver (thousands of instances are slow to create in the editor).
-    if (RunCPU)
-    {
-        UpdateInstances();
-    }
-    else if (ParticleMesh)
-    {
-        ParticleMesh->ClearInstances();
-    }
+    // Debug spheres only when the CPU debug option is on (thousands of instances are slow to create in the editor).
+    // The GPU fluid takes its initial positions from Simulation, independent of RunCPU.
+    UpdateDebugSpheres();
 }
 
 void UFluidBoundingVolumeComponent::UpdateVolumeBounds() {
@@ -196,22 +356,32 @@ void UFluidBoundingVolumeComponent::BeginPlay()
     if (!IsInitialized) {
         IsInitialized = true;
         InitializeParticles();
-        UpdateMaterials();
     }
 
     if (Simulation){
         Simulation->ApplySettings(Settings);
     }
-    GenerateParticleBuffers();
+    RequestGPUBuffers();
 }
 
 // Called every frame
 void UFluidBoundingVolumeComponent::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
 {
     Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
-	TotalTime += DeltaTime;
 
-    if (RunCPU && Simulation)
+    if (!RunCPU)
+    {
+        // Debug option switched off at runtime (details panel during PIE, Blueprint): remove the spheres.
+        if (ParticleMesh && ParticleMesh->GetInstanceCount() > 0)
+        {
+            ParticleMesh->ClearInstances();
+        }
+        TotalTime = 0.f;
+        return;
+    }
+
+	TotalTime += DeltaTime;
+    if (Simulation)
     {
         // Fixed step; keep the remainder (resetting to 0 made the step rate depend on the frame rate) but
         // never carry more than one step, so a slow frame does not cause a burst of catch-up steps.
@@ -235,6 +405,7 @@ void UFluidBoundingVolumeComponent::PostLoad() {
 	    Simulation = MakeUnique<FFluidSimulationSystem>();
     }
     Simulation->ApplySettings(Settings);
+    UpdateTotalParticles();
 }
 
 FTransform UFluidBoundingVolumeComponent::GetInstanceWorldTransform(const FVector& LocalPosition) const
@@ -310,26 +481,84 @@ FLinearColor UFluidBoundingVolumeComponent::VelocityToColor(const float& Speed) 
 #if WITH_EDITOR
 void UFluidBoundingVolumeComponent::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent)
 {
+    // Super re-registers the component (OnRegister). The running fluid is kept unless we regenerate below.
+    // (For a Blueprint actor instance the actor reruns its construction script instead: the component is
+    // replaced by a new one, which releases/generates via OnUnregister/OnRegister.)
     Super::PostEditChangeProperty(PropertyChangedEvent);
 
     const FName PropertyName = PropertyChangedEvent.GetPropertyName();
-    if (PropertyName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, NumParticlesX) ||
-        PropertyName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, NumParticlesY) ||
-        PropertyName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, NumParticlesZ))
+    const FName MemberName = PropertyChangedEvent.GetMemberPropertyName();
+    const bool bInteractive = PropertyChangedEvent.ChangeType == EPropertyChangeType::Interactive;
+
+    int32* EditedAxis = nullptr;
+    if (MemberName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, NumParticlesX)) EditedAxis = &NumParticlesX;
+    if (MemberName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, NumParticlesY)) EditedAxis = &NumParticlesY;
+    if (MemberName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, NumParticlesZ)) EditedAxis = &NumParticlesZ;
+
+    if (EditedAxis)
     {
-        //InitializeParticles();
-        //UpdateInstances();
-        //UpdateMaterials();
+        // Keep X * Y * Z within the GPU limit: lower the axis that was just edited.
+        const int64 Total = int64(NumParticlesX) * int64(NumParticlesY) * int64(NumParticlesZ);
+        if (Total > MaxGPUParticles)
+        {
+            const int32 Requested = *EditedAxis;
+            const int64 Others = FMath::Max<int64>(1, Total / FMath::Max(Requested, 1));
+            *EditedAxis = static_cast<int32>(FMath::Max<int64>(1, MaxGPUParticles / Others));
+
+            const FString Message = FString::Printf(
+                TEXT("Atlas: %lld particles is above the GPU limit of %d. %s lowered from %d to %d (total now %lld)."),
+                Total, MaxGPUParticles, *MemberName.ToString(), Requested, *EditedAxis,
+                int64(NumParticlesX) * int64(NumParticlesY) * int64(NumParticlesZ));
+            UE_LOG(LogTemp, Warning, TEXT("%s"), *Message);
+            if (!bInteractive)
+            {
+                FNotificationInfo Info(FText::FromString(Message));
+                Info.ExpireDuration = 6.f;
+                FSlateNotificationManager::Get().AddNotification(Info);
+            }
+        }
+        UpdateTotalParticles();
     }
-    // Update simulation only when values are changed in editor
-    //Simulation->ApplySettings(Settings);
+
+    if (bInteractive) return; // wait until the slider is released before respawning
+
+    if (EditedAxis ||
+        MemberName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, BoxExtents) ||
+        MemberName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, SpawnBoxExtents) ||
+        MemberName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, SpawnBoxOffset))
+    {
+        // Particle count/positions depend on these: release the old buffers and spawn fresh ones.
+        RegenerateFluid();
+    }
+    else if (MemberName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, Settings))
+    {
+        // GPU settings are pushed every frame (MakeGPUSettings); the CPU debug solver needs them copied.
+        if (Simulation) Simulation->ApplySettings(Settings);
+    }
+    else if (PropertyName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, RunCPU) ||
+             PropertyName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, ParticleSize))
+    {
+        // Show/hide the CPU debug spheres right away (also during PIE).
+        if (Simulation) Simulation->ApplySettings(Settings);
+        UpdateDebugSpheres();
+    }
+}
+
+void UFluidBoundingVolumeComponent::PostEditUndo()
+{
+    Super::PostEditUndo();
+    if (IsRegistered() && !IsTemplate())
+    {
+        UpdateTotalParticles();
+        RegenerateFluid();
+    }
 }
 #endif
 
 
 uint32 UFluidBoundingVolumeComponent::GetNumParticles()
 {
-    return NumParticlesX * NumParticlesY * NumParticlesZ;
+    return CheckParticleCount(false) ? static_cast<uint32>(NumParticlesX * NumParticlesY * NumParticlesZ) : 0u;
 }
 
 TArray<FVector> UFluidBoundingVolumeComponent::GetVolumeBounds() {

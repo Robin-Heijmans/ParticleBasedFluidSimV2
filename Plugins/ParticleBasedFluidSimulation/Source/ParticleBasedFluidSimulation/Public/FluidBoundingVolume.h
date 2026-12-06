@@ -58,14 +58,26 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Bounds", meta = (ToolTip = "Offset of the spawn box from the centre of the volume, in unscaled local units."))
 	FVector SpawnBoxOffset = FVector::ZeroVector;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Particles", meta = (ClampMin = "1"))
+	/** Number of particles along X of the spawn grid. Total particles = X * Y * Z, at most MaxGPUParticles. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Particles", meta = (DisplayName = "Num Particles X", ClampMin = "1", ClampMax = "262144", UIMin = "1", UIMax = "64",
+		ToolTip = "Particles along X of the spawn grid. Total = X * Y * Z and may not exceed Max Particles (the editor lowers the value you edit if it would). Changing it respawns the fluid."))
     int NumParticlesX = 5;
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Particles", meta = (ClampMin = "1"))
+	/** Number of particles along Y of the spawn grid. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Particles", meta = (DisplayName = "Num Particles Y", ClampMin = "1", ClampMax = "262144", UIMin = "1", UIMax = "64",
+		ToolTip = "Particles along Y of the spawn grid. Total = X * Y * Z and may not exceed Max Particles (the editor lowers the value you edit if it would). Changing it respawns the fluid."))
     int NumParticlesY = 5;
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Particles", meta = (ClampMin = "1"))
+	/** Number of particles along Z of the spawn grid. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Particles", meta = (DisplayName = "Num Particles Z", ClampMin = "1", ClampMax = "262144", UIMin = "1", UIMax = "64",
+		ToolTip = "Particles along Z of the spawn grid. Total = X * Y * Z and may not exceed Max Particles (the editor lowers the value you edit if it would). Changing it respawns the fluid."))
     int NumParticlesZ = 5;
+	/** Read-only: NumParticlesX * Y * Z. */
+	UPROPERTY(VisibleAnywhere, Transient, Category = "Atlas/Particles", meta = (DisplayName = "Total Particles", ToolTip = "Total number of particles (Num Particles X * Y * Z). Read only."))
+	int32 TotalParticles = 125;
+	/** Read-only: the GPU particle limit (MaxGPUParticles), shown so the limit is visible in the editor. */
+	UPROPERTY(VisibleAnywhere, Transient, Category = "Atlas/Particles", meta = (DisplayName = "Max Particles (GPU limit)", ToolTip = "Largest Total Particles the GPU simulation accepts. Volumes above it are not generated; a warning starting with 'Atlas:' appears in the Output Log and on screen."))
+	int32 MaxParticles = MaxGPUParticles;
 	/** Scale of the CPU debug sphere mesh (0.02 = radius 1 unscaled unit). Visual only; scales with the volume. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Particles", meta = (ClampMin = "0.0", ToolTip = "Scale of the CPU debug spheres (0.02 = radius 1 local unit). Visual only; the spheres scale with the volume."))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Debug", meta = (ClampMin = "0.0", EditCondition = "RunCPU", ToolTip = "Size of the CPU debug spheres (0.02 = radius 1 local unit). Visual only; the spheres scale with the volume. Only used when Show CPU Debug Spheres is on."))
 	float ParticleSize = 0.02f;
 
 	/** Maximum number of particles the GPU solver accepts (NumParticlesX * Y * Z). */
@@ -89,17 +101,23 @@ public:
     UPROPERTY(meta = (DeprecatedProperty, DeprecationMessage = "Use Settings.SmoothingRadius. One smoothing radius now drives the CPU and GPU simulation and the density map."))
 	float SmoothingRadius_DEPRECATED = 3.0f;
 
-	UFUNCTION(CallInEditor, Category = "Atlas/Particles")
+	/** Respawn the particles and recreate the GPU buffers (release + generate). The fluid is generated automatically
+	 *  when the volume is placed / the level is loaded / Play starts, so this is only needed to reset the fluid. */
+	UFUNCTION(CallInEditor, BlueprintCallable, Category = "Atlas/Particles", meta = (DisplayName = "Regenerate Fluid", ToolTip = "Respawn the particles and recreate the GPU buffers. Not needed normally: the fluid is generated automatically when the volume is placed, loaded or Play starts."))
     void GenerateParticleBuffers();
 
-    UFUNCTION(CallInEditor, Category = "Atlas/Particles")
+	/** Release the GPU buffers of this volume (the fluid disappears until the next Regenerate, property change or Play). */
+    UFUNCTION(CallInEditor, BlueprintCallable, Category = "Atlas/Particles", meta = (DisplayName = "Remove Fluid", ToolTip = "Release the GPU buffers of this volume. The fluid comes back on Regenerate Fluid, on the next property change or when Play starts."))
     void RemoveParticleBuffers();
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Fluid system")
+	/** Colour scale of the CPU debug spheres: speed (local units/s) that is drawn fully red. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Debug", meta = (ClampMin = "0.001", EditCondition = "RunCPU", ToolTip = "Speed (local units per second) at which a CPU debug sphere is drawn red. Slower spheres go green, then blue. Only used when Show CPU Debug Spheres is on."))
     float MaxSpeedGradient = 30.f;
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Atlas/Fluid system")
-	bool RunCPU = true;
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Atlas/Fluid system")
+	/** Debug only: also run the CPU reference solver and draw every particle as a sphere. The GPU fluid always runs. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Debug", meta = (DisplayName = "Show CPU Debug Spheres (slow)",
+		ToolTip = "Debug option. Runs the CPU reference simulation next to the GPU fluid and draws every particle as a sphere coloured by speed. Slow with many particles. Off by default; the raymarched GPU fluid does not need it."))
+	bool RunCPU = false;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Atlas/Fluid system", meta = (ToolTip = "SPH simulation settings, shared by the GPU fluid and the CPU debug spheres. All lengths are in unscaled local units of the volume."))
 	FFluidSimSettings Settings;
 	//UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Atlas/Fluid system")
 	TUniquePtr<FFluidSimulationSystem> Simulation;
@@ -110,6 +128,10 @@ public:
 
 public:
 	uint32 GetNumParticles();
+	/** Respawn the particles and (re)create the GPU buffers: synchronous release, then GENERATE for the render thread. */
+	void RegenerateFluid();
+	/** Unregister this volume's GPU buffer components now (game thread) and go back to EMPTY. */
+	void ReleaseGPUBuffersNow();
 	/** Min/max corner of the simulation box in the unscaled local space of Bounds (= -/+ unscaled box extent). */
 	TArray<FVector> GetVolumeBounds();
 	TArray<FOverlapResult> GetCollisionOverlaps() const;
@@ -120,6 +142,13 @@ public:
 	FFluidGPUSettings MakeGPUSettings() const;
 private:
 	void FixSubobjectAttachment();
+	/** True if 1 <= X*Y*Z <= MaxGPUParticles. With bReport, a warning goes to the Output Log, the screen and (editor) a notification. */
+	bool CheckParticleCount(bool bReport) const;
+	void UpdateTotalParticles();
+	/** Ask the render thread to create GPU buffers if this world shows fluid (Game, PIE, level editor when not playing). */
+	void RequestGPUBuffers(bool bIgnorePlayingInEditor = false);
+	bool HasRegisteredGPUBuffers() const;
+	void UpdateDebugSpheres();
 	void InitializeParticles();
 	void UpdateVolumeBounds();
 	void UpdateMaterials();
@@ -131,6 +160,13 @@ private:
 
 	#if WITH_EDITOR
 	virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;
+	virtual void PostEditUndo() override;
+	// The editor world's fluid is released while Play In Editor runs (the render passes draw every volume's buffers in
+	// every view, so it would show up as a second, frozen copy in the PIE viewport).
+	void OnBeginPIE(const bool bIsSimulating);
+	void OnEndPIE(const bool bIsSimulating);
+	FDelegateHandle BeginPIEHandle;
+	FDelegateHandle EndPIEHandle;
 	#endif
 
 	UPROPERTY() // keep the mesh referenced for GC
