@@ -8,6 +8,10 @@
 #include "RenderGraphResources.h"
 #include "RenderTargetPool.h"
 #include "SceneRendering.h" // FViewInfo (Renderer/Private include path is set in the Build.cs)
+#include "ProfilingDebugging/RealtimeGPUProfiler.h"
+
+// Shows up in "stat gpu" (and CSV profiles) as AtlasSimulation: all simulation passes of all volumes, all substeps.
+DECLARE_GPU_STAT(AtlasSimulation);
 
 bool FParticleBuffers::Initialize_RenderThread(FRHICommandListImmediate& RHICmdList, FParticleBuffersInitData&& InitData)
 {
@@ -27,6 +31,7 @@ bool FParticleBuffers::Initialize_RenderThread(FRHICommandListImmediate& RHICmdL
     GPUSettings = MoveTemp(InitData.Settings);
     GPUSettings.NumParticles = NumAllocatedParticles;
     GPUSettings.DeltaTime = 0.f;
+    GPUSettings.NumSubsteps = 0;
     LookupSmoothingRadius = -1.f;
 
     FRDGBuilder GraphBuilder(RHICmdList);
@@ -130,8 +135,9 @@ bool FParticleBuffers::NeedsSimulationDispatch() const
 void FParticleBuffers::OnSimulationDispatched()
 {
     LookupSmoothingRadius = GPUSettings.SmoothingRadius;
-    // One step per frame, even when several views render this frame. The next settings push sets it again.
+    // This frame's steps run once, even when several views render this frame. The next settings push sets them again.
     GPUSettings.DeltaTime = 0.f;
+    GPUSettings.NumSubsteps = 0;
 }
 
 void FParticleBuffers::UpdateUniformBuffers(EUniformBufferUsage Usage)
@@ -169,6 +175,19 @@ void FParticleBuffers::DispatchFluidMath(FRDGBuilder& GraphBuilder, FGlobalShade
 {
     if(!bInitialized) return;
 
+    const uint32 NumParticles = GPUSettings.NumParticles;
+    if (NumParticles == 0) return;
+
+    RDG_EVENT_SCOPE(GraphBuilder, "Atlas Simulation");
+    RDG_GPU_STAT_SCOPE(GraphBuilder, AtlasSimulation);
+
+    // Transient buffers of the counting sort / reorder (B-029). Created once per graph, shared by all substeps.
+    const FRDGBufferDesc Float3Desc = FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector3f), NumParticles);
+    FRDGBufferRef ParticleCellsRef            = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector3), NumParticles), TEXT("Atlas ParticleCells"));
+    FRDGBufferRef SortedPositionsRef          = GraphBuilder.CreateBuffer(Float3Desc, TEXT("Atlas SortedPositions"));
+    FRDGBufferRef SortedPredictedPositionsRef = GraphBuilder.CreateBuffer(Float3Desc, TEXT("Atlas SortedPredictedPositions"));
+    FRDGBufferRef SortedVelocitiesRef         = GraphBuilder.CreateBuffer(Float3Desc, TEXT("Atlas SortedVelocities"));
+
     // Fluid Math
     FFluidMathParams FluidMath;
     FluidMath.Positions = GraphBuilder.CreateUAV(PositionsRef);
@@ -178,12 +197,13 @@ void FParticleBuffers::DispatchFluidMath(FRDGBuilder& GraphBuilder, FGlobalShade
     FluidMath.NearDensities = GraphBuilder.CreateUAV(NearDensitiesRef);
     FluidMath.SpatialIndices = GraphBuilder.CreateUAV(SpatialIndicesRef);
     FluidMath.SpatialOffsets = GraphBuilder.CreateUAV(SpatialOffsetsRef);
+    FluidMath.ParticleCells = GraphBuilder.CreateUAV(ParticleCellsRef);
 
     // All values come from the volume's Settings via FFluidGPUSettings (local simulation space).
     FluidMath.CollisionDampening    = GPUSettings.CollisionDampening;
     FluidMath.DeltaTime             = GPUSettings.DeltaTime;
     FluidMath.Gravity               = GPUSettings.GravityLocal;
-    FluidMath.NumParticles          = GPUSettings.NumParticles;
+    FluidMath.NumParticles          = NumParticles;
     FluidMath.PressureAmplifier     = GPUSettings.PressureAmplifier;
     FluidMath.SmoothingRadius       = GPUSettings.SmoothingRadius;
     FluidMath.TargetDensity         = GPUSettings.TargetDensity;
@@ -192,54 +212,81 @@ void FParticleBuffers::DispatchFluidMath(FRDGBuilder& GraphBuilder, FGlobalShade
     FluidMath.PenetrationStrength   = GPUSettings.PenetrationStrength;
     FluidMath.FluidBounds           = UBFluidBounds;
 
+    // Colliders were gathered and transformed into the unscaled local simulation space on the game thread
+    // (MakeGPUSettings -> GetLocalColliders, same data the CPU solver uses). No world/UObject access here.
+    // All of them are resolved in one pass (UpdatePositions) instead of one full-particle dispatch each (B-029).
+    TArray<FFluidColliderShaderData, TInlineAllocator<8>> ColliderData;
+    ColliderData.Reserve(GPUSettings.Colliders.Num());
+    for (const FFluidColliderGPU& Collider : GPUSettings.Colliders)
+    {
+        FFluidColliderShaderData& Data = ColliderData.AddDefaulted_GetRef();
+        Data.ShapeToLocal = Collider.ShapeToLocal;
+        Data.LocalToShape = Collider.LocalToShape;
+        Data.Extent = Collider.Extent;
+        Data.Shape = static_cast<uint32>(Collider.Shape);
+    }
+    FluidMath.NumColliders = static_cast<uint32>(ColliderData.Num());
+    // Copies the data (ERDGInitialDataFlags::None); an empty array gets one dummy element.
+    FluidMath.Colliders = GraphBuilder.CreateSRV(CreateStructuredBuffer(GraphBuilder, TEXT("Atlas Colliders"), ColliderData));
+
     // Render-only frame (no fixed step due): keep the particle state as is. Running the passes with DeltaTime 0
     // would still bounce/damp the velocity of particles touching walls or colliders every frame.
     // The spatial lookup from the last step stays valid for RenderPrep.
     // Exception: when the lookup is missing (first frame, also in the editor without PIE) or was built with a
-    // different smoothing radius, rebuild only the lookup so the density map can use it. Positions do not move.
+    // different smoothing radius, rebuild only the lookup so the density map can use it. Positions do not move
+    // (the reorder only changes the order of the particles in the buffers).
     if (GPUSettings.DeltaTime <= 0.f)
     {
         if (LookupSmoothingRadius != GPUSettings.SmoothingRadius)
         {
-            FluidMathDispatch::UpdateSpatialLookup(GraphBuilder, GlobalShaderMap, FluidMath);
-            FluidMathDispatch::SortAndCalculateOffsets(GraphBuilder, GlobalShaderMap, FluidMath);
+            BuildSpatialLookup(GraphBuilder, GlobalShaderMap, FluidMath, ParticleCellsRef, SortedPositionsRef, SortedPredictedPositionsRef, SortedVelocitiesRef);
         }
         return;
     }
 
-    FluidMathDispatch::ExternalForces(GraphBuilder, GlobalShaderMap, FluidMath);
-    FluidMathDispatch::UpdateSpatialLookup(GraphBuilder, GlobalShaderMap, FluidMath);
-    FluidMathDispatch::SortAndCalculateOffsets(GraphBuilder, GlobalShaderMap, FluidMath);
-    FluidMathDispatch::CalculateDensity(GraphBuilder, GlobalShaderMap, FluidMath);
-    FluidMathDispatch::CalculatePressureForce(GraphBuilder, GlobalShaderMap, FluidMath);
-    FluidMathDispatch::CalculateViscosityForce(GraphBuilder, GlobalShaderMap, FluidMath);
-    FluidMathDispatch::UpdatePositions(GraphBuilder, GlobalShaderMap, FluidMath);
-    DispatchPOCollisionResolution(GraphBuilder, GlobalShaderMap, FluidMath);
+    // B-030: several fixed steps per frame when the frame took longer than one step (FFluidExtention::AdvanceClock).
+    const uint32 NumSteps = FMath::Max<uint32>(GPUSettings.NumSubsteps, 1u);
+    for (uint32 Step = 0; Step < NumSteps; Step++)
+    {
+        RDG_EVENT_SCOPE(GraphBuilder, "Atlas Step %u/%u", Step + 1, NumSteps);
+        FluidMathDispatch::ExternalForces(GraphBuilder, GlobalShaderMap, FluidMath);
+        BuildSpatialLookup(GraphBuilder, GlobalShaderMap, FluidMath, ParticleCellsRef, SortedPositionsRef, SortedPredictedPositionsRef, SortedVelocitiesRef);
+        FluidMathDispatch::CalculateDensity(GraphBuilder, GlobalShaderMap, FluidMath);
+        FluidMathDispatch::CalculatePressureForce(GraphBuilder, GlobalShaderMap, FluidMath);
+        FluidMathDispatch::CalculateViscosityForce(GraphBuilder, GlobalShaderMap, FluidMath);
+        FluidMathDispatch::UpdatePositions(GraphBuilder, GlobalShaderMap, FluidMath); // + box walls + all colliders
+    }
 }
 
-void FParticleBuffers::DispatchPOCollisionResolution(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams& FluidMath) {
-    // Colliders were gathered and transformed into the unscaled local simulation space on the game thread
-    // (MakeGPUSettings -> GetLocalColliders, same data the CPU solver uses). No world/UObject access here.
-    // FluidMath.PenetrationStrength is filled from the settings copy in DispatchFluidMath.
-    for (const FFluidColliderGPU& Collider : GPUSettings.Colliders)
-    {
-        FluidMath.OtherLocalTransform = Collider.ShapeToLocal;
-        FluidMath.OtherLocalTransformInverse = Collider.LocalToShape;
-        FluidMath.OtherLocalExtent = Collider.Extent;
+void FParticleBuffers::BuildSpatialLookup(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidMathParams& FluidMath,
+    FRDGBufferRef ParticleCellsRef, FRDGBufferRef SortedPositionsRef, FRDGBufferRef SortedPredictedPositionsRef, FRDGBufferRef SortedVelocitiesRef)
+{
+    // Counting sort on the fixed-size key table (NumParticles keys, same hash + key as before). Replaces the
+    // bitonic merge sort (171 dispatches at 262144 particles). See CountingSort.usf.
+    RDG_EVENT_SCOPE(GraphBuilder, "Atlas SpatialLookup");
 
-        switch (Collider.Shape)
-        {
-        case EFluidColliderShape::Box:
-            FluidMathDispatch::ResolveBoxCollision(GraphBuilder, GlobalShaderMap, FluidMath);
-            break;
-        case EFluidColliderShape::Sphere:
-            FluidMathDispatch::ResolveSphereCollision(GraphBuilder, GlobalShaderMap, FluidMath);
-            break;
-        case EFluidColliderShape::Capsule:
-            FluidMathDispatch::ResolveCapsuleCollision(GraphBuilder, GlobalShaderMap, FluidMath);
-            break;
-        }
-    }
+    // 1. Count particles per key (SpatialOffsets doubles as the counter table).
+    AddClearUAVPass(GraphBuilder, FluidMath.SpatialOffsets, 0u);
+    FluidMathDispatch::UpdateSpatialLookup(GraphBuilder, GlobalShaderMap, FluidMath);
+    // 2. Counts -> start index of every key.
+    FluidMathDispatch::ScanExclusive(GraphBuilder, GlobalShaderMap, SpatialOffsetsRef, FluidMath.NumParticles);
+    // 3. Particles -> key order (Sorted* buffers + SpatialIndices), then copy back so every other pass and the
+    //    renderer keep using the persistent buffers. All per-particle state moves together.
+    FFluidReorderParams Reorder;
+    Reorder.SrcPositions = GraphBuilder.CreateSRV(PositionsRef);
+    Reorder.SrcPredictedPositions = GraphBuilder.CreateSRV(PredictedPositionsRef);
+    Reorder.SrcVelocities = GraphBuilder.CreateSRV(VelocitiesRef);
+    Reorder.SrcParticleCells = GraphBuilder.CreateSRV(ParticleCellsRef);
+    Reorder.SrcSpatialOffsets = GraphBuilder.CreateSRV(SpatialOffsetsRef);
+    Reorder.SortedPositions = GraphBuilder.CreateUAV(SortedPositionsRef);
+    Reorder.SortedPredictedPositions = GraphBuilder.CreateUAV(SortedPredictedPositionsRef);
+    Reorder.SortedVelocities = GraphBuilder.CreateUAV(SortedVelocitiesRef);
+    Reorder.SpatialIndices = FluidMath.SpatialIndices;
+    Reorder.NumParticles = FluidMath.NumParticles;
+    FluidMathDispatch::ReorderParticles(GraphBuilder, GlobalShaderMap, Reorder);
+    AddCopyBufferPass(GraphBuilder, PositionsRef, SortedPositionsRef);
+    AddCopyBufferPass(GraphBuilder, PredictedPositionsRef, SortedPredictedPositionsRef);
+    AddCopyBufferPass(GraphBuilder, VelocitiesRef, SortedVelocitiesRef);
 }
 
 FRDGTextureRef FParticleBuffers::GetOrCreateDensityMap(FRDGBuilder& GraphBuilder)

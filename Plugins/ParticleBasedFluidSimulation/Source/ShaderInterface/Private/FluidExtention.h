@@ -62,8 +62,9 @@ private:
 	void UpdateVolume(UFluidBoundingVolumeComponent* FluidComp, UWorld* World);
 	FVolumeEntry* CreateRenderVolume(UFluidBoundingVolumeComponent* FluidComp, UWorld* World);
 	void RemoveRenderVolume(const TObjectKey<UFluidBoundingVolumeComponent>& Key);
-	// Game thread: advance the volume's fixed-step clock by this frame; returns the step to simulate (0 = none).
-	float AdvanceClock(FVolumeEntry& Entry, const UWorld* World) const;
+	// Game thread: advance the volume's fixed-step clock by this frame; returns the number of FluidFixedTimeStep
+	// steps to simulate this frame (0 = none, at most MaxSubsteps).
+	uint32 AdvanceClock(FVolumeEntry& Entry, const UWorld* World, uint32 MaxSubsteps) const;
 
 	// Game thread only.
 	TMap<TObjectKey<UFluidBoundingVolumeComponent>, FVolumeEntry> Volumes;
@@ -73,5 +74,4 @@ private:
 	// Render thread only (see FFluidRenderRegistry).
 	TSharedRef<FFluidRenderRegistry, ESPMode::ThreadSafe> RenderRegistry;
 
-	const float FixedTimeStep = 1.f / 60.f;
 };

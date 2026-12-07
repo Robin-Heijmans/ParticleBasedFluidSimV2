@@ -1,0 +1,88 @@
+// Exclusive prefix sum (scan) used by the counting sort that builds the spatial lookup (B-029).
+//
+// Replaces the bitonic merge sort taken from Sebastian Lague's fluid simulation:
+// https://github.com/SebLague/Fluid-Sim/blob/Episode-01/Assets/Scripts/Compute%20Helpers/GPU%20Sort/Resources/BitonicMergeSort.compute
+// The bitonic sort needed log2(N) * (log2(N) + 1) / 2 dispatches (171 at 262144 particles); the counting sort
+// needs about 7 (see FParticleBuffers::BuildSpatialLookup):
+//   1. clear the cell table (SpatialOffsets, one counter per hash key, NumParticles keys)
+//   2. UpdateSpatialLookup (FluidMath.usf): count particles per key, remember each particle's rank in its key
+//   3. ScanBlocks / AddBlockOffsets (this file): exclusive prefix sum of the counts -> start index of every key
+//   4. ReorderParticles (FluidMath.usf): move every particle to (start of its key + rank), so particles that share
+//      a key are contiguous in memory (coherent neighbour reads).
+//
+// Work-efficient (Blelloch) scan, see GPU Gems 3, chapter 39. One group scans SCAN_BLOCK_SIZE elements in place
+// and writes the block total to ScanBlockSums; the C++ side scans the block totals recursively and adds them back
+// with AddBlockOffsets.
+#include "/Engine/Private/Common.ush"
+
+#define SCAN_THREADS 512
+#define SCAN_BLOCK_SIZE (2 * SCAN_THREADS) // must match FluidMathDispatch::ScanBlockSize in Shaders.cpp
+
+RWStructuredBuffer<uint> ScanData;      // scanned in place
+RWStructuredBuffer<uint> ScanBlockSums; // one total per group (ScanBlocks writes, AddBlockOffsets reads)
+uint ScanCount;                         // number of valid elements in ScanData
+
+groupshared uint ScanTemp[SCAN_BLOCK_SIZE];
+
+[numthreads(SCAN_THREADS, 1, 1)]
+void ScanBlocks(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+    const uint Base = GroupId.x * SCAN_BLOCK_SIZE;
+    const uint A = GroupIndex;
+    const uint B = GroupIndex + SCAN_THREADS;
+
+    ScanTemp[A] = (Base + A < ScanCount) ? ScanData[Base + A] : 0u;
+    ScanTemp[B] = (Base + B < ScanCount) ? ScanData[Base + B] : 0u;
+
+    // Up-sweep (reduce)
+    uint Offset = 1;
+    for (uint D = SCAN_BLOCK_SIZE >> 1; D > 0; D >>= 1)
+    {
+        GroupMemoryBarrierWithGroupSync();
+        if (GroupIndex < D)
+        {
+            const uint Ai = Offset * (2 * GroupIndex + 1) - 1;
+            const uint Bi = Offset * (2 * GroupIndex + 2) - 1;
+            ScanTemp[Bi] += ScanTemp[Ai];
+        }
+        Offset <<= 1;
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+    if (GroupIndex == 0)
+    {
+        ScanBlockSums[GroupId.x] = ScanTemp[SCAN_BLOCK_SIZE - 1];
+        ScanTemp[SCAN_BLOCK_SIZE - 1] = 0u;
+    }
+
+    // Down-sweep
+    for (uint D2 = 1; D2 < SCAN_BLOCK_SIZE; D2 <<= 1)
+    {
+        Offset >>= 1;
+        GroupMemoryBarrierWithGroupSync();
+        if (GroupIndex < D2)
+        {
+            const uint Ai = Offset * (2 * GroupIndex + 1) - 1;
+            const uint Bi = Offset * (2 * GroupIndex + 2) - 1;
+            const uint T = ScanTemp[Ai];
+            ScanTemp[Ai] = ScanTemp[Bi];
+            ScanTemp[Bi] += T;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (Base + A < ScanCount) ScanData[Base + A] = ScanTemp[A];
+    if (Base + B < ScanCount) ScanData[Base + B] = ScanTemp[B];
+}
+
+// Adds the scanned total of all previous blocks to every element of a block.
+[numthreads(SCAN_THREADS, 1, 1)]
+void AddBlockOffsets(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+    const uint Base = GroupId.x * SCAN_BLOCK_SIZE;
+    const uint BlockOffset = ScanBlockSums[GroupId.x];
+    const uint A = Base + GroupIndex;
+    const uint B = Base + GroupIndex + SCAN_THREADS;
+    if (A < ScanCount) ScanData[A] += BlockOffset;
+    if (B < ScanCount) ScanData[B] += BlockOffset;
+}

@@ -396,18 +396,22 @@ void UFluidBoundingVolumeComponent::TickComponent(float DeltaTime, ELevelTick Ti
         return;
     }
 
-	TotalTime += DeltaTime;
     if (Simulation)
     {
-        // Fixed step; keep the remainder (resetting to 0 made the step rate depend on the frame rate) but
-        // never carry more than one step, so a slow frame does not cause a burst of catch-up steps.
-        if (TotalTime >= FixedTimeStep)
+        // Same fixed-step clock as the GPU solver (FFluidExtention::AdvanceClock, B-030): up to MaxSubsteps
+        // steps of FluidFixedTimeStep per frame, the remainder carried over, excess time dropped.
+        const uint32 NumSteps = FluidAdvanceFixedStepClock(TotalTime, DeltaTime, static_cast<uint32>(FMath::Clamp(MaxSubsteps, 1, 8)));
+        // Colliders are gathered once per frame (world overlap query), like the GPU path.
+        const TArray<FFluidCollider> Colliders = NumSteps > 0 ? GetLocalColliders() : TArray<FFluidCollider>();
+        for (uint32 Step = 0; Step < NumSteps; Step++)
         {
             GetExternalForce();
-            Simulation->StepSimulation(FixedTimeStep, Bounds->GetComponentQuat());
-            CollisionsCheck();
+            Simulation->StepSimulation(FluidFixedTimeStep, Bounds->GetComponentQuat());
+            Simulation->ResolveColliders(Colliders);
+        }
+        if (NumSteps > 0)
+        {
             Particles = Simulation->GetParticles();
-            TotalTime = FMath::Min(TotalTime - FixedTimeStep, FixedTimeStep);
             UpdateInstances();
             UpdateMaterials();
         }

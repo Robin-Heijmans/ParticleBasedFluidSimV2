@@ -117,7 +117,8 @@ void FFluidExtention::UpdateVolume(UFluidBoundingVolumeComponent* FluidComp, UWo
 
 	// Push this frame's settings (B-009 contract). Render-thread code reads only this copy, never the component.
 	FFluidGPUSettings Settings = FluidComp->MakeGPUSettings();
-	Settings.DeltaTime = AdvanceClock(*Entry, World);
+	Settings.NumSubsteps = AdvanceClock(*Entry, World, Settings.MaxSubsteps);
+	Settings.DeltaTime = Settings.NumSubsteps > 0 ? FluidFixedTimeStep : 0.f;
 
 	if (AtlasDebug::IsEnabled() && GEngine)
 	{
@@ -141,23 +142,19 @@ void FFluidExtention::UpdateVolume(UFluidBoundingVolumeComponent* FluidComp, UWo
 	});
 }
 
-float FFluidExtention::AdvanceClock(FVolumeEntry& Entry, const UWorld* World) const
+uint32 FFluidExtention::AdvanceClock(FVolumeEntry& Entry, const UWorld* World, uint32 MaxSubsteps) const
 {
+	float FrameSeconds = 0.f;
 	if (CVarSimulation.GetValueOnGameThread() == 1 &&
 		(World->WorldType == EWorldType::Game || World->WorldType == EWorldType::PIE) &&
 		!World->IsPaused())
 	{
-		Entry.Accumulator += World->GetDeltaSeconds();
+		FrameSeconds = World->GetDeltaSeconds();
 	}
-	// Keep the remainder instead of resetting to 0: otherwise at ~60 fps every other frame is skipped and
-	// the simulation speed depends on the frame rate (e.g. on how much screen a large volume covers).
-	// Carry at most one step (one GPU step per frame).
-	if (Entry.Accumulator >= FixedTimeStep)
-	{
-		Entry.Accumulator = FMath::Min(Entry.Accumulator - FixedTimeStep, FixedTimeStep);
-		return FixedTimeStep;
-	}
-	return 0.f;
+	// B-030: up to MaxSubsteps fixed steps per frame, so the fluid runs in real time at 30 fps as well as at 120 fps.
+	// The remainder below one step is carried to the next frame; time beyond MaxSubsteps steps is dropped.
+	// Same clock as the CPU reference solver (UFluidBoundingVolumeComponent::TickComponent).
+	return FluidAdvanceFixedStepClock(Entry.Accumulator, FrameSeconds, MaxSubsteps);
 }
 
 FFluidExtention::FVolumeEntry* FFluidExtention::CreateRenderVolume(UFluidBoundingVolumeComponent* FluidComp, UWorld* World)

@@ -60,6 +60,17 @@ BEGIN_UNIFORM_BUFFER_STRUCT(FFluidEnvironment, )
 
 END_UNIFORM_BUFFER_STRUCT()
 
+// One collider as the shaders read it (struct FFluidColliderData in FluidMath.usf, 144 bytes). Built from
+// FFluidColliderGPU (FluidGPUSettings.h). Matrices are stored row by row and declared row_major in HLSL.
+struct FFluidColliderShaderData
+{
+    FMatrix44f ShapeToLocal = FMatrix44f::Identity;
+    FMatrix44f LocalToShape = FMatrix44f::Identity;
+    FVector3f Extent = FVector3f::ZeroVector;
+    uint32 Shape = 0; // EFluidColliderShape
+};
+static_assert(sizeof(FFluidColliderShaderData) == 144, "Must match FFluidColliderData in FluidMath.usf");
+
 // -- .usf files --
 // FluidMath
 BEGIN_SHADER_PARAMETER_STRUCT(FFluidMathParams, )
@@ -72,7 +83,9 @@ BEGIN_SHADER_PARAMETER_STRUCT(FFluidMathParams, )
     SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float>, NearDensities)
     SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint3>, SpatialIndices) //uint3(index, hash, key)
     SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, SpatialOffsets)
-    
+    // Counting sort / reorder (B-029), transient per graph. See FParticleBuffers::BuildSpatialLookup.
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint3>, ParticleCells) //uint3(hash, key, rank)
+
     SHADER_PARAMETER(float, PressureAmplifier)
     SHADER_PARAMETER(float, TargetDensity)
     SHADER_PARAMETER(float, NearPressureMultiplier)
@@ -83,23 +96,34 @@ BEGIN_SHADER_PARAMETER_STRUCT(FFluidMathParams, )
     SHADER_PARAMETER(FVector3f, Gravity)
     SHADER_PARAMETER(uint32, NumParticles)
 
-    SHADER_PARAMETER(FMatrix44f, OtherLocalTransform)
-    SHADER_PARAMETER(FMatrix44f, OtherLocalTransformInverse)
-    SHADER_PARAMETER(FVector3f, OtherLocalExtent)
+    // All colliders of the volume, resolved in one pass (UpdatePositions). Never empty: a dummy element is bound
+    // when NumColliders is 0.
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FFluidColliderShaderData>, Colliders)
+    SHADER_PARAMETER(uint32, NumColliders)
     SHADER_PARAMETER(float, PenetrationStrength)
 
 END_SHADER_PARAMETER_STRUCT()
 
-BEGIN_SHADER_PARAMETER_STRUCT(FFluidGPUSortParams, )
+// FluidMath.usf ReorderParticles (B-029): particle i -> sorted slot. Inputs are SRVs: with them as UAVs the
+// pass would need 9 UAVs, SM5 allows 8.
+BEGIN_SHADER_PARAMETER_STRUCT(FFluidReorderParams, )
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float3>, SrcPositions)
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float3>, SrcPredictedPositions)
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float3>, SrcVelocities)
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint3>, SrcParticleCells) //uint3(hash, key, rank)
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, SrcSpatialOffsets) // start index per key
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float3>, SortedPositions)
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float3>, SortedPredictedPositions)
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float3>, SortedVelocities)
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint3>, SpatialIndices) //uint3(index, hash, key)
+    SHADER_PARAMETER(uint32, NumParticles)
+END_SHADER_PARAMETER_STRUCT()
 
-    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint3>, Entries) //uint3(index, hash, key)
-    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, Offsets)
-
-    SHADER_PARAMETER(int, numEntries)
-    SHADER_PARAMETER(int, groupWidth)
-    SHADER_PARAMETER(int, groupHeight)
-    SHADER_PARAMETER(int, stepIndex)
-
+// CountingSort.usf: exclusive prefix sum, in place, SCAN_BLOCK_SIZE elements per group.
+BEGIN_SHADER_PARAMETER_STRUCT(FFluidScanParams, )
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, ScanData)
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, ScanBlockSums)
+    SHADER_PARAMETER(uint32, ScanCount)
 END_SHADER_PARAMETER_STRUCT()
 
 // -- .usf files --
@@ -160,15 +184,17 @@ namespace RenderDispatch
 namespace FluidMathDispatch
 {
     FRDGPassRef ExternalForces(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params);
+    // Counting sort (B-029): count per key (SpatialOffsets must be cleared to 0 first) ...
     FRDGPassRef UpdateSpatialLookup(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params);
-    FRDGPassRef SortAndCalculateOffsets(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params);
+    // ... exclusive prefix sum of Count uint elements of Data, in place (counts -> start indices) ...
+    void ScanExclusive(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FRDGBufferRef Data, uint32 Count);
+    // ... move every particle to its sorted slot (into the Sorted* buffers).
+    FRDGPassRef ReorderParticles(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidReorderParams& Params);
     FRDGPassRef CalculateDensity(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params);
     FRDGPassRef CalculatePressureForce(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params);
     FRDGPassRef CalculateViscosityForce(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params);
+    // Integrate, box walls and every collider (one pass, B-029).
     FRDGPassRef UpdatePositions(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params);
-    FRDGPassRef ResolveBoxCollision(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params);
-    FRDGPassRef ResolveSphereCollision(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params);
-    FRDGPassRef ResolveCapsuleCollision(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params);
 }
 
 
@@ -286,48 +312,6 @@ namespace Shaders
     	}
     };
 
-    class FFluidMathSortSpatialLookup : public FGlobalShader
-    {
-    public:
-    	DECLARE_GLOBAL_SHADER(FFluidMathSortSpatialLookup);
-    	SHADER_USE_PARAMETER_STRUCT(FFluidMathSortSpatialLookup, FGlobalShader);
-
-    	using FParameters = FFluidGPUSortParams;
-
-        // Basic shader initialization
-        static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) {
-            return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
-        }
-
-    	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
-    	{
-    		OutEnvironment.SetDefine(TEXT("THREADS_X"), 32);
-    		OutEnvironment.SetDefine(TEXT("THREADS_Y"), 1);
-    		OutEnvironment.SetDefine(TEXT("THREADS_Z"), 1);
-    	}
-    };
-      
-    class FFluidMathCalculateOffsets : public FGlobalShader
-    {
-    public:
-    	DECLARE_GLOBAL_SHADER(FFluidMathCalculateOffsets);
-    	SHADER_USE_PARAMETER_STRUCT(FFluidMathCalculateOffsets, FGlobalShader);
-
-    	using FParameters = FFluidGPUSortParams;
-
-        // Basic shader initialization
-        static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) {
-            return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
-        }
-
-    	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
-    	{
-    		OutEnvironment.SetDefine(TEXT("THREADS_X"), 32);
-    		OutEnvironment.SetDefine(TEXT("THREADS_Y"), 1);
-    		OutEnvironment.SetDefine(TEXT("THREADS_Z"), 1);
-    	}
-    };
-
     class FFluidMathUpdatePositions : public FGlobalShader
     {
     public:
@@ -349,13 +333,13 @@ namespace Shaders
     	}
     };
 
-    class FFluidMathResolveBoxCollision : public FGlobalShader
+    class FFluidMathReorderParticles : public FGlobalShader
     {
     public:
-    	DECLARE_GLOBAL_SHADER(FFluidMathResolveBoxCollision);
-    	SHADER_USE_PARAMETER_STRUCT(FFluidMathResolveBoxCollision, FGlobalShader);
+    	DECLARE_GLOBAL_SHADER(FFluidMathReorderParticles);
+    	SHADER_USE_PARAMETER_STRUCT(FFluidMathReorderParticles, FGlobalShader);
 
-    	using FParameters = FFluidMathParams;
+    	using FParameters = FFluidReorderParams;
 
         // Basic shader initialization
         static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) {
@@ -370,46 +354,35 @@ namespace Shaders
     	}
     };
 
-    class FFluidMathResolveSphereCollision : public FGlobalShader
+    // CountingSort.usf (numthreads fixed in the shader: SCAN_THREADS = 512)
+    class FFluidScanBlocks : public FGlobalShader
     {
     public:
-    	DECLARE_GLOBAL_SHADER(FFluidMathResolveSphereCollision);
-    	SHADER_USE_PARAMETER_STRUCT(FFluidMathResolveSphereCollision, FGlobalShader);
+    	DECLARE_GLOBAL_SHADER(FFluidScanBlocks);
+    	SHADER_USE_PARAMETER_STRUCT(FFluidScanBlocks, FGlobalShader);
 
-    	using FParameters = FFluidMathParams;
+    	using FParameters = FFluidScanParams;
 
         // Basic shader initialization
         static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) {
             return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
         }
 
-    	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
-    	{
-    		OutEnvironment.SetDefine(TEXT("THREADS_X"), 32);
-    		OutEnvironment.SetDefine(TEXT("THREADS_Y"), 1);
-    		OutEnvironment.SetDefine(TEXT("THREADS_Z"), 1);
-    	}
     };
 
-    class FFluidMathResolveCapsuleCollision : public FGlobalShader
+    class FFluidScanAddBlockOffsets : public FGlobalShader
     {
     public:
-    	DECLARE_GLOBAL_SHADER(FFluidMathResolveCapsuleCollision);
-    	SHADER_USE_PARAMETER_STRUCT(FFluidMathResolveCapsuleCollision, FGlobalShader);
+    	DECLARE_GLOBAL_SHADER(FFluidScanAddBlockOffsets);
+    	SHADER_USE_PARAMETER_STRUCT(FFluidScanAddBlockOffsets, FGlobalShader);
 
-    	using FParameters = FFluidMathParams;
+    	using FParameters = FFluidScanParams;
 
         // Basic shader initialization
         static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) {
             return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
         }
 
-    	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
-    	{
-    		OutEnvironment.SetDefine(TEXT("THREADS_X"), 32);
-    		OutEnvironment.SetDefine(TEXT("THREADS_Y"), 1);
-    		OutEnvironment.SetDefine(TEXT("THREADS_Z"), 1);
-    	}
     };
 
     class FRenderPrepShader : public FGlobalShader

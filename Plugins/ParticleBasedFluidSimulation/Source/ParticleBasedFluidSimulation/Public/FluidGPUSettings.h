@@ -38,6 +38,33 @@ struct FFluidColliderGPU
 	FVector3f Extent = FVector3f::ZeroVector;
 };
 
+// Fixed simulation step (seconds) of both solvers. All tuning (pressure, viscosity, collisions) assumes it.
+static constexpr float FluidFixedTimeStep = 1.f / 60.f;
+
+/**
+ * Fixed-step clock shared by the GPU solver (FFluidExtention) and the CPU reference solver (component tick), B-030.
+ * Adds FrameDeltaSeconds to Accumulator and returns how many FluidFixedTimeStep steps to run now (0..MaxSubsteps).
+ * When the frame was so long that more than MaxSubsteps steps are due, the extra time is dropped (the fluid slows
+ * down instead of spending ever more GPU time catching up). The remainder below one step is kept, so the
+ * simulation speed matches real time at any frame rate that needs at most MaxSubsteps steps per frame
+ * (default 3: down to 20 fps; above 60 fps some frames run no step).
+ */
+inline uint32 FluidAdvanceFixedStepClock(float& Accumulator, float FrameDeltaSeconds, uint32 MaxSubsteps)
+{
+	Accumulator += FMath::Max(FrameDeltaSeconds, 0.f);
+	const uint32 MaxSteps = FMath::Max(MaxSubsteps, 1u);
+	// Small tolerance so 2 * (1/60) accumulated in floats still counts as 2 steps.
+	const uint32 Due = static_cast<uint32>(FMath::FloorToInt32((Accumulator + 1e-6f) / FluidFixedTimeStep));
+	const uint32 Steps = FMath::Min(Due, MaxSteps);
+	Accumulator = FMath::Max(Accumulator - Steps * FluidFixedTimeStep, 0.f);
+	if (Due > MaxSteps)
+	{
+		// Drop the time we could not simulate; keep only the part below one step.
+		Accumulator = FMath::Fmod(Accumulator, FluidFixedTimeStep);
+	}
+	return Steps;
+}
+
 struct FFluidGPUSettings
 {
 	// --- Space ---
@@ -63,8 +90,12 @@ struct FFluidGPUSettings
 	float PenetrationStrength = 10.f;
 	uint32 NumParticles = 0;
 	// Simulation step for this frame. Not set by MakeGPUSettings: FFluidExtention fills it in
-	// (fixed time step when a step is due, 0 when the simulation is paused / not stepping).
+	// (FluidFixedTimeStep when steps are due, 0 when the simulation is paused / not stepping).
 	float DeltaTime = 0.f;
+	// Number of DeltaTime steps to run this frame (B-030). Filled in by FFluidExtention together with DeltaTime.
+	uint32 NumSubsteps = 0;
+	// Component's MaxSubsteps (clamped >= 1). FFluidExtention uses it to compute NumSubsteps.
+	uint32 MaxSubsteps = 3;
 
 	// --- Rendering ---
 	FVector3f ExtinctionCoeff = FVector3f(0.9f, 0.32f, 0.14f);

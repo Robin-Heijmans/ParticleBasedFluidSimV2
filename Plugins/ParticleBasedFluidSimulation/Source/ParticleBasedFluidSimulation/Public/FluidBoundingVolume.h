@@ -123,6 +123,10 @@ public:
 	bool RunCPU = false;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Atlas/Fluid system", meta = (ToolTip = "SPH simulation settings, shared by the GPU fluid and the CPU debug spheres. All lengths are in unscaled local units of the volume."))
 	FFluidSimSettings Settings;
+	/** Most fixed 1/60 s simulation steps per frame (GPU and CPU). Keeps the fluid at real-time speed when the frame rate drops below 60 fps. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Atlas/Fluid system", meta = (ClampMin = "1", ClampMax = "8", UIMin = "1", UIMax = "8",
+		ToolTip = "Most simulation steps (of 1/60 s each) per frame. The fluid moves at real-time speed down to 60 / MaxSubsteps fps (3 = 20 fps); below that it slows down instead of costing ever more GPU time. Each extra step costs about one more simulation's worth of GPU time in that frame. 1 = old behaviour (slow motion below 60 fps)."))
+	int32 MaxSubsteps = 3;
 	//UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Atlas/Fluid system")
 	TUniquePtr<FFluidSimulationSystem> Simulation;
 
@@ -181,7 +185,7 @@ private:
 	UPROPERTY() // see Bounds
 	TObjectPtr<class UInstancedStaticMeshComponent> ParticleMesh;
 
-	const float FixedTimeStep = 1.f/60.f;
+	// Seconds not yet simulated by the CPU reference solver (FluidAdvanceFixedStepClock).
 	float TotalTime = 0.0f;
 	bool IsInitialized = false;
 	/** Property values the current particles were spawned with (see SyncParticlesWithProperties). */

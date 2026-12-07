@@ -327,7 +327,7 @@ void FFluidSimulationSystem::ResolveColliders(const TArray<FFluidCollider>& Coll
     }
 }
 
-// Mirrors ResolveBoxCollisions / ResolveSphereCollisions / ResolveCapsuleCollisions in FluidMath.usf.
+// Mirrors ResolveCollider in FluidMath.usf.
 bool FFluidSimulationSystem::ResolveCollider(const FFluidCollider& Collider, FVector& Position, FVector& Velocity) const {
     const FVector3f Q = FVector3f(Collider.LocalToShape.TransformPosition(FVector3f(Position)));
     FVector3f DeltaShape;   // push-out in shape space

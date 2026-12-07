@@ -32,15 +32,13 @@ namespace Shaders
     // Fluid Math Kernels
     IMPLEMENT_GLOBAL_SHADER(FFluidMathExternalForces,                   "/Shaders/Compute/FluidMath.usf", "ExternalForces", SF_Compute);
     IMPLEMENT_GLOBAL_SHADER(FFluidMathUpdateSpatialLookup,              "/Shaders/Compute/FluidMath.usf", "UpdateSpatialLookup", SF_Compute);
-    IMPLEMENT_GLOBAL_SHADER(FFluidMathSortSpatialLookup,                "/Shaders/Compute/BitonicMergeSort.usf", "Sort", SF_Compute);
-    IMPLEMENT_GLOBAL_SHADER(FFluidMathCalculateOffsets,                 "/Shaders/Compute/BitonicMergeSort.usf", "CalculateOffsets", SF_Compute);
+    IMPLEMENT_GLOBAL_SHADER(FFluidMathReorderParticles,                 "/Shaders/Compute/FluidMath.usf", "ReorderParticles", SF_Compute);
+    IMPLEMENT_GLOBAL_SHADER(FFluidScanBlocks,                           "/Shaders/Compute/CountingSort.usf", "ScanBlocks", SF_Compute);
+    IMPLEMENT_GLOBAL_SHADER(FFluidScanAddBlockOffsets,                  "/Shaders/Compute/CountingSort.usf", "AddBlockOffsets", SF_Compute);
     IMPLEMENT_GLOBAL_SHADER(FFluidMathCalculateDensity,                 "/Shaders/Compute/FluidMath.usf", "CalculateDensity", SF_Compute);
     IMPLEMENT_GLOBAL_SHADER(FFluidMathCalculatePressureForce,           "/Shaders/Compute/FluidMath.usf", "CalculatePressureForce", SF_Compute);
     IMPLEMENT_GLOBAL_SHADER(FFluidMathCalculateViscosityForce,          "/Shaders/Compute/FluidMath.usf", "CalculateViscosityForce", SF_Compute);
     IMPLEMENT_GLOBAL_SHADER(FFluidMathUpdatePositions,                  "/Shaders/Compute/FluidMath.usf", "UpdatePositions", SF_Compute);
-    IMPLEMENT_GLOBAL_SHADER(FFluidMathResolveBoxCollision,              "/Shaders/Compute/FluidMath.usf", "ResolveBoxCollisions", SF_Compute);
-    IMPLEMENT_GLOBAL_SHADER(FFluidMathResolveSphereCollision,           "/Shaders/Compute/FluidMath.usf", "ResolveSphereCollisions", SF_Compute);
-    IMPLEMENT_GLOBAL_SHADER(FFluidMathResolveCapsuleCollision,          "/Shaders/Compute/FluidMath.usf", "ResolveCapsuleCollisions", SF_Compute);
 
     // ... add new implemenations here
 }
@@ -120,246 +118,101 @@ namespace RenderDispatch
 
 namespace FluidMathDispatch
 {
-    FRDGPassRef ExternalForces(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params) 
+    namespace
     {
-        RDG_EVENT_SCOPE(GraphBuilder, "ParticleSimulation ExternalForces");
+        // THREADS_X of the FluidMath kernels (one thread per particle).
+        constexpr uint32 ParticleGroupSize = 32;
+        // SCAN_BLOCK_SIZE in CountingSort.usf (512 threads, 2 elements each).
+        constexpr uint32 ScanBlockSize = 1024;
 
-        using ShaderType = Shaders::FFluidMathExternalForces;
-        ShaderType::FParameters* PassParameters = GraphBuilder.AllocParameters<Shaders::FFluidMathExternalForces::FParameters>();
-        *PassParameters = Params;
-        
-        const FIntVector DispatchCount(FMath::DivideAndRoundUp(Params.NumParticles, uint32(32)), 1, 1);
-        TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap);
+        // One thread per particle.
+        template <typename ShaderType>
+        FRDGPassRef AddParticlePass(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const typename ShaderType::FParameters& Params, FRDGEventName&& PassName)
+        {
+            typename ShaderType::FParameters* PassParameters = GraphBuilder.AllocParameters<typename ShaderType::FParameters>();
+            *PassParameters = Params;
 
-        return FComputeShaderUtils::AddPass(
-            GraphBuilder,
-            RDG_EVENT_NAME("Execute ExternalForces"), 
-            ERDGPassFlags::Compute,
-            ComputeShader,
-            PassParameters,
-            DispatchCount);
+            const FIntVector DispatchCount(FMath::DivideAndRoundUp(FMath::Max(Params.NumParticles, 1u), ParticleGroupSize), 1, 1);
+            TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap);
+
+            return FComputeShaderUtils::AddPass(
+                GraphBuilder,
+                MoveTemp(PassName),
+                ERDGPassFlags::Compute,
+                ComputeShader,
+                PassParameters,
+                DispatchCount);
+        }
     }
+
+    FRDGPassRef ExternalForces(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params)
+    {
+        return AddParticlePass<Shaders::FFluidMathExternalForces>(GraphBuilder, GlobalShaderMap, Params, RDG_EVENT_NAME("Atlas ExternalForces"));
+    }
+
     FRDGPassRef UpdateSpatialLookup(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params)
     {
-        RDG_EVENT_SCOPE(GraphBuilder, "ParticleSimulation UpdateSpatialLookup");
-
-        using ShaderType = Shaders::FFluidMathUpdateSpatialLookup;
-        ShaderType::FParameters* PassParameters = GraphBuilder.AllocParameters<Shaders::FFluidMathUpdateSpatialLookup::FParameters>();
-        *PassParameters = Params;
-
-        const FIntVector DispatchCount(FMath::DivideAndRoundUp(Params.NumParticles, uint32(32)), 1, 1);
-        TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap);
-        
-        return FComputeShaderUtils::AddPass(
-            GraphBuilder,
-            RDG_EVENT_NAME("Execute UpdateSpatialLookup"), 
-            ERDGPassFlags::Compute,
-            ComputeShader,
-            PassParameters,
-            DispatchCount);
+        return AddParticlePass<Shaders::FFluidMathUpdateSpatialLookup>(GraphBuilder, GlobalShaderMap, Params, RDG_EVENT_NAME("Atlas CountCells"));
     }
-    FRDGPassRef SortAndCalculateOffsets(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params)
+
+    void ScanExclusive(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FRDGBufferRef Data, uint32 Count)
     {
-        RDG_EVENT_SCOPE(GraphBuilder, "ParticleSimulation UpdateSpatialLookup");
+        if (Count == 0) return;
 
-        using SorthaderType = Shaders::FFluidMathSortSpatialLookup;
-        
-        const uint32 bufferCount = Params.NumParticles;
+        // Level 0: scan every block of ScanBlockSize elements in place, write each block's total to BlockSums.
+        // If there is more than one block, scan the block totals (recursively, 262144 -> 256 -> 1) and add them back.
+        const uint32 NumBlocks = FMath::DivideAndRoundUp(Count, ScanBlockSize);
+        FRDGBufferRef BlockSums = GraphBuilder.CreateBuffer(
+            FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), NumBlocks), TEXT("Atlas ScanBlockSums"));
 
-        // CalculateOffsets runs one thread per entry, BitonicMergeSort.usf uses 128 threads per group.
-        const FIntVector DispatchCount(FMath::DivideAndRoundUp(bufferCount, uint32(128)), 1, 1);
-        TShaderMapRef<SorthaderType> SortComputeShader(GlobalShaderMap);
-
-        // Bitonic sort over the next power of two. Entries past bufferCount are treated as +infinity padding:
-        // the Sort kernel skips every compare whose right index is out of range (see BitonicMergeSort.usf).
-        // Each step compares PaddedCount / 2 pairs, one thread per pair (at least one group, also for < 256 entries).
-        const uint32 PaddedCount = FMath::RoundUpToPowerOfTwo(FMath::Max(bufferCount, 2u));
-        const int numStages = static_cast<int>(FMath::FloorLog2(PaddedCount));
-        const FIntVector SortDispatchCount(FMath::DivideAndRoundUp(PaddedCount / 2, uint32(128)), 1, 1);
-        FRDGPassRef oldPassRef = nullptr;
-        FRDGPassRef currentPassRef;
-
-        for (int stageIndex = 0; stageIndex < numStages; stageIndex++)
+        FRDGBufferUAVRef DataUAV = GraphBuilder.CreateUAV(Data);
+        FRDGBufferUAVRef BlockSumsUAV = GraphBuilder.CreateUAV(BlockSums);
         {
-            for (int stepIndex = 0; stepIndex < stageIndex + 1; stepIndex++)
-            {
-                SorthaderType::FParameters* PassParametersSort = GraphBuilder.AllocParameters<Shaders::FFluidMathSortSpatialLookup::FParameters>();
-                PassParametersSort->Entries = Params.SpatialIndices;
-                PassParametersSort->Offsets = Params.SpatialOffsets;
-                PassParametersSort->numEntries = bufferCount;
-
-                // Calculate some pattern stuff
-                int groupWidth = 1 << (stageIndex - stepIndex);
-                int groupHeight = 2 * groupWidth - 1;
-                PassParametersSort->groupWidth = groupWidth;
-                PassParametersSort->groupHeight = groupHeight;
-                PassParametersSort->stepIndex = stepIndex;
-                // Run the sorting step on the GPU
-                currentPassRef = FComputeShaderUtils::AddPass(
-                    GraphBuilder,
-                    RDG_EVENT_NAME("Sort spatial lookup table"), 
-                    SortComputeShader,
-                    PassParametersSort,
-                    SortDispatchCount);
-                if (oldPassRef) {
-                    GraphBuilder.AddPassDependency(oldPassRef, currentPassRef);
-                }
-                oldPassRef = currentPassRef;
-                //ComputeHelper.Dispatch(sortCompute, FMath::RoundUpToPowerOfTwo(bufferCount) / 2);
-            }
+            Shaders::FFluidScanBlocks::FParameters* PassParameters = GraphBuilder.AllocParameters<Shaders::FFluidScanBlocks::FParameters>();
+            PassParameters->ScanData = DataUAV;
+            PassParameters->ScanBlockSums = BlockSumsUAV;
+            PassParameters->ScanCount = Count;
+            TShaderMapRef<Shaders::FFluidScanBlocks> ComputeShader(GlobalShaderMap);
+            FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Atlas ScanBlocks %u", Count), ERDGPassFlags::Compute,
+                ComputeShader, PassParameters, FIntVector(NumBlocks, 1, 1));
         }
-        using OffsetShaderType = Shaders::FFluidMathCalculateOffsets;
-        TShaderMapRef<OffsetShaderType> OffsetComputeShader(GlobalShaderMap);
-        OffsetShaderType::FParameters* PassParametersOffset = GraphBuilder.AllocParameters<Shaders::FFluidMathSortSpatialLookup::FParameters>();
-        PassParametersOffset->Entries = Params.SpatialIndices;
-        PassParametersOffset->Offsets = Params.SpatialOffsets;
-        PassParametersOffset->numEntries = bufferCount;
-        PassParametersOffset->groupWidth = 0;
-        PassParametersOffset->groupHeight = 0;
-        PassParametersOffset->stepIndex = 0;
 
-        return FComputeShaderUtils::AddPass(
-            GraphBuilder,
-            RDG_EVENT_NAME("Execute UpdateSpatialLookup"), 
-            ERDGPassFlags::Compute,
-            OffsetComputeShader,
-            PassParametersOffset,
-            DispatchCount);
+        if (NumBlocks > 1)
+        {
+            ScanExclusive(GraphBuilder, GlobalShaderMap, BlockSums, NumBlocks);
+
+            Shaders::FFluidScanAddBlockOffsets::FParameters* PassParameters = GraphBuilder.AllocParameters<Shaders::FFluidScanAddBlockOffsets::FParameters>();
+            PassParameters->ScanData = DataUAV;
+            PassParameters->ScanBlockSums = BlockSumsUAV;
+            PassParameters->ScanCount = Count;
+            TShaderMapRef<Shaders::FFluidScanAddBlockOffsets> ComputeShader(GlobalShaderMap);
+            FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Atlas ScanAddBlockOffsets %u", Count), ERDGPassFlags::Compute,
+                ComputeShader, PassParameters, FIntVector(NumBlocks, 1, 1));
+        }
     }
+
+    FRDGPassRef ReorderParticles(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidReorderParams& Params)
+    {
+        return AddParticlePass<Shaders::FFluidMathReorderParticles>(GraphBuilder, GlobalShaderMap, Params, RDG_EVENT_NAME("Atlas ReorderParticles"));
+    }
+
     FRDGPassRef CalculateDensity(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params)
     {
-        RDG_EVENT_SCOPE(GraphBuilder, "ParticleSimulation CalculateDensity");
-
-        using ShaderType = Shaders::FFluidMathCalculateDensity;
-        ShaderType::FParameters* PassParameters = GraphBuilder.AllocParameters<Shaders::FFluidMathExternalForces::FParameters>();
-        *PassParameters = Params;
-        
-        const FIntVector DispatchCount(FMath::DivideAndRoundUp(Params.NumParticles, uint32(32)), 1, 1);
-        TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap);
-
-        return FComputeShaderUtils::AddPass(
-            GraphBuilder,
-            RDG_EVENT_NAME("Execute CalculateDensity"), 
-            ERDGPassFlags::Compute,
-            ComputeShader,
-            PassParameters,
-            DispatchCount);
-    }
-    FRDGPassRef CalculatePressureForce(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params) 
-    {
-        RDG_EVENT_SCOPE(GraphBuilder, "ParticleSimulation CalculatePressureForce");
-
-        using ShaderType = Shaders::FFluidMathCalculatePressureForce;
-        ShaderType::FParameters* PassParameters = GraphBuilder.AllocParameters<Shaders::FFluidMathExternalForces::FParameters>();
-        *PassParameters = Params;
-        
-        const FIntVector DispatchCount(FMath::DivideAndRoundUp(Params.NumParticles, uint32(32)), 1, 1);
-        TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap);
-
-        return FComputeShaderUtils::AddPass(
-            GraphBuilder,
-            RDG_EVENT_NAME("Execute CalculatePressureForce"), 
-            ERDGPassFlags::Compute,
-            ComputeShader,
-            PassParameters,
-            DispatchCount);
-    }
-    FRDGPassRef CalculateViscosityForce(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params) 
-    {
-        RDG_EVENT_SCOPE(GraphBuilder, "ParticleSimulation CalculateViscosityForce");
-
-        using ShaderType = Shaders::FFluidMathCalculateViscosityForce;
-        ShaderType::FParameters* PassParameters = GraphBuilder.AllocParameters<Shaders::FFluidMathExternalForces::FParameters>();
-        *PassParameters = Params;
-        
-        const FIntVector DispatchCount(FMath::DivideAndRoundUp(Params.NumParticles, uint32(32)), 1, 1);
-        TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap);
-
-        return FComputeShaderUtils::AddPass(
-            GraphBuilder,
-            RDG_EVENT_NAME("Execute CalculateViscosityForce"), 
-            ERDGPassFlags::Compute,
-            ComputeShader,
-            PassParameters,
-            DispatchCount);
-    }
-    FRDGPassRef UpdatePositions(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params) 
-    {
-        RDG_EVENT_SCOPE(GraphBuilder, "ParticleSimulation UpdatePositions");
-
-        using ShaderType = Shaders::FFluidMathUpdatePositions;
-        ShaderType::FParameters* PassParameters = GraphBuilder.AllocParameters<Shaders::FFluidMathExternalForces::FParameters>();
-        *PassParameters = Params;
-
-        const FIntVector DispatchCount(FMath::DivideAndRoundUp(Params.NumParticles, uint32(32)), 1, 1);
-        TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap);
-
-        return FComputeShaderUtils::AddPass(
-            GraphBuilder,
-            RDG_EVENT_NAME("Execute UpdatePositions"), 
-            ERDGPassFlags::Compute,
-            ComputeShader,
-            PassParameters,
-            DispatchCount);
-    }
-    FRDGPassRef ResolveBoxCollision(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params) 
-    {
-        RDG_EVENT_SCOPE(GraphBuilder, "ParticleSimulation Resolve box collision");
-
-        using ShaderType = Shaders::FFluidMathResolveBoxCollision;
-        ShaderType::FParameters* PassParameters = GraphBuilder.AllocParameters<Shaders::FFluidMathExternalForces::FParameters>();
-        *PassParameters = Params;
-
-        const FIntVector DispatchCount(FMath::DivideAndRoundUp(Params.NumParticles, uint32(32)), 1, 1);
-        TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap);
-
-        return FComputeShaderUtils::AddPass(
-            GraphBuilder,
-            RDG_EVENT_NAME("Execute Box collision resolution"), 
-            ERDGPassFlags::Compute,
-            ComputeShader,
-            PassParameters,
-            DispatchCount);
+        return AddParticlePass<Shaders::FFluidMathCalculateDensity>(GraphBuilder, GlobalShaderMap, Params, RDG_EVENT_NAME("Atlas CalculateDensity"));
     }
 
-    FRDGPassRef ResolveSphereCollision(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params) 
+    FRDGPassRef CalculatePressureForce(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params)
     {
-        RDG_EVENT_SCOPE(GraphBuilder, "ParticleSimulation Resolve sphere collision");
-
-        using ShaderType = Shaders::FFluidMathResolveSphereCollision;
-        ShaderType::FParameters* PassParameters = GraphBuilder.AllocParameters<Shaders::FFluidMathExternalForces::FParameters>();
-        *PassParameters = Params;
-
-        const FIntVector DispatchCount(FMath::DivideAndRoundUp(Params.NumParticles, uint32(32)), 1, 1);
-        TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap);
-
-        return FComputeShaderUtils::AddPass(
-            GraphBuilder,
-            RDG_EVENT_NAME("Execute Sphere collision resolution"), 
-            ERDGPassFlags::Compute,
-            ComputeShader,
-            PassParameters,
-            DispatchCount);
+        return AddParticlePass<Shaders::FFluidMathCalculatePressureForce>(GraphBuilder, GlobalShaderMap, Params, RDG_EVENT_NAME("Atlas CalculatePressureForce"));
     }
 
-    FRDGPassRef ResolveCapsuleCollision(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params) 
+    FRDGPassRef CalculateViscosityForce(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params)
     {
-        RDG_EVENT_SCOPE(GraphBuilder, "ParticleSimulation Resolve capsule collision");
+        return AddParticlePass<Shaders::FFluidMathCalculateViscosityForce>(GraphBuilder, GlobalShaderMap, Params, RDG_EVENT_NAME("Atlas CalculateViscosityForce"));
+    }
 
-        using ShaderType = Shaders::FFluidMathResolveCapsuleCollision;
-        ShaderType::FParameters* PassParameters = GraphBuilder.AllocParameters<Shaders::FFluidMathExternalForces::FParameters>();
-        *PassParameters = Params;
-
-        const FIntVector DispatchCount(FMath::DivideAndRoundUp(Params.NumParticles, uint32(32)), 1, 1);
-        TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap);
-
-        return FComputeShaderUtils::AddPass(
-            GraphBuilder,
-            RDG_EVENT_NAME("Execute Capsule collision resolution"), 
-            ERDGPassFlags::Compute,
-            ComputeShader,
-            PassParameters,
-            DispatchCount);
+    FRDGPassRef UpdatePositions(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params)
+    {
+        return AddParticlePass<Shaders::FFluidMathUpdatePositions>(GraphBuilder, GlobalShaderMap, Params, RDG_EVENT_NAME("Atlas UpdatePositions (%u colliders)", Params.NumColliders));
     }
 }
-

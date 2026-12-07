@@ -38,8 +38,9 @@ public:
 	// Safe to call several times per graph (later calls reuse the registration).
 	void Register(FRDGBuilder& GraphBuilder);
 
+	// Render thread: GPUSettings.NumSubsteps fixed steps of GPUSettings.DeltaTime (B-030), or only a spatial lookup
+	// rebuild when no step is due but the lookup is stale.
 	void DispatchFluidMath(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap);
-	void DispatchPOCollisionResolution(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams& FluidMath);
 	void DispatchFluidRender(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FRDGTexture* SceneColor, FRDGTexture* SceneDepth, const FSceneView& InView);
 
 	// Render thread: take the settings the game thread pushed this frame.
@@ -58,6 +59,11 @@ public:
 private:
 	// Render thread: (re)create the density map when the requested resolution changed (or on first use).
 	FRDGTextureRef GetOrCreateDensityMap(FRDGBuilder& GraphBuilder);
+
+	// Render thread: counting sort of the particles by hash key (B-029): clear + count, prefix sum, reorder every
+	// particle buffer into key order. Needs the transient buffers in FluidMath (created by DispatchFluidMath).
+	void BuildSpatialLookup(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidMathParams& FluidMath,
+		FRDGBufferRef ParticleCellsRef, FRDGBufferRef SortedPositionsRef, FRDGBufferRef SortedPredictedPositionsRef, FRDGBufferRef SortedVelocitiesRef);
 
 	// Render thread: (re)create the uniform buffers from GPUSettings.
 	void UpdateUniformBuffers(EUniformBufferUsage Usage);

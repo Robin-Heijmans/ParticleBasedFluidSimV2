@@ -35,6 +35,8 @@ FFluidGPUSettings UFluidBoundingVolumeComponent::MakeGPUSettings() const
 	Out.PenetrationStrength = Settings.PenetrationStrength;
 	Out.NumParticles       = static_cast<uint32>(FMath::Max(0, NumParticlesX * NumParticlesY * NumParticlesZ));
 	Out.DeltaTime          = 0.f; // filled in by FFluidExtention
+	Out.NumSubsteps        = 0;   // filled in by FFluidExtention
+	Out.MaxSubsteps        = static_cast<uint32>(FMath::Clamp(MaxSubsteps, 1, 8));
 
 	// --- Rendering ---
 	Out.ExtinctionCoeff   = ExtinctionCoeff;
