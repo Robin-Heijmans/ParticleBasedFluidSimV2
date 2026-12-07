@@ -17,6 +17,7 @@
 #include "ExternalForceObject.h"
 #include "Engine/OverlapResult.h"
 #include "Engine/Engine.h"
+#include "Serialization/CustomVersion.h"
 
 #if WITH_EDITOR
 #include "Editor.h"
@@ -24,6 +25,25 @@
 #include "Framework/Notifications/NotificationManager.h"
 #include "Widgets/Notifications/SNotificationList.h"
 #endif
+
+// Version of the saved data of UFluidBoundingVolumeComponent. Lets PostLoad tell volumes saved before the preset system
+// (M4) from newer ones: an old volume has no stored Preset, so it would otherwise get the new default (Water) and
+// have its hand-tuned values overwritten.
+struct FFluidVolumeCustomVersion
+{
+	enum Type
+	{
+		BeforeCustomVersion = 0,
+		// M4 (B-012/B-033): FFluidLookSettings / FFluidRenderQualitySettings, Preset + PresetAsset.
+		LookSettingsAndPresets = 1,
+
+		VersionPlusOne,
+		LatestVersion = VersionPlusOne - 1
+	};
+	static const FGuid GUID;
+};
+const FGuid FFluidVolumeCustomVersion::GUID(0x6A1C2E4B, 0x3F8D4A57, 0x9B0E71C2, 0xD45A8F13);
+static FCustomVersionRegistration GRegisterFluidVolumeCustomVersion(FFluidVolumeCustomVersion::GUID, FFluidVolumeCustomVersion::LatestVersion, TEXT("AtlasFluidVolumeVer"));
 
 // Sets default values
 UFluidBoundingVolumeComponent::UFluidBoundingVolumeComponent()
@@ -173,6 +193,110 @@ UFluidBoundingVolumeComponent::FSpawnParams UFluidBoundingVolumeComponent::GetSp
     Params.SpawnBoxExtents = SpawnBoxExtents;
     Params.SpawnBoxOffset = SpawnBoxOffset;
     return Params;
+}
+
+bool UFluidBoundingVolumeComponent::GetPresetResult(FFluidSimSettings& OutSettings, FFluidLookSettings& OutLook) const
+{
+    FFluidSimSettings PresetSettings;
+    FFluidLookSettings PresetLook;
+    if (PresetAsset)
+    {
+        PresetSettings = PresetAsset->Simulation;
+        PresetLook = PresetAsset->Look;
+    }
+    else if (!UFluidPreset::GetBuiltIn(Preset, PresetSettings, PresetLook))
+    {
+        return false; // Custom
+    }
+
+    OutSettings = Settings;
+    OutSettings.CopyLiquidValuesFrom(PresetSettings);
+    // The viscous damping rate is about ViscosityStrength * TargetDensity per second. The preset's viscosity is meant
+    // for the preset's Target Density; scale it so the liquid is just as thick at this volume's Target Density (which a
+    // preset does not change). Same Target Density = unchanged value.
+    if (Settings.TargetDensity != PresetSettings.TargetDensity)
+    {
+        OutSettings.ViscosityStrength = PresetSettings.ViscosityStrength * PresetSettings.TargetDensity
+            / FMath::Max(Settings.TargetDensity, UE_KINDA_SMALL_NUMBER);
+    }
+    OutLook = PresetLook;
+    return true;
+}
+
+bool UFluidBoundingVolumeComponent::ApplyPresetValues()
+{
+    FFluidSimSettings NewSettings;
+    FFluidLookSettings NewLook;
+    if (!GetPresetResult(NewSettings, NewLook)) return false;
+    Settings = NewSettings;
+    Look = NewLook;
+    return true;
+}
+
+bool UFluidBoundingVolumeComponent::MatchesPreset() const
+{
+    FFluidSimSettings PresetSettings;
+    FFluidLookSettings PresetLook;
+    if (!GetPresetResult(PresetSettings, PresetLook)) return true; // Custom matches anything
+    return Settings.LiquidValuesEqual(PresetSettings) && Look == PresetLook;
+}
+
+void UFluidBoundingVolumeComponent::OnFluidValuesChanged()
+{
+    // GPU: MakeGPUSettings reads Settings/Look every frame (a Surface Smoothing change rebuilds the density map).
+    // CPU debug solver: copy the settings.
+    if (Simulation) Simulation->ApplySettings(Settings);
+}
+
+void UFluidBoundingVolumeComponent::ApplyPreset()
+{
+    if (Preset == EFluidPresetType::Custom && !PresetAsset)
+    {
+        UE_LOG(LogTemp, Log, TEXT("Atlas: %s: Preset is Custom, nothing to apply. Pick Water, Honey or Lava, or set a Preset Asset."), *GetPathName());
+        return;
+    }
+    Modify();
+    ApplyPresetValues();
+    OnFluidValuesChanged();
+}
+
+void UFluidBoundingVolumeComponent::SetPreset(EFluidPresetType NewPreset)
+{
+    Modify();
+    Preset = NewPreset;
+    PresetAsset = nullptr;
+    ApplyPresetValues(); // Custom: keeps the values
+    OnFluidValuesChanged();
+}
+
+void UFluidBoundingVolumeComponent::SetPresetAsset(UFluidPreset* NewPresetAsset)
+{
+    Modify();
+    PresetAsset = NewPresetAsset;
+    ApplyPresetValues(); // None: back to the built-in Preset (Custom keeps the values)
+    OnFluidValuesChanged();
+}
+
+void UFluidBoundingVolumeComponent::RefreshFromPreset()
+{
+    if (ApplyPresetValues())
+    {
+        OnFluidValuesChanged();
+    }
+}
+
+FVector UFluidBoundingVolumeComponent::GetLocalGravity() const
+{
+    if (!Bounds) return Settings.Gravity;
+    const FTransform& BoundsTransform = Bounds->GetComponentTransform();
+    if (bScaleGravityWithVolume && BoundsTransform.GetScale3D().GetAbsMin() > UE_KINDA_SMALL_NUMBER)
+    {
+        // B-025: Gravity is a world-space acceleration. Into the unscaled local space: un-rotate and divide by the
+        // scale per axis (exact for non-uniform scale).
+        return BoundsTransform.InverseTransformVector(Settings.Gravity);
+    }
+    // Default (space decision in BACKLOG.md): rotate into local space, do not scale the magnitude.
+    return BoundsTransform.GetRotation().UnrotateVector(Settings.Gravity);
 }
 
 void UFluidBoundingVolumeComponent::SyncParticlesWithProperties()
@@ -385,6 +509,13 @@ void UFluidBoundingVolumeComponent::TickComponent(float DeltaTime, ELevelTick Ti
 {
     Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
 
+    // B-013: spawn values changed at runtime (Blueprint, details panel during PIE on a native component) respawn the
+    // fluid, like an edit in the editor does. No-op while they match the spawned particles.
+    if (IsInitialized && !(SpawnedWith == GetSpawnParams()))
+    {
+        SyncParticlesWithProperties();
+    }
+
     if (!RunCPU)
     {
         // Debug option switched off at runtime (details panel during PIE, Blueprint): remove the spheres.
@@ -398,6 +529,9 @@ void UFluidBoundingVolumeComponent::TickComponent(float DeltaTime, ELevelTick Ti
 
     if (Simulation)
     {
+        // Settings can be changed at runtime (Blueprint, preset); the GPU path reads them every frame, so does the CPU one.
+        Simulation->ApplySettings(Settings);
+        const FVector LocalGravity = GetLocalGravity();
         // Same fixed-step clock as the GPU solver (FFluidExtention::AdvanceClock, B-030): up to MaxSubsteps
         // steps of FluidFixedTimeStep per frame, the remainder carried over, excess time dropped.
         const uint32 NumSteps = FluidAdvanceFixedStepClock(TotalTime, DeltaTime, static_cast<uint32>(FMath::Clamp(MaxSubsteps, 1, 8)));
@@ -406,7 +540,7 @@ void UFluidBoundingVolumeComponent::TickComponent(float DeltaTime, ELevelTick Ti
         for (uint32 Step = 0; Step < NumSteps; Step++)
         {
             GetExternalForce();
-            Simulation->StepSimulation(FluidFixedTimeStep, Bounds->GetComponentQuat());
+            Simulation->StepSimulation(FluidFixedTimeStep, LocalGravity);
             Simulation->ResolveColliders(Colliders);
         }
         if (NumSteps > 0)
@@ -418,8 +552,77 @@ void UFluidBoundingVolumeComponent::TickComponent(float DeltaTime, ELevelTick Ti
     }
 }
 
+void UFluidBoundingVolumeComponent::Serialize(FArchive& Ar)
+{
+    Ar.UsingCustomVersion(FFluidVolumeCustomVersion::GUID);
+    Super::Serialize(Ar);
+}
+
+void UFluidBoundingVolumeComponent::MigrateDeprecatedProperties()
+{
+    // B-012: values saved under the old top-level names were loaded into the *_DEPRECATED properties (UHT strips the
+    // suffix from their names). A property still holding the marker was not in the saved data: keep the value that came
+    // from the archetype (Blueprint template / class defaults), which is migrated the same way in its own PostLoad.
+    // Resetting to the marker afterwards makes this idempotent (PostLoad can run on objects copied from this one).
+    if (ExtinctionCoeff_DEPRECATED.X != UnsetMarker)
+    {
+        Look.ExtinctionCoeff = ExtinctionCoeff_DEPRECATED;
+        ExtinctionCoeff_DEPRECATED = FVector3f(UnsetMarker);
+    }
+    auto MoveFloat = [](float& Deprecated, float& Target)
+    {
+        if (Deprecated != UnsetMarker)
+        {
+            Target = Deprecated;
+            Deprecated = UnsetMarker;
+        }
+    };
+    auto MoveInt = [](int32& Deprecated, int32& Target)
+    {
+        if (Deprecated != UnsetIntMarker)
+        {
+            Target = Deprecated;
+            Deprecated = UnsetIntMarker;
+        }
+    };
+    MoveFloat(DensityMultiplier_DEPRECATED, Look.DensityMultiplier);
+    MoveFloat(indexOfRefraction_DEPRECATED, Look.IndexOfRefraction);
+    MoveFloat(SurfaceSmoothing_DEPRECATED, Look.SurfaceSmoothing);
+    MoveFloat(MarchStepSize_DEPRECATED, RenderQuality.MarchStepSize);
+    MoveFloat(LightStepSize_DEPRECATED, RenderQuality.LightStepSize);
+    MoveFloat(DensityStepSize_DEPRECATED, RenderQuality.DensityStepSize);
+    MoveInt(NumRefraction_DEPRECATED, RenderQuality.NumRefractions);
+    MoveInt(DensityMapResolution_DEPRECATED, RenderQuality.DensityMapResolution);
+}
+
 void UFluidBoundingVolumeComponent::PostLoad() {
     Super::PostLoad();
+
+    MigrateDeprecatedProperties();
+
+    // B-033. GetLinkerCustomVersion is the current version for objects that were not loaded from a package (new,
+    // duplicated for PIE), and -1 for packages saved before M4.
+    if (GetLinkerCustomVersion(FFluidVolumeCustomVersion::GUID) < FFluidVolumeCustomVersion::LookSettingsAndPresets)
+    {
+        // Saved before presets existed (Preset holds the default, Water, or what the archetype got): keep every value
+        // exactly as saved. Keep the preset only if the values are that preset's, otherwise call it Custom. Never
+        // apply anything here.
+        if (!MatchesPreset())
+        {
+            Preset = EFluidPresetType::Custom;
+            PresetAsset = nullptr;
+        }
+    }
+    else if (Preset != EFluidPresetType::Custom || PresetAsset)
+    {
+        // A volume with a preset always shows that preset's values (editing one by hand switches to Custom). Re-apply
+        // so later tuning of the built-in liquids (M5/M6) or edits to the preset asset reach saved volumes.
+        if (PresetAsset)
+        {
+            PresetAsset->ConditionalPostLoad();
+        }
+        ApplyPresetValues();
+    }
 
     if (!Simulation) {
 	    Simulation = MakeUnique<FFluidSimulationSystem>();
@@ -537,12 +740,46 @@ void UFluidBoundingVolumeComponent::PostEditChangeProperty(FPropertyChangedEvent
         UpdateTotalParticles();
     }
 
+    // B-033 presets. Also BEFORE Super, so a Blueprint instance's replacement component gets the new values.
+    static const FName NAME_Preset = GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, Preset);
+    static const FName NAME_PresetAsset = GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, PresetAsset);
+    static const FName NAME_Settings = GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, Settings);
+    static const FName NAME_Look = GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, Look);
+    const bool bFluidValuesEdited = MemberName == NAME_Preset || MemberName == NAME_PresetAsset || MemberName == NAME_Settings || MemberName == NAME_Look;
+    if (MemberName == NAME_Preset || MemberName == NAME_PresetAsset)
+    {
+        // Picked a liquid (or set/cleared the asset): copy its values. Custom (and clearing the asset while Preset is
+        // Custom) keeps the current values.
+        ApplyPresetValues();
+    }
+    else if (MemberName == NAME_Settings && PropertyName == GET_MEMBER_NAME_CHECKED(FFluidSimSettings, TargetDensity))
+    {
+        // Target Density is not a preset value, but the preset's viscosity is rescaled to it: keep the preset and
+        // rescale (no-op for Custom).
+        ApplyPresetValues();
+    }
+    else if ((MemberName == NAME_Settings || MemberName == NAME_Look) && !MatchesPreset())
+    {
+        // A liquid value was edited by hand: this is no longer the preset. (Gravity, Target Density and Smoothing
+        // Radius are not preset values, so editing them keeps the preset.)
+        UE_LOG(LogTemp, Log, TEXT("Atlas: %s: %s edited by hand, preset switched to Custom."), *GetPathName(), *PropertyName.ToString());
+        Preset = EFluidPresetType::Custom;
+        PresetAsset = nullptr;
+    }
+
     // Native component: Super re-registers it (OnRegister respawns if the spawn values changed).
     // Blueprint instance: Super replaces this component by a new one, whose OnRegister does the same.
     Super::PostEditChangeProperty(PropertyChangedEvent);
 
     // This component was replaced (construction script rerun): nothing more to do here.
     if (!IsValid(this) || !IsRegistered()) return;
+
+    if (bFluidValuesEdited)
+    {
+        // Sim and look reach the GPU every frame (MakeGPUSettings); the CPU debug solver needs the settings copied.
+        // Also while dragging a slider.
+        OnFluidValuesChanged();
+    }
 
     if (bInteractive) return; // wait until the slider is released before respawning
 
@@ -553,11 +790,6 @@ void UFluidBoundingVolumeComponent::PostEditChangeProperty(FPropertyChangedEvent
     {
         // Particle count/positions depend on these (no-op if OnRegister already respawned).
         SyncParticlesWithProperties();
-    }
-    else if (MemberName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, Settings))
-    {
-        // GPU settings are pushed every frame (MakeGPUSettings); the CPU debug solver needs them copied.
-        if (Simulation) Simulation->ApplySettings(Settings);
     }
     else if (PropertyName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, RunCPU) ||
              PropertyName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, ParticleSize))

@@ -67,12 +67,11 @@ void FFluidSimulationSystem::SetVolumeBounds(FVector& MinB, FVector& MaxB) {
     MaxBounds = MaxB;
 }
 
-void FFluidSimulationSystem::StepSimulation(float DeltaTime, const FQuat& BoundsRotation) {
+void FFluidSimulationSystem::StepSimulation(float DeltaTime, const FVector& LocalGravity) {
     if (Particles.IsEmpty()) return;
     const float LookAheadTimeStep = 1.f / 120.f;
 
     // Only rotate gravity into the unscaled local space: its magnitude must not depend on the volume's scale.
-    const FVector LocalGravity = BoundsRotation.UnrotateVector(Gravity);
     for (int i = 0; i < Particles.Num(); i++) {
         Particles[i].Velocity += (ExternalForces[i] + LocalGravity) * DeltaTime;
         Particles[i].PredictedPosition = Particles[i].Position + Particles[i].Velocity * LookAheadTimeStep;

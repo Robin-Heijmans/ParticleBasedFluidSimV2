@@ -5,7 +5,7 @@
 
 #include "ExternalForceObject.generated.h"
 
-UCLASS(ClassGroup=(Custom), meta=(BlueprintSpawnableComponent, DisplayName="Atlas External Froce Object"))
+UCLASS(ClassGroup=(Custom), meta=(BlueprintSpawnableComponent, DisplayName="Atlas External Force Object"))
 class PARTICLEBASEDFLUIDSIMULATION_API UExternalForceComponent : public USceneComponent
 {
     GENERATED_BODY()
@@ -22,10 +22,12 @@ protected:
 	virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
 
 public:
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="External forces")
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Atlas/External Force", meta = (UIMin = "-2000", UIMax = "2000",
+		ToolTip = "Strength of the radial force on fluid particles within Radius. Positive pushes particles away, negative pulls them in. Currently affects the CPU debug simulation only (GPU support: B-006, M5)."))
 	float ForceAmplifier = 0.0f;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="External forces", meta = (ClampMin = "0.0", ClampMax = "3.0"))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Atlas/External Force", meta = (ClampMin = "0.0", ClampMax = "3.0",
+		ToolTip = "Radius of the force in world units. Particles farther away are not affected."))
 	float Radius = 3.0f;
 
 private:

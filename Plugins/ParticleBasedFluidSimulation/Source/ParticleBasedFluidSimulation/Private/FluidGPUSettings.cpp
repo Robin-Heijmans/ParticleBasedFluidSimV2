@@ -16,14 +16,9 @@ FFluidGPUSettings UFluidBoundingVolumeComponent::MakeGPUSettings() const
 		Out.LocalToWorld = FMatrix44f(BoundsTransform.ToMatrixWithScale());
 		Out.WorldToLocal = FMatrix44f(BoundsTransform.ToInverseMatrixWithScale());
 		Out.LocalExtent  = FVector3f(Bounds->GetUnscaledBoxExtent());
-
-		// Rotate gravity into local space; do not scale its magnitude (space decision in BACKLOG.md).
-		Out.GravityLocal = FVector3f(BoundsTransform.GetRotation().UnrotateVector(Settings.Gravity));
 	}
-	else
-	{
-		Out.GravityLocal = FVector3f(Settings.Gravity);
-	}
+	// Rotated into local space; magnitude unscaled (space decision in BACKLOG.md) unless bScaleGravityWithVolume (B-025).
+	Out.GravityLocal = FVector3f(GetLocalGravity());
 
 	// --- Simulation ---
 	Out.PressureAmplifier  = Settings.PressureAmplifier;
@@ -38,16 +33,16 @@ FFluidGPUSettings UFluidBoundingVolumeComponent::MakeGPUSettings() const
 	Out.NumSubsteps        = 0;   // filled in by FFluidExtention
 	Out.MaxSubsteps        = static_cast<uint32>(FMath::Clamp(MaxSubsteps, 1, 8));
 
-	// --- Rendering ---
-	Out.ExtinctionCoeff   = ExtinctionCoeff;
-	Out.MarchStepSize     = FMath::Max(MarchStepSize, UE_KINDA_SMALL_NUMBER);
-	Out.LightStepSize     = FMath::Max(LightStepSize, UE_KINDA_SMALL_NUMBER);
-	Out.DensityStepSize   = FMath::Max(DensityStepSize, UE_KINDA_SMALL_NUMBER);
-	Out.DensityMultiplier = DensityMultiplier;
-	Out.IndexOfRefraction = indexOfRefraction;
-	Out.NumRefractions    = static_cast<uint32>(FMath::Max(0, NumRefraction));
-	Out.DensityMapResolution = static_cast<uint32>(FMath::Clamp(DensityMapResolution, 16, 256));
-	Out.SurfaceSmoothing  = FMath::Max(SurfaceSmoothing, 0.f);
+	// --- Rendering --- (Look = preset part, RenderQuality = cost; B-012)
+	Out.ExtinctionCoeff   = Look.ExtinctionCoeff;
+	Out.DensityMultiplier = Look.DensityMultiplier;
+	Out.IndexOfRefraction = Look.IndexOfRefraction;
+	Out.SurfaceSmoothing  = FMath::Max(Look.SurfaceSmoothing, 0.f);
+	Out.MarchStepSize     = FMath::Max(RenderQuality.MarchStepSize, UE_KINDA_SMALL_NUMBER);
+	Out.LightStepSize     = FMath::Max(RenderQuality.LightStepSize, UE_KINDA_SMALL_NUMBER);
+	Out.DensityStepSize   = FMath::Max(RenderQuality.DensityStepSize, UE_KINDA_SMALL_NUMBER);
+	Out.NumRefractions    = static_cast<uint32>(FMath::Max(0, RenderQuality.NumRefractions));
+	Out.DensityMapResolution = static_cast<uint32>(FMath::Clamp(RenderQuality.DensityMapResolution, 16, 256));
 
 	// --- Collisions ---
 	// World overlap query + transform into local space happen here, on the game thread.
