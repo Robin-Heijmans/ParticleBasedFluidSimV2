@@ -20,15 +20,21 @@ struct FFluidVolumeLocal {
 ConstantBuffer<FFluidVolume> FluidVolume;
 ConstantBuffer<FFluidVolumeLocal> Bounds;
 
-StructuredBuffer<float3> Positions;
+// Particles are sorted by hash key every simulation step (B-029): the particles of key K are
+// [SpatialOffsets[K], SpatialOffsets[K + 1]) (end = NumParticles for the last key), so they are read directly,
+// without going through SpatialIndices.
 StructuredBuffer<float3> PredictedPositions;
-StructuredBuffer<uint3> SpatialIndices; //uint3(index, hash, key)
 StructuredBuffer<uint> SpatialOffsets;
 uint NumParticles;
 float SmoothingRadius;
 
 RWTexture3D<float> DensityMap;
 uint3 DensityMapSize;
+
+// B-031: one flag per RENDERPREP_BRICK^3 texels (= one thread group of Compute). 0: no particle reaches the brick.
+StructuredBuffer<uint> BrickOccupancy;
+RWStructuredBuffer<uint> RWBrickOccupancy;
+uint3 BrickCount;
 
 static const float K_SpikyPow2 = 15 / (2 * PI * pow(SmoothingRadius, 5));
 
@@ -44,21 +50,28 @@ float SpikyKernelPow2(float dst, float radius)
 
 float CalcDensity(float3 pos)
 {
-    int3 centreCoords = PositionToCellCoords(pos, SmoothingRadius);
-    float sqrRadius = SmoothingRadius * SmoothingRadius;
+    // Cell size = smoothing radius, so only the 27 cells around pos can hold neighbours. Of those, skip the cells
+    // whose nearest point is further than one radius away (saves about a quarter of the cells, same result).
+    const float3 cellPos = pos / SmoothingRadius;
+    const int3 centreCoords = (int3)floor(cellPos);
+    const float3 f = cellPos - (float3)centreCoords; // position inside the centre cell, [0, 1)
+    const float sqrRadius = SmoothingRadius * SmoothingRadius;
 
     float density = 0.0f;
 
     for (int cellOffset = 0; cellOffset < 27; cellOffset++) {
-        uint hash = HashCell(centreCoords + offsets3D[cellOffset]);
-        uint key = GetKeyFromHash(hash, NumParticles);
-        uint currIndex = SpatialOffsets[key];
+        const int3 o = offsets3D[cellOffset];
+        // Distance (in cells) from pos to the nearest point of the neighbour cell, per axis.
+        const float3 d = float3(o < 0) * f + float3(o > 0) * (1.0 - f);
+        if (dot(d, d) > 1.0) continue;
 
-        for (int i = currIndex; i < NumParticles; i++) {
-            uint3 indexData = SpatialIndices[i];
-            if (indexData[2] != key) break;
-            uint particleIndex = indexData[0];
-            float3 offset = PredictedPositions[particleIndex] - pos;
+        uint hash = HashCell(centreCoords + o);
+        uint key = GetKeyFromHash(hash, NumParticles);
+        const uint start = SpatialOffsets[key];
+        const uint end = key + 1u < NumParticles ? SpatialOffsets[key + 1u] : NumParticles;
+
+        for (uint i = start; i < end; i++) {
+            float3 offset = PredictedPositions[i] - pos;
             float sqrDistance = dot(offset, offset);
             if (sqrDistance <= sqrRadius) {
                 float distance = sqrt(sqrDistance);
@@ -69,16 +82,56 @@ float CalcDensity(float3 pos)
     return density;
 }
 
+uint BrickIndex(uint3 Brick) { return (Brick.z * BrickCount.y + Brick.y) * BrickCount.x + Brick.x; }
+
+// ---------
+// MarkBricks (B-031): one thread per particle. Flags every RenderPrep brick that holds a texel centre within one
+// smoothing radius of the particle (= every texel that can get a non-zero density). The flags are cleared first.
+// ---------
+[numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
+void MarkBricks(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+    if (DispatchThreadId.x >= NumParticles) return;
+
+    const float3 P = PredictedPositions[DispatchThreadId.x];
+    const float3 BoxSize = Bounds.MaxBounds - Bounds.MinBounds;
+    // Texel t has its centre at Min + (t + 0.5) / Size * BoxSize (see Compute).
+    const float3 TexelMin = (P - SmoothingRadius - Bounds.MinBounds) / BoxSize * float3(DensityMapSize) - 0.5;
+    const float3 TexelMax = (P + SmoothingRadius - Bounds.MinBounds) / BoxSize * float3(DensityMapSize) - 0.5;
+    if (any(TexelMax < 0) || any(TexelMin > float3(DensityMapSize) - 1)) return;
+    const uint3 TMin = (uint3)clamp(ceil(TexelMin), 0, float3(DensityMapSize) - 1);
+    const uint3 TMax = (uint3)clamp(floor(TexelMax), 0, float3(DensityMapSize) - 1);
+    const uint3 BMin = TMin / RENDERPREP_BRICK;
+    const uint3 BMax = TMax / RENDERPREP_BRICK;
+
+    // The kernel spans 2 radii; with bricks of 8 texels that is at most 2 bricks per axis for any sensible
+    // radius / resolution. Larger spans are still handled (loop), just slower.
+    for (uint z = BMin.z; z <= BMax.z; z++)
+    for (uint y = BMin.y; y <= BMax.y; y++)
+    for (uint x = BMin.x; x <= BMax.x; x++)
+    {
+        RWBrickOccupancy[BrickIndex(uint3(x, y, z))] = 1u; // same value from every thread: no atomics needed
+    }
+}
 
 [numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
 void Compute(
 	uint3 DispatchThreadId : SV_DispatchThreadID,
+	uint3 GroupId : SV_GroupID,
 	uint GroupIndex : SV_GroupIndex)
 {    
     if (DispatchThreadId.x >= DensityMapSize.x || 
         DispatchThreadId.y >= DensityMapSize.y || 
         DispatchThreadId.z >= DensityMapSize.z)
         return;
+
+    // B-031: a thread group is exactly one brick (THREADS_* = RENDERPREP_BRICK). No particle near it: density 0,
+    // without touching the particle data (most of the box above the water).
+    if (BrickOccupancy[BrickIndex(GroupId)] == 0u)
+    {
+        DensityMap[DispatchThreadId] = 0;
+        return;
+    }
 
     // Texel centre -> [0, 1]^3 -> unscaled local simulation box (same space as Positions).
     // FluidMarch.usf SampleDensity uses the inverse of this mapping.
@@ -117,4 +170,41 @@ void Blur(uint3 DispatchThreadId : SV_DispatchThreadID)
         Sum += SourceDensity.Load(int4(P, 0)) * W;
     }
     DensityMap[DispatchThreadId] = Sum / WeightSum;
+}
+
+// ---------
+// BuildFluidRegion (B-031): one thread per REGION_BRICK^3 texels of the final (blurred) density map. A brick whose max
+// density, including the one-texel border trilinear filtering reads for positions inside it, is above the surface
+// threshold can hold fluid: it grows the occupied region. FluidMarch.usf clips every ray to that region.
+// RWFluidRegion (cleared to 0): [0..2] = highest brick index + 1, [3..5] = RegionBrickCount - lowest brick index,
+// so both grow with InterlockedMax and 0 means "no fluid".
+// ---------
+RWStructuredBuffer<uint> RWFluidRegion;
+uint3 RegionBrickCount;
+
+// Must match volumeValueOffset in FluidMarch.usf (density at or below it is outside the fluid).
+static const float FluidSurfaceThreshold = 0.01;
+
+[numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
+void BuildFluidRegion(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+    if (any(DispatchThreadId >= RegionBrickCount)) return;
+
+    const int3 First = max(int3(DispatchThreadId * REGION_BRICK) - 1, 0);
+    const int3 Last = min(int3(DispatchThreadId * REGION_BRICK) + REGION_BRICK, int3(DensityMapSize) - 1);
+    float MaxDensity = 0;
+    for (int z = First.z; z <= Last.z; z++)
+    for (int y = First.y; y <= Last.y; y++)
+    for (int x = First.x; x <= Last.x; x++)
+    {
+        MaxDensity = max(MaxDensity, SourceDensity.Load(int4(x, y, z, 0)));
+    }
+    if (MaxDensity <= FluidSurfaceThreshold) return;
+
+    InterlockedMax(RWFluidRegion[0], DispatchThreadId.x + 1u);
+    InterlockedMax(RWFluidRegion[1], DispatchThreadId.y + 1u);
+    InterlockedMax(RWFluidRegion[2], DispatchThreadId.z + 1u);
+    InterlockedMax(RWFluidRegion[3], RegionBrickCount.x - DispatchThreadId.x);
+    InterlockedMax(RWFluidRegion[4], RegionBrickCount.y - DispatchThreadId.y);
+    InterlockedMax(RWFluidRegion[5], RegionBrickCount.z - DispatchThreadId.z);
 }

@@ -57,6 +57,21 @@ Texture2D<float> InputSceneDepth;   // device Z
 Texture3D<float> DensityMap;
 uint3 DensityMapSize;
 
+// B-031: the bricks of REGION_BRICK^3 texels that can hold fluid (RenderPrep.usf BuildFluidRegion), see LoadFluidRegion.
+StructuredBuffer<uint> FluidRegion;
+uint3 RegionBrickCount;
+
+// B-032: several volumes in one view are drawn back to front, each over the scene colour that already holds the ones
+// behind it. FluidDepthIn = opaque depth combined with the front fluid surface of every volume drawn before this one
+// (device Z), so this volume's fluid is clipped against them like against opaque geometry. Same texture as
+// InputSceneDepth for the first volume.
+Texture2D<float> FluidDepthIn;
+RWTexture2D<float> FluidDepthOut;   // FluidDepthIn + this volume (ATLAS_WRITE_FLUID_DEPTH only)
+
+// Pixels the volume's box can cover, in buffer coordinates (Max exclusive). The dispatch covers only these.
+int2 DispatchMin;
+int2 DispatchMax;
+
 static const float TinyNudge = 0.1;            // local units
 static const float volumeValueOffset = 0.01;   // density threshold for "inside fluid"
 static const float BigDistance = 1e20;
@@ -74,6 +89,9 @@ static const float MaxMarchStepGrowth = 4.0;
 #ifdef DENSITY_STEP_ADJUSTMENT
 static const float DensityStepAdjustment = 0.2;
 #endif
+
+// Below this transmittance (every channel) the rest of a ray's path cannot visibly change the pixel any more.
+static const float MinTransmittance = 1e-3;
 
 // Bisection steps that move a found surface point onto the iso-surface (removes step-size banding).
 static const int SurfaceRefineSteps = 6;
@@ -120,6 +138,28 @@ float SampleDensity(const float3 PosLocal)
     if (isEdge) return -volumeValueOffset;
 
     return DensityMap.SampleLevel(GlobalBilinearClampedSampler, UVW, 0).r - volumeValueOffset;
+}
+
+// ---------
+// Empty-space skipping (B-031)
+// ---------
+// Local AABB of the density map bricks that can hold fluid (incl. the trilinear border): outside it every density
+// sample is at or below the surface threshold, so nothing there can be fluid or add optical depth. Every march is
+// clipped to it, so the empty part of the box (most of it once the water has settled) costs nothing.
+// Set once per pixel by LoadFluidRegion.
+static float3 RegionMin;
+static float3 RegionMax;
+
+// False when the volume holds no fluid at all.
+bool LoadFluidRegion()
+{
+    const uint3 MaxPlusOne = uint3(FluidRegion[0], FluidRegion[1], FluidRegion[2]);
+    if (MaxPlusOne.x == 0) return false;
+    const uint3 MinBrick = RegionBrickCount - uint3(FluidRegion[3], FluidRegion[4], FluidRegion[5]);
+    const float3 BrickSize = TexelSize() * REGION_BRICK;
+    RegionMin = max(Bounds.MinBounds + float3(MinBrick) * BrickSize, Bounds.MinBounds);
+    RegionMax = min(Bounds.MinBounds + float3(MaxPlusOne) * BrickSize, Bounds.MaxBounds);
+    return true;
 }
 
 float3 Transmittance(float thickness)
@@ -172,7 +212,8 @@ float2 WorldToBufferUV(float3 WorldPos, out float ViewDepth, out bool bOnScreen)
     return (View.ViewRectMinAndSize.xy + Pixel) * View.BufferSizeAndInvSize.zw;
 }
 
-float SceneDeviceZAt(float2 BufferUV) { return InputSceneDepth.SampleLevel(GlobalPointClampedSampler, BufferUV, 0); }
+// Device Z of the nearest opaque surface or fluid volume drawn before this one (B-032).
+float SceneDeviceZAt(float2 BufferUV) { return FluidDepthIn.SampleLevel(GlobalPointClampedSampler, BufferUV, 0); }
 float3 SceneColorAt(float2 BufferUV) { return SceneColor.SampleLevel(GlobalBilinearClampedSampler, BufferUV, 0); }
 
 // ---------
@@ -362,10 +403,15 @@ SurfaceInfo FindNextSurface(float3 origin, float3 RayDir, bool findNextFluidEntr
 
     const float baseStep = max(Environment.MarchStepSize, MinStep());
 
-    float2 boundsDstInfo = RayBoxDst(Bounds.MinBounds, Bounds.MaxBounds, origin, RayDir);
+    // The march runs only through the part of the box that can hold fluid (B-031). The box itself is still needed
+    // to tell whether the ray ended at a box wall.
+    const float2 boundsDstInfo = RayBoxDst(Bounds.MinBounds, Bounds.MaxBounds, origin, RayDir);
+    const float2 regionDstInfo = RayBoxDst(RegionMin, RegionMax, origin, RayDir);
+    if (regionDstInfo.y <= 0) return info;
+    const bool regionEndsAtBoxWall = regionDstInfo.x + regionDstInfo.y >= boundsDstInfo.x + boundsDstInfo.y - TinyNudge;
     float r = Jitter * baseStep * 0.4;
     bool hasExittedFluid = !FluidContains(origin);
-    const float startDst = boundsDstInfo.x + r;
+    const float startDst = regionDstInfo.x + r;
     origin = origin + RayDir * startDst;
 
     float stepSize = baseStep;
@@ -374,7 +420,7 @@ SurfaceInfo FindNextSurface(float3 origin, float3 RayDir, bool findNextFluidEntr
     float3 lastPosInFluid = origin;
     float3 lastPosOutside = origin;
 
-    float dstToTest = min(boundsDstInfo.y - TinyNudge * 2, maxDst - startDst);
+    float dstToTest = min(regionDstInfo.y - TinyNudge * 2, maxDst - startDst);
 
     uint localSteps = 0;
     for (float dst = 0; dst < dstToTest; dst += stepSize)
@@ -413,8 +459,8 @@ SurfaceInfo FindNextSurface(float3 origin, float3 RayDir, bool findNextFluidEntr
             else info.pos = insideFluid ? lastPosInFluid : RefineSurface(lastPosInFluid, samplePos);
             info.foundSurface = true;
             // (Ended inside the fluid because the box ended, not because of scene depth or the step budget.)
-            info.reachedBoxWall = !findNextFluidEntryPoint && insideFluid && !outOfSteps
-                && (boundsDstInfo.y - TinyNudge * 2 <= maxDst - startDst);
+            info.reachedBoxWall = !findNextFluidEntryPoint && insideFluid && !outOfSteps && regionEndsAtBoxWall
+                && (regionDstInfo.y - TinyNudge * 2 <= maxDst - startDst);
             break;
         }
         if (!insideFluid)
@@ -473,7 +519,8 @@ float CalculateDensityAlongRay(float3 RayPos, float3 RayDir, float stepSize, flo
 
     stepSize = max(stepSize, MinStep());
 
-    float2 boundsDstInfo = RayBoxDst(Bounds.MinBounds, Bounds.MaxBounds, RayPos, RayDir);
+    // Only the part of the box that can hold fluid (B-031).
+    float2 boundsDstInfo = RayBoxDst(RegionMin, RegionMax, RayPos, RayDir);
     float dstToBounds = boundsDstInfo[0];
     float dstThroughBounds = min(boundsDstInfo[1], maxDst - dstToBounds);
     if (dstThroughBounds <= 0) return 0;
@@ -606,9 +653,11 @@ float3 Light(float3 PosLocal, float3 DirLocal, FPixelContext Ctx)
 
 // RayPos/RayDir in local space (RayDir normalised in local space). SceneDst: local distance along the
 // primary ray to the opaque scene (fluid beyond it is hidden).
-float3 FluidMarch(float3 RayPos, float3 RayDir, FPixelContext Ctx, float Jitter, float SceneDst)
+// FirstSurfaceDst: local distance along the primary ray to the first fluid surface it meets (BigDistance if none).
+float3 FluidMarch(float3 RayPos, float3 RayDir, FPixelContext Ctx, float Jitter, float SceneDst, out float FirstSurfaceDst)
 {
     bool bInsideFluid = FluidContains(RayPos);
+    FirstSurfaceDst = BigDistance;
 
     float3 transmittance = 1;
     float3 light = 0;
@@ -628,8 +677,12 @@ float3 FluidMarch(float3 RayPos, float3 RayDir, FPixelContext Ctx, float Jitter,
 
         SurfaceInfo surfaceInfo = FindNextSurface(RayPos, RayDir, searchForNextFluidEntryPoint, Jitter, maxDst, num_steps);
         if (!surfaceInfo.foundSurface) break;
+        if (i == 0) FirstSurfaceDst = length(surfaceInfo.pos - RayPos);
 
         transmittance *= Transmittance(surfaceInfo.densityAlongRay);
+        // B-031: early out. Everything added from here on is scaled by the transmittance: once (almost) no light
+        // gets through, further bounces cannot change the pixel.
+        if (max(transmittance.r, max(transmittance.g, transmittance.b)) < MinTransmittance) return light;
 
         // If light hits the floor it will be scattered in all directions (in hemisphere)
         // Not sure how to handle this in real-time, so just break out of loop here
@@ -699,16 +752,23 @@ float3 FluidMarch(float3 RayPos, float3 RayDir, FPixelContext Ctx, float Jitter,
 }
 
 
+// B-032: pass the depth chain on (ATLAS_WRITE_FLUID_DEPTH: another volume is drawn after this one).
+void WriteFluidDepth(uint2 Pixel, float DeviceZ)
+{
+#if ATLAS_WRITE_FLUID_DEPTH
+    FluidDepthOut[Pixel] = DeviceZ;
+#endif
+}
+
 [numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
 void Compute(
 	uint3 DispatchThreadId : SV_DispatchThreadID,
 	uint GroupIndex : SV_GroupIndex )
 {
-	// Make sure this thread is inside the view rect.
-    if (any(DispatchThreadId.xy >= View.ViewRectMinAndSize.zw)) return;
-
-    // Pixel coordinate in the (possibly larger) scene textures.
-    const uint2 Pixel = View.ViewRectMinAndSize.xy + DispatchThreadId.xy;
+    // Pixel coordinate in the (possibly larger) scene textures. The dispatch covers only the screen rectangle of the
+    // volume's box (DispatchMin/Max, inside the view rect): every other pixel keeps the scene colour as it is.
+    const uint2 Pixel = uint2(DispatchMin) + DispatchThreadId.xy;
+    if (any(Pixel >= uint2(DispatchMax))) return;
     const float3 Scene = SceneColor[Pixel];
 
     // World-space camera ray.
@@ -723,24 +783,38 @@ void Compute(
     const float LocalPerWorld = length(RayDirUnnormalised);
     const float3 RayDir = RayDirUnnormalised / LocalPerWorld;
 
-    // Early out: ray misses the volume.
-    const float2 BoxHit = RayBoxDst(Bounds.MinBounds, Bounds.MaxBounds, RayOrigin, RayDir);
+    // Nearest opaque surface or fluid volume drawn before this one (B-032).
+    const float DeviceZ = FluidDepthIn[Pixel];
+
+    // Early out: ray misses the volume, or the part of it that holds fluid (B-031; none at all: LoadFluidRegion false).
+    const bool bHasFluid = LoadFluidRegion();
+    const float2 BoxHit = bHasFluid ? RayBoxDst(RegionMin, RegionMax, RayOrigin, RayDir) : float2(0, 0);
     if (BoxHit.y <= 0)
     {
         Target[Pixel] = Scene;
+        WriteFluidDepth(Pixel, DeviceZ);
         return;
     }
 
-    // Opaque scene: view depth -> world distance along this ray -> local distance.
-    const float DeviceZ = InputSceneDepth[Pixel];
+    // Opaque scene (or earlier fluid): view depth -> world distance along this ray -> local distance.
+    const float RayDepthPerDst = max(dot(RayDirWS, View.ViewForward), 1e-4);
     const float SceneViewDepth = ConvertFromDeviceZ(DeviceZ);
-    const float SceneDstWS = SceneViewDepth / max(dot(RayDirWS, View.ViewForward), 1e-4);
-    const float SceneDst = SceneDstWS * LocalPerWorld;
+    const float SceneDstWS = SceneViewDepth / RayDepthPerDst;
+    float SceneDst = SceneDstWS * LocalPerWorld;
+    // B-032: the depth is the water surface of a volume drawn before this one (in front of the opaque scene). When the
+    // boxes overlap, both waters can be at the same height: let this volume win within a small margin, so the
+    // overlap does not flicker between the two.
+    if (DeviceZ > InputSceneDepth[Pixel])
+    {
+        const float3 Texel = TexelSize();
+        SceneDst += 2.0 * max(Texel.x, max(Texel.y, Texel.z));
+    }
 
-    // Whole volume hidden behind geometry.
+    // All of the fluid hidden behind geometry.
     if (SceneDst <= BoxHit.x)
     {
         Target[Pixel] = Scene;
+        WriteFluidDepth(Pixel, DeviceZ);
         return;
     }
 
@@ -749,6 +823,7 @@ void Compute(
         float MaxD = 0;
         for (float t = BoxHit.x; t < BoxHit.x + BoxHit.y; t += MinStep()) MaxD = max(MaxD, SampleDensity(RayOrigin + RayDir * t) + volumeValueOffset);
         Target[Pixel] = float3(MaxD > 0.01, MaxD > 0.03, MaxD > 0.1) * 0.5 + (MaxD > 0.3 ? 0.5 : 0) + (MaxD > 1.0 ? float3(10, 0, 10) : 0);
+        WriteFluidDepth(Pixel, DeviceZ);
         return;
     }
 #endif
@@ -760,5 +835,26 @@ void Compute(
     Ctx.Scene = Scene;
     Ctx.bSkyBehind = DeviceZ < SkyDeviceZ;
 
-    Target[Pixel] = FluidMarch(RayOrigin, RayDir, Ctx, PixelNoise(Pixel), SceneDst);
+    float FirstSurfaceDst;
+    Target[Pixel] = FluidMarch(RayOrigin, RayDir, Ctx, PixelNoise(Pixel), SceneDst, FirstSurfaceDst);
+
+    // The front water surface of this volume hides the parts of later volumes behind it.
+    float OutDeviceZ = DeviceZ;
+    if (FirstSurfaceDst < SceneDst)
+    {
+        const float SurfaceViewDepth = FirstSurfaceDst / LocalPerWorld * RayDepthPerDst;
+        OutDeviceZ = max(DeviceZ, ConvertToDeviceZ(max(SurfaceViewDepth, 1e-3)));
+    }
+    WriteFluidDepth(Pixel, OutDeviceZ);
+}
+
+// ---------
+// CopyDepth (B-032): opaque scene depth -> the R32F texture that starts the fluid depth chain of a view.
+// ---------
+[numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
+void CopyDepth(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+    const uint2 Pixel = uint2(DispatchMin) + DispatchThreadId.xy;
+    if (any(Pixel >= uint2(DispatchMax))) return;
+    FluidDepthOut[Pixel] = InputSceneDepth[Pixel];
 }

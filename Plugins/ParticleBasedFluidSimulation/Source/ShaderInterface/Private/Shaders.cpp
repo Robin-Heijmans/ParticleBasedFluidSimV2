@@ -28,6 +28,9 @@ namespace Shaders
     IMPLEMENT_GLOBAL_SHADER(FRenderPrepShader,                          "/Shaders/Compute/RenderPrep.usf", "Compute", SF_Compute);
     IMPLEMENT_GLOBAL_SHADER(FFluidMarchShader,                          "/Shaders/Compute/FluidMarch.usf", "Compute", SF_Compute);
     IMPLEMENT_GLOBAL_SHADER(FDensityBlurShader,                         "/Shaders/Compute/RenderPrep.usf", "Blur", SF_Compute);
+    IMPLEMENT_GLOBAL_SHADER(FRenderBrickMarkShader,                     "/Shaders/Compute/RenderPrep.usf", "MarkBricks", SF_Compute);
+    IMPLEMENT_GLOBAL_SHADER(FFluidRegionShader,                         "/Shaders/Compute/RenderPrep.usf", "BuildFluidRegion", SF_Compute);
+    IMPLEMENT_GLOBAL_SHADER(FFluidCopyDepthShader,                      "/Shaders/Compute/FluidMarch.usf", "CopyDepth", SF_Compute);
 
     // Fluid Math Kernels
     IMPLEMENT_GLOBAL_SHADER(FFluidMathExternalForces,                   "/Shaders/Compute/FluidMath.usf", "ExternalForces", SF_Compute);
@@ -51,6 +54,36 @@ IMPLEMENT_UNIFORM_BUFFER_STRUCT(FFluidEnvironment, "Environment");
 
 namespace RenderDispatch
 {
+    FRDGPassRef MarkDensityBricks(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FRenderBrickMarkParams& Params)
+    {
+        using ShaderType = Shaders::FRenderBrickMarkShader;
+        ShaderType::FParameters* PassParameters = GraphBuilder.AllocParameters<ShaderType::FParameters>();
+        *PassParameters = Params;
+        TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap);
+        return FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Atlas MarkDensityBricks"), ERDGPassFlags::Compute,
+            ComputeShader, PassParameters, FComputeShaderUtils::GetGroupCount(int32(Params.NumParticles), 64));
+    }
+
+    FRDGPassRef BuildFluidRegion(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidRegionParams& Params)
+    {
+        using ShaderType = Shaders::FFluidRegionShader;
+        ShaderType::FParameters* PassParameters = GraphBuilder.AllocParameters<ShaderType::FParameters>();
+        *PassParameters = Params;
+        TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap);
+        return FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Atlas FluidRegion %ux%ux%u", Params.RegionBrickCount.X, Params.RegionBrickCount.Y, Params.RegionBrickCount.Z),
+            ERDGPassFlags::Compute, ComputeShader, PassParameters, FComputeShaderUtils::GetGroupCount(FIntVector(Params.RegionBrickCount), 4));
+    }
+
+    FRDGPassRef CopyDepth(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidCopyDepthParams& Params)
+    {
+        using ShaderType = Shaders::FFluidCopyDepthShader;
+        ShaderType::FParameters* PassParameters = GraphBuilder.AllocParameters<ShaderType::FParameters>();
+        *PassParameters = Params;
+        TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap);
+        return FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Atlas CopyDepth"), ERDGPassFlags::Compute,
+            ComputeShader, PassParameters, FComputeShaderUtils::GetGroupCount(Params.DispatchMax - Params.DispatchMin, 8));
+    }
+
     FRDGPassRef GenerateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FRenderPrepParams Params)
     {
         RDG_EVENT_SCOPE(GraphBuilder, "Atlas RenderPrep");
@@ -92,7 +125,8 @@ namespace RenderDispatch
     FRDGPassRef Raymarch(
         FRDGBuilder& GraphBuilder, 
         FGlobalShaderMap* GlobalShaderMap, 
-        FFluidMarchParams Params)  
+        FFluidMarchParams Params,
+        bool bWriteFluidDepth)  
     {
         RDG_EVENT_SCOPE(GraphBuilder, "Atlas FluidMarch");
     
@@ -102,13 +136,16 @@ namespace RenderDispatch
         //DensityMap Input
         *PassParameters = Params;
 
-        const FIntPoint ViewSize = PassParameters->SceneColor->Desc.Extent;
-        const FIntVector DispatchCount = FComputeShaderUtils::GetGroupCount(ViewSize, 8);
-        TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap);
+        // Only the pixels the volume's box can cover (B-031), not the whole scene colour texture.
+        const FIntPoint DispatchSize = Params.DispatchMax - Params.DispatchMin;
+        const FIntVector DispatchCount = FComputeShaderUtils::GetGroupCount(DispatchSize, 8);
+        ShaderType::FPermutationDomain Permutation;
+        Permutation.Set<ShaderType::FWriteFluidDepth>(bWriteFluidDepth);
+        TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap, Permutation);
 
         return FComputeShaderUtils::AddPass(
             GraphBuilder,
-            RDG_EVENT_NAME("Execute Atlas FluidMarch %dx%d", ViewSize.X, ViewSize.Y),
+            RDG_EVENT_NAME("Execute Atlas FluidMarch %dx%d%s", DispatchSize.X, DispatchSize.Y, bWriteFluidDepth ? TEXT(" +depth") : TEXT("")),
             ERDGPassFlags::Compute,
             ComputeShader,
             PassParameters,

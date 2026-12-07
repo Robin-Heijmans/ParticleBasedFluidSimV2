@@ -12,6 +12,13 @@
 #include "FluidBoundingVolume.h"
 #include "AtlasDebug.h"
 
+#include "SceneRendering.h" // FViewInfo (Renderer/Private include path is set in the Build.cs)
+#include "ProfilingDebugging/RealtimeGPUProfiler.h"
+
+// Shows up in "stat gpu" (and CSV profiles) as AtlasRendering: density maps, raymarch and compositing of all volumes
+// in all views of the frame. Counterpart of AtlasSimulation (ParticleLibrary.cpp).
+DECLARE_GPU_STAT(AtlasRendering);
+
 
 namespace
 {
@@ -304,27 +311,86 @@ void FFluidExtention::PrePostProcessPass_RenderThread(FRDGBuilder& GraphBuilder,
 	if (CVarRendering.GetValueOnRenderThread() == 0) return;
 
 	FGlobalShaderMap* GlobalShaderMap = GetGlobalShaderMap(InView.Family->GetFeatureLevel());
+	const FViewInfo& View = static_cast<const FViewInfo&>(InView);
 
-	// Only volumes of the world this view renders (the editor world and PIE worlds share this extension),
-	// composited back to front: each volume is drawn over the scene colour that already contains the
-	// volumes behind it.
-	TArray<FParticleBuffers*, TInlineAllocator<4>> Visible;
+	// Only volumes of the world this view renders (the editor world and PIE worlds share this extension) whose box
+	// is on screen. Each one is raymarched only inside the screen rectangle of its box (B-031).
+	struct FVisibleVolume
+	{
+		FParticleBuffers* Buffers = nullptr;
+		FIntRect PixelRect;
+		double Distance = 0.0;        // camera -> nearest point of the box (0 inside)
+		double CentreDistance = 0.0;  // tie-break (camera inside several boxes)
+	};
+	TArray<FVisibleVolume, TInlineAllocator<4>> Visible;
+	const FVector ViewOrigin = InView.ViewMatrices.GetViewOrigin();
 	for (TPair<uint32, TUniquePtr<FParticleBuffers>>& Pair : RenderRegistry->Volumes)
 	{
-		if (!Pair.Value->IsInitialized() || !Pair.Value->IsInScene(InView.Family->Scene)) continue;
-		Visible.Add(Pair.Value.Get());
+		FParticleBuffers* Buffers = Pair.Value.Get();
+		if (!Buffers->IsInitialized() || !Buffers->IsInScene(InView.Family->Scene)) continue;
+		FVisibleVolume Entry;
+		if (!Buffers->GetScreenRect(View, Entry.PixelRect)) continue;
+		Entry.Buffers = Buffers;
+		Entry.Distance = Buffers->GetViewDistance(ViewOrigin);
+		Entry.CentreDistance = FVector::Dist(FVector(Buffers->GetGPUSettings().LocalToWorld.GetOrigin()), ViewOrigin);
+		Visible.Add(Entry);
 	}
-	const FVector3f ViewOrigin(InView.ViewMatrices.GetViewOrigin());
-	Visible.Sort([&ViewOrigin](const FParticleBuffers& A, const FParticleBuffers& B)
+	if (Visible.IsEmpty()) return;
+
+	// B-032: composite back to front. Each volume is drawn over the scene colour that already contains the volumes
+	// behind it, so those are seen through (and refracted by) it. Sorted by the distance to the nearest point of each
+	// box rather than its centre, so a small volume next to a big one is ordered right.
+	Visible.Sort([](const FVisibleVolume& A, const FVisibleVolume& B)
 	{
-		return FVector3f::DistSquared(A.GetGPUSettings().LocalToWorld.GetOrigin(), ViewOrigin)
-		     > FVector3f::DistSquared(B.GetGPUSettings().LocalToWorld.GetOrigin(), ViewOrigin);
+		if (A.Distance != B.Distance) return A.Distance > B.Distance;
+		return A.CentreDistance > B.CentreDistance;
 	});
+
+	RDG_EVENT_SCOPE(GraphBuilder, "Atlas Rendering");
+	RDG_GPU_STAT_SCOPE(GraphBuilder, AtlasRendering);
 
 	FRDGTexture* SceneColor = Inputs.SceneTextures->GetContents()->SceneColorTexture;
 	FRDGTexture* SceneDepth = Inputs.SceneTextures->GetContents()->SceneDepthTexture;
-	for (FParticleBuffers* ParticleBuffers : Visible)
+
+	// B-032: with several volumes, a depth chain (R32F, device Z) carries the front water surface of every volume drawn
+	// so far, so a later volume is clipped against an earlier one where that one is in front of it (overlapping boxes,
+	// or where back-to-front by box is not right for every pixel). One volume: plain scene depth, no extra passes.
+	FRDGTextureRef DepthA = nullptr;
+	FRDGTextureRef DepthB = nullptr;
+	FRHICopyTextureInfo ViewRectCopy;
+	if (Visible.Num() > 1)
 	{
-		ParticleBuffers->DispatchFluidRender(GraphBuilder, GlobalShaderMap, SceneColor, SceneDepth, InView);
+		const FRDGTextureDesc DepthDesc = FRDGTextureDesc::Create2D(SceneColor->Desc.Extent, PF_R32_FLOAT, FClearValueBinding::None,
+			TexCreate_ShaderResource | TexCreate_UAV);
+		DepthA = GraphBuilder.CreateTexture(DepthDesc, TEXT("Atlas FluidDepth A"));
+		DepthB = GraphBuilder.CreateTexture(DepthDesc, TEXT("Atlas FluidDepth B"));
+
+		FFluidCopyDepthParams CopyDepth;
+		CopyDepth.InputSceneDepth = SceneDepth;
+		CopyDepth.FluidDepthOut = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(DepthA));
+		CopyDepth.DispatchMin = View.ViewRect.Min;
+		CopyDepth.DispatchMax = View.ViewRect.Max;
+		RenderDispatch::CopyDepth(GraphBuilder, GlobalShaderMap, CopyDepth);
+
+		ViewRectCopy.SourcePosition = FIntVector(View.ViewRect.Min.X, View.ViewRect.Min.Y, 0);
+		ViewRectCopy.DestPosition = ViewRectCopy.SourcePosition;
+		ViewRectCopy.Size = FIntVector(View.ViewRect.Width(), View.ViewRect.Height(), 1);
+	}
+
+	for (int32 Index = 0; Index < Visible.Num(); Index++)
+	{
+		const bool bLast = Index == Visible.Num() - 1;
+		FRDGTextureRef DepthOut = nullptr;
+		if (!bLast)
+		{
+			// The volume writes only inside its own screen rectangle: start from a copy of the chain so far.
+			AddCopyTexturePass(GraphBuilder, DepthA, DepthB, ViewRectCopy);
+			DepthOut = DepthB;
+		}
+		Visible[Index].Buffers->DispatchFluidRender(GraphBuilder, GlobalShaderMap, SceneColor, SceneDepth, DepthA, DepthOut, InView, Visible[Index].PixelRect);
+		if (!bLast)
+		{
+			Swap(DepthA, DepthB);
+		}
 	}
 }

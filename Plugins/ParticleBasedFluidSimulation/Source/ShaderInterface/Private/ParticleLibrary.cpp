@@ -239,6 +239,7 @@ void FParticleBuffers::DispatchFluidMath(FRDGBuilder& GraphBuilder, FGlobalShade
     {
         if (LookupSmoothingRadius != GPUSettings.SmoothingRadius)
         {
+            ++SimulationVersion; // particle order and lookup change: the density map has to be rebuilt (B-031)
             BuildSpatialLookup(GraphBuilder, GlobalShaderMap, FluidMath, ParticleCellsRef, SortedPositionsRef, SortedPredictedPositionsRef, SortedVelocitiesRef);
         }
         return;
@@ -246,6 +247,7 @@ void FParticleBuffers::DispatchFluidMath(FRDGBuilder& GraphBuilder, FGlobalShade
 
     // B-030: several fixed steps per frame when the frame took longer than one step (FFluidExtention::AdvanceClock).
     const uint32 NumSteps = FMath::Max<uint32>(GPUSettings.NumSubsteps, 1u);
+    ++SimulationVersion; // the particles move: the density map has to be rebuilt (B-031)
     for (uint32 Step = 0; Step < NumSteps; Step++)
     {
         RDG_EVENT_SCOPE(GraphBuilder, "Atlas Step %u/%u", Step + 1, NumSteps);
@@ -289,83 +291,192 @@ void FParticleBuffers::BuildSpatialLookup(FRDGBuilder& GraphBuilder, FGlobalShad
     AddCopyBufferPass(GraphBuilder, VelocitiesRef, SortedVelocitiesRef);
 }
 
-FRDGTextureRef FParticleBuffers::GetOrCreateDensityMap(FRDGBuilder& GraphBuilder)
+void FParticleBuffers::UpdateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FRDGTextureRef& OutDensityMap, FRDGBufferRef& OutFluidRegion)
 {
     const uint32 Resolution = FMath::Clamp<uint32>(GPUSettings.DensityMapResolution, 16, 256);
-    if (!DensityMap.IsValid() || DensityMapResolution != Resolution)
+    const uint32 NumRegionBricks = FMath::DivideAndRoundUp(Resolution, AtlasRegionBrickSize);
+
+    FDensityMapKey Key;
+    Key.SimulationVersion = SimulationVersion;
+    Key.Resolution = Resolution;
+    Key.NumParticles = GPUSettings.NumParticles;
+    Key.SmoothingRadius = GPUSettings.SmoothingRadius;
+    Key.SurfaceSmoothing = GPUSettings.SurfaceSmoothing;
+    Key.LocalExtent = GPUSettings.LocalExtent;
+
+    bool bRebuild = !(Key == DensityMapKey);
+    if (!DensityMap.IsValid() || !FluidRegion.IsValid() || DensityMapResolution != Resolution)
     {
         // Half float: the SPH density is unbounded and small (often < 0.1), an 8-bit UNORM texture
         // quantises it into visible terraces and clamps it at 1.
         const FRDGTextureDesc Desc = FRDGTextureDesc::Create3D(
             FIntVector(Resolution), PF_R16F, FClearValueBinding::Black,
             TexCreate_ShaderResource | TexCreate_UAV);
-        FRDGTextureRef Texture = GraphBuilder.CreateTexture(Desc, TEXT("Atlas DensityMap"));
-        DensityMap = GraphBuilder.ConvertToExternalTexture(Texture);
+        OutDensityMap = GraphBuilder.CreateTexture(Desc, TEXT("Atlas DensityMap"));
+        DensityMap = GraphBuilder.ConvertToExternalTexture(OutDensityMap);
+
+        OutFluidRegion = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), 6), TEXT("Atlas FluidRegion"));
+        FluidRegion = GraphBuilder.ConvertToExternalBuffer(OutFluidRegion);
+
         DensityMapResolution = Resolution;
-        return Texture;
+        bRebuild = true;
     }
-    return GraphBuilder.RegisterExternalTexture(DensityMap);
+    else
+    {
+        // Persistent resources: registered with every graph that uses them (RDG dedupes within one graph).
+        OutDensityMap = GraphBuilder.RegisterExternalTexture(DensityMap);
+        OutFluidRegion = GraphBuilder.RegisterExternalBuffer(FluidRegion);
+    }
+
+    // B-031: the particles have not moved since the last build (no simulation step, or another view of this frame).
+    if (!bRebuild) return;
+    DensityMapKey = Key;
+
+    RDG_EVENT_SCOPE(GraphBuilder, "Atlas DensityMap %u^3", Resolution);
+    const FUintVector3 MapSize(Resolution, Resolution, Resolution);
+    const uint32 NumPrepBricks = FMath::DivideAndRoundUp(Resolution, AtlasRenderPrepBrickSize);
+    const FUintVector3 PrepBrickCount(NumPrepBricks, NumPrepBricks, NumPrepBricks);
+
+    // 1. Flag the RenderPrep bricks some particle reaches.
+    FRDGBufferRef OccupancyRef = GraphBuilder.CreateBuffer(
+        FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), NumPrepBricks * NumPrepBricks * NumPrepBricks), TEXT("Atlas DensityBrickOccupancy"));
+    FRDGBufferUAVRef OccupancyUAV = GraphBuilder.CreateUAV(OccupancyRef);
+    AddClearUAVPass(GraphBuilder, OccupancyUAV, 0u);
+    {
+        FRenderBrickMarkParams Mark;
+        Mark.FluidBounds = UBFluidBounds;
+        Mark.PredictedPositions = GraphBuilder.CreateSRV(PredictedPositionsRef);
+        Mark.NumParticles = GPUSettings.NumParticles;
+        Mark.SmoothingRadius = GPUSettings.SmoothingRadius;
+        Mark.DensityMapSize = MapSize;
+        Mark.BrickCount = PrepBrickCount;
+        Mark.RWBrickOccupancy = OccupancyUAV;
+        RenderDispatch::MarkDensityBricks(GraphBuilder, GlobalShaderMap, Mark);
+    }
+
+    // Gaussian blur of the density field (separable, X -> Y -> Z). SurfaceSmoothing is in local units.
+    const FVector3f BoxSize = GPUSettings.LocalExtent * 2.f;
+    const float TexelSize = FMath::Max(BoxSize.GetMax() / float(Resolution), UE_KINDA_SMALL_NUMBER);
+    const float SigmaTexels = GPUSettings.SurfaceSmoothing / TexelSize;
+    const int32 BlurRadius = FMath::Min(FMath::CeilToInt(SigmaTexels * 2.f), 12);
+    const bool bBlur = SigmaTexels > 0.25f && BlurRadius > 0;
+
+    // 2. Gather the density at every texel. With the blur, into a temporary texture: the blur passes ping-pong so the
+    //    last one (Z) writes the persistent density map.
+    FRDGTextureRef Raw = bBlur ? GraphBuilder.CreateTexture(OutDensityMap->Desc, TEXT("Atlas DensityMap Raw")) : OutDensityMap;
+    {
+        FRenderPrepParams RenderPrep;
+        RenderPrep.PredictedPositions = GraphBuilder.CreateSRV(PredictedPositionsRef);
+        RenderPrep.SpatialOffsets = GraphBuilder.CreateSRV(SpatialOffsetsRef);
+        RenderPrep.BrickOccupancy = GraphBuilder.CreateSRV(OccupancyRef);
+        RenderPrep.NumParticles = GPUSettings.NumParticles;
+        // Same radius as the simulation's spatial grid (Settings.SmoothingRadius), so the hash lookup matches.
+        RenderPrep.SmoothingRadius = GPUSettings.SmoothingRadius;
+        RenderPrep.BrickCount = PrepBrickCount;
+        RenderPrep.FluidBounds = UBFluidBounds;
+        RenderPrep.FluidVolume = UBFluidVolume;
+        RenderPrep.DensityMap = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(Raw));
+        RenderPrep.DensityMapSize = MapSize;
+        RenderDispatch::GenerateDensityMap(GraphBuilder, GlobalShaderMap, RenderPrep);
+    }
+
+    // 3. Smooth: Raw -> DensityMap -> Raw -> DensityMap.
+    if (bBlur)
+    {
+        const FIntVector Axes[3] = { FIntVector(1, 0, 0), FIntVector(0, 1, 0), FIntVector(0, 0, 1) };
+        FRDGTextureRef Src = Raw;
+        FRDGTextureRef Dst = OutDensityMap;
+        for (const FIntVector& Axis : Axes)
+        {
+            FDensityBlurParams Blur;
+            Blur.SourceDensity = GraphBuilder.CreateSRV(FRDGTextureSRVDesc(Src));
+            Blur.DensityMap = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(Dst));
+            Blur.DensityMapSize = MapSize;
+            Blur.BlurAxis = Axis;
+            Blur.BlurRadius = BlurRadius;
+            Blur.BlurSigma = SigmaTexels;
+            RenderDispatch::BlurDensityMap(GraphBuilder, GlobalShaderMap, Blur);
+            Swap(Src, Dst);
+        }
+        check(Src == OutDensityMap); // odd number of passes: the result is in the persistent texture
+    }
+
+    // 4. The part of the box that holds fluid, for the raymarch's empty-space skipping.
+    {
+        FRDGBufferUAVRef RegionUAV = GraphBuilder.CreateUAV(OutFluidRegion);
+        AddClearUAVPass(GraphBuilder, RegionUAV, 0u);
+        FFluidRegionParams Region;
+        Region.SourceDensity = GraphBuilder.CreateSRV(FRDGTextureSRVDesc(OutDensityMap));
+        Region.RWFluidRegion = RegionUAV;
+        Region.DensityMapSize = MapSize;
+        Region.RegionBrickCount = FUintVector3(NumRegionBricks, NumRegionBricks, NumRegionBricks);
+        RenderDispatch::BuildFluidRegion(GraphBuilder, GlobalShaderMap, Region);
+    }
 }
 
-void FParticleBuffers::DispatchFluidRender(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FRDGTexture* SceneColor, FRDGTexture* SceneDepth, const FSceneView& InView)
+bool FParticleBuffers::GetScreenRect(const FViewInfo& View, FIntRect& OutRect) const
+{
+    const FIntRect ViewRect = View.ViewRect;
+    OutRect = ViewRect;
+    if (ViewRect.Area() <= 0) return false;
+
+    const FMatrix ViewProj = View.ViewMatrices.GetViewProjectionMatrix();
+    const FMatrix LocalToWorld(GPUSettings.LocalToWorld);
+    const FVector E(GPUSettings.LocalExtent);
+    FVector2D NdcMin(UE_BIG_NUMBER, UE_BIG_NUMBER);
+    FVector2D NdcMax(-UE_BIG_NUMBER, -UE_BIG_NUMBER);
+    for (int32 Corner = 0; Corner < 8; Corner++)
+    {
+        const FVector Local((Corner & 1) ? E.X : -E.X, (Corner & 2) ? E.Y : -E.Y, (Corner & 4) ? E.Z : -E.Z);
+        const FVector4 Clip = ViewProj.TransformFVector4(FVector4(LocalToWorld.TransformPosition(Local), 1.0));
+        // A corner behind (or at) the camera plane: the camera is inside or right next to the box. Use the whole view.
+        if (Clip.W <= UE_KINDA_SMALL_NUMBER) return true;
+        const FVector2D Ndc(Clip.X / Clip.W, Clip.Y / Clip.W);
+        NdcMin = FVector2D(FMath::Min(NdcMin.X, Ndc.X), FMath::Min(NdcMin.Y, Ndc.Y));
+        NdcMax = FVector2D(FMath::Max(NdcMax.X, Ndc.X), FMath::Max(NdcMax.Y, Ndc.Y));
+    }
+    if (NdcMax.X < -1.0 || NdcMin.X > 1.0 || NdcMax.Y < -1.0 || NdcMin.Y > 1.0) return false;
+
+    // NDC -> buffer pixels (Y down). 2 pixels margin for TAA jitter and rounding.
+    const int32 Margin = 2;
+    const int32 X0 = ViewRect.Min.X + FMath::FloorToInt32((NdcMin.X * 0.5 + 0.5) * ViewRect.Width()) - Margin;
+    const int32 X1 = ViewRect.Min.X + FMath::CeilToInt32((NdcMax.X * 0.5 + 0.5) * ViewRect.Width()) + Margin;
+    const int32 Y0 = ViewRect.Min.Y + FMath::FloorToInt32((0.5 - NdcMax.Y * 0.5) * ViewRect.Height()) - Margin;
+    const int32 Y1 = ViewRect.Min.Y + FMath::CeilToInt32((0.5 - NdcMin.Y * 0.5) * ViewRect.Height()) + Margin;
+    OutRect = FIntRect(
+        FMath::Clamp(X0, ViewRect.Min.X, ViewRect.Max.X), FMath::Clamp(Y0, ViewRect.Min.Y, ViewRect.Max.Y),
+        FMath::Clamp(X1, ViewRect.Min.X, ViewRect.Max.X), FMath::Clamp(Y1, ViewRect.Min.Y, ViewRect.Max.Y));
+    return OutRect.Width() > 0 && OutRect.Height() > 0;
+}
+
+double FParticleBuffers::GetViewDistance(const FVector& ViewOrigin) const
+{
+    const FVector E(GPUSettings.LocalExtent);
+    const FVector Local = FMatrix(GPUSettings.WorldToLocal).TransformPosition(ViewOrigin);
+    const FVector Nearest = Local.BoundToBox(-E, E);
+    return FVector::Dist(FMatrix(GPUSettings.LocalToWorld).TransformPosition(Nearest), ViewOrigin);
+}
+
+void FParticleBuffers::DispatchFluidRender(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FRDGTexture* SceneColor, FRDGTexture* SceneDepth,
+    FRDGTexture* FluidDepthIn, FRDGTexture* FluidDepthOut, const FSceneView& InView, const FIntRect& PixelRect)
 {
     if(!bInitialized) return;
+    if (PixelRect.Width() <= 0 || PixelRect.Height() <= 0) return;
 
     // Normally already done by the simulation step of this graph (no-op then); uniform buffers come from it.
     Register(GraphBuilder);
 
-    // Render Prep
-    FRenderPrepParams RenderPrep;
-    RenderPrep.Positions = GraphBuilder.CreateSRV(PositionsRef);
-    RenderPrep.PredictedPositions = GraphBuilder.CreateSRV(PredictedPositionsRef);
-    RenderPrep.SpatialIndices = GraphBuilder.CreateSRV(SpatialIndicesRef);
-    RenderPrep.SpatialOffsets = GraphBuilder.CreateSRV(SpatialOffsetsRef);
-    RenderPrep.NumParticles = GPUSettings.NumParticles;
-    // Same radius as the simulation's spatial grid (Settings.SmoothingRadius), so the hash lookup matches.
-    RenderPrep.SmoothingRadius = GPUSettings.SmoothingRadius;
-    
-    RenderPrep.FluidBounds = UBFluidBounds;
-    RenderPrep.FluidVolume = UBFluidVolume;
+    RDG_EVENT_SCOPE(GraphBuilder, "Atlas Volume (%u particles)", GPUSettings.NumParticles);
 
-    FRDGTextureRef DensityMapRef = GetOrCreateDensityMap(GraphBuilder);
-    RenderPrep.DensityMap = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(DensityMapRef));
-    RenderPrep.DensityMapSize = FUintVector3(DensityMap->GetDesc().GetSize());
-
-    RenderDispatch::GenerateDensityMap(GraphBuilder, GlobalShaderMap, RenderPrep);
-
-    // Smooth the density field (separable Gaussian, X -> Y -> Z). SurfaceSmoothing is in local units.
-    {
-        const FVector3f BoxSize = GPUSettings.LocalExtent * 2.f;
-        const float TexelSize = FMath::Max(BoxSize.GetMax() / float(DensityMapResolution), UE_KINDA_SMALL_NUMBER);
-        const float SigmaTexels = GPUSettings.SurfaceSmoothing / TexelSize;
-        const int32 Radius = FMath::Min(FMath::CeilToInt(SigmaTexels * 2.f), 12);
-        if (SigmaTexels > 0.25f && Radius > 0)
-        {
-            FRDGTextureRef Temp = GraphBuilder.CreateTexture(DensityMapRef->Desc, TEXT("Atlas DensityMap Blur"));
-            const FIntVector Axes[3] = { FIntVector(1, 0, 0), FIntVector(0, 1, 0), FIntVector(0, 0, 1) };
-            FRDGTextureRef Src = DensityMapRef;
-            FRDGTextureRef Dst = Temp;
-            for (const FIntVector& Axis : Axes)
-            {
-                FDensityBlurParams Blur;
-                Blur.SourceDensity = GraphBuilder.CreateSRV(FRDGTextureSRVDesc(Src));
-                Blur.DensityMap = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(Dst));
-                Blur.DensityMapSize = RenderPrep.DensityMapSize;
-                Blur.BlurAxis = Axis;
-                Blur.BlurRadius = Radius;
-                Blur.BlurSigma = SigmaTexels;
-                RenderDispatch::BlurDensityMap(GraphBuilder, GlobalShaderMap, Blur);
-                Swap(Src, Dst);
-            }
-            DensityMapRef = Src; // result of the last pass
-        }
-    }
+    // Density map + fluid region (rebuilt only when the particles moved, B-031).
+    FRDGTextureRef DensityMapRef = nullptr;
+    FRDGBufferRef FluidRegionRef = nullptr;
+    UpdateDensityMap(GraphBuilder, GlobalShaderMap, DensityMapRef, FluidRegionRef);
 
     // Render
     FFluidMarchParams FluidParams;
     FRDGTextureDesc OutputDesc {};
     OutputDesc = SceneColor->Desc;
-    //OutputDesc.Extent /= 4.0;
     OutputDesc.Reset();
     OutputDesc.Flags |= TexCreate_UAV;
     OutputDesc.Flags &= ~(TexCreate_RenderTargetable | TexCreate_FastVRAM);
@@ -375,22 +486,27 @@ void FParticleBuffers::DispatchFluidRender(FRDGBuilder& GraphBuilder, FGlobalSha
     FluidParams.Target = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(OutputTexture));
 
     FluidParams.DensityMap = GraphBuilder.CreateSRV(FRDGTextureSRVDesc(DensityMapRef));
-    FluidParams.DensityMapSize = FUintVector3(DensityMap->GetDesc().GetSize());
+    FluidParams.DensityMapSize = FUintVector3(DensityMapRef->Desc.GetSize());
+    const uint32 NumRegionBricks = FMath::DivideAndRoundUp(uint32(DensityMapRef->Desc.GetSize().X), AtlasRegionBrickSize);
+    FluidParams.FluidRegion = GraphBuilder.CreateSRV(FluidRegionRef);
+    FluidParams.RegionBrickCount = FUintVector3(NumRegionBricks, NumRegionBricks, NumRegionBricks);
     FluidParams.FluidVolume = UBFluidVolume;
     FluidParams.FluidBounds = UBFluidBounds;
     FluidParams.Enviroment = UBFluidEnvironment;
     FluidParams.SceneColor = SceneColor;
     FluidParams.InputSceneDepth = SceneDepth;
+    FluidParams.FluidDepthIn = FluidDepthIn ? FluidDepthIn : SceneDepth;
+    FluidParams.FluidDepthOut = FluidDepthOut ? GraphBuilder.CreateUAV(FRDGTextureUAVDesc(FluidDepthOut)) : nullptr;
+    FluidParams.DispatchMin = PixelRect.Min;
+    FluidParams.DispatchMax = PixelRect.Max;
     FluidParams.View = InView.ViewUniformBuffer;
-    
-    RenderDispatch::Raymarch(GraphBuilder, GlobalShaderMap, FluidParams);
-    // Copy back only this view's rect: the raymarch writes only there, and other views (split screen,
-    // several editor viewports sharing the scene textures) must not be overwritten.
-    const FIntRect ViewRect = static_cast<const FViewInfo&>(InView).ViewRect;
-    FRHICopyTextureInfo CopyInfo;
-    CopyInfo.SourcePosition = FIntVector(ViewRect.Min.X, ViewRect.Min.Y, 0);
-    CopyInfo.DestPosition = CopyInfo.SourcePosition;
-    CopyInfo.Size = FIntVector(ViewRect.Width(), ViewRect.Height(), 1);
-    AddCopyTexturePass(GraphBuilder, OutputTexture, SceneColor, CopyInfo);
 
+    RenderDispatch::Raymarch(GraphBuilder, GlobalShaderMap, FluidParams, FluidDepthOut != nullptr);
+    // Copy back only the pixels the raymarch wrote (the volume's screen rectangle, inside this view's rect): other
+    // views (split screen, several editor viewports sharing the scene textures) must not be overwritten.
+    FRHICopyTextureInfo CopyInfo;
+    CopyInfo.SourcePosition = FIntVector(PixelRect.Min.X, PixelRect.Min.Y, 0);
+    CopyInfo.DestPosition = CopyInfo.SourcePosition;
+    CopyInfo.Size = FIntVector(PixelRect.Width(), PixelRect.Height(), 1);
+    AddCopyTexturePass(GraphBuilder, OutputTexture, SceneColor, CopyInfo);
 }

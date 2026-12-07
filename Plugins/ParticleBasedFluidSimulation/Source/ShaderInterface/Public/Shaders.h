@@ -128,21 +128,49 @@ END_SHADER_PARAMETER_STRUCT()
 
 // -- .usf files --
 
-// RenderPrep
+// RenderPrep.usf: density map texels per side of one RenderPrep brick (= one 8x8x8 thread group) and of one
+// fluid region brick (FluidMarch empty-space skipping). Must match RENDERPREP_BRICK / REGION_BRICK in the shaders.
+static constexpr uint32 AtlasRenderPrepBrickSize = 8;
+static constexpr uint32 AtlasRegionBrickSize = 4;
+
+// RenderPrep.usf "MarkBricks" (B-031): one thread per particle marks the RenderPrep bricks its kernel reaches, so
+// the density gather can skip empty bricks (most of the box above the water) with one read per thread group.
+BEGIN_SHADER_PARAMETER_STRUCT(FRenderBrickMarkParams, )
+    SHADER_PARAMETER_STRUCT_REF(FFluidVolumeLocal, FluidBounds)
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float3>, PredictedPositions)
+    SHADER_PARAMETER(uint32, NumParticles)
+    SHADER_PARAMETER(float, SmoothingRadius)
+    SHADER_PARAMETER(FUintVector3, DensityMapSize)
+    SHADER_PARAMETER(FUintVector3, BrickCount)
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, RWBrickOccupancy) // 1 = some particle reaches the brick
+END_SHADER_PARAMETER_STRUCT()
+
+// RenderPrep: gather the SPH density at every density map texel from the sorted particles (B-029 cell ranges).
 BEGIN_SHADER_PARAMETER_STRUCT(FRenderPrepParams, )
     SHADER_PARAMETER_STRUCT_REF(FFluidVolume, FluidVolume)
     SHADER_PARAMETER_STRUCT_REF(FFluidVolumeLocal, FluidBounds)
 
-    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float3>, Positions)
-    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float3>, PredictedPositions)
-    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint3>, SpatialIndices) //uint3(index, hash, key)
-    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, SpatialOffsets)
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float3>, PredictedPositions) // sorted by hash key
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, SpatialOffsets)       // start index per key
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, BrickOccupancy)       // from MarkBricks
     SHADER_PARAMETER(uint32, NumParticles)
     SHADER_PARAMETER(float, SmoothingRadius)
+    SHADER_PARAMETER(FUintVector3, BrickCount)
 
     SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<float>, DensityMap)
     SHADER_PARAMETER(FUintVector3, DensityMapSize)
 
+END_SHADER_PARAMETER_STRUCT()
+
+// RenderPrep.usf "BuildFluidRegion" (B-031): one thread per AtlasRegionBrickSize^3 texels of the final (blurred)
+// density map. Bricks that can hold fluid (max density incl. the trilinear border above the surface threshold) grow the
+// occupied region, 6 uints (see FluidMarch.usf LoadFluidRegion). FluidMarch clips every ray to that region, so the
+// empty part of the box (usually most of it) costs nothing. Cleared to 0 (= no fluid) first.
+BEGIN_SHADER_PARAMETER_STRUCT(FFluidRegionParams, )
+    SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture3D<float>, SourceDensity)
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, RWFluidRegion)
+    SHADER_PARAMETER(FUintVector3, DensityMapSize)
+    SHADER_PARAMETER(FUintVector3, RegionBrickCount)
 END_SHADER_PARAMETER_STRUCT()
 
 // RenderPrep.usf "Blur": one axis of a separable Gaussian blur of the density map (render only, smooths
@@ -165,20 +193,44 @@ BEGIN_SHADER_PARAMETER_STRUCT(FFluidMarchParams, )
     
     SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, Target)
     SHADER_PARAMETER_RDG_TEXTURE(Texture2D, SceneColor)
-    // Scene depth (device Z), so fluid behind opaque geometry is hidden
+    // Opaque scene depth (device Z), so fluid behind opaque geometry is hidden
     SHADER_PARAMETER_RDG_TEXTURE(Texture2D, InputSceneDepth)
-    
+    // B-032: opaque depth combined with the front surfaces of the fluid volumes drawn before this one (device Z).
+    // Same texture as InputSceneDepth for the first volume of a view.
+    SHADER_PARAMETER_RDG_TEXTURE(Texture2D, FluidDepthIn)
+    // FluidDepthIn plus this volume's front fluid surface. Only with the ATLAS_WRITE_FLUID_DEPTH permutation (more volumes follow).
+    SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float>, FluidDepthOut)
+    // Pixels this volume can cover (projected box, buffer coordinates, Max exclusive); the dispatch covers only these.
+    SHADER_PARAMETER(FIntPoint, DispatchMin)
+    SHADER_PARAMETER(FIntPoint, DispatchMax)
+
     SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture3D<float>, DensityMap)
     SHADER_PARAMETER(FUintVector3, DensityMapSize)
+    // B-031: bricks that hold fluid (RenderPrep.usf BuildFluidRegion). Rays are clipped to them.
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, FluidRegion)
+    SHADER_PARAMETER(FUintVector3, RegionBrickCount)
+END_SHADER_PARAMETER_STRUCT()
+
+// FluidMarch.usf "CopyDepth" (B-032): opaque scene depth -> R32F fluid depth texture (view rect), the start of the
+// fluid depth chain when several volumes are visible.
+BEGIN_SHADER_PARAMETER_STRUCT(FFluidCopyDepthParams, )
+    SHADER_PARAMETER_RDG_TEXTURE(Texture2D, InputSceneDepth)
+    SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float>, FluidDepthOut)
+    SHADER_PARAMETER(FIntPoint, DispatchMin)
+    SHADER_PARAMETER(FIntPoint, DispatchMax)
 END_SHADER_PARAMETER_STRUCT()
 
 
 
 namespace RenderDispatch
 {
+    FRDGPassRef MarkDensityBricks(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FRenderBrickMarkParams& Params);
     FRDGPassRef GenerateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FRenderPrepParams Params);
     FRDGPassRef BlurDensityMap(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FDensityBlurParams Params);
-    FRDGPassRef Raymarch(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMarchParams Params);
+    FRDGPassRef BuildFluidRegion(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidRegionParams& Params);
+    // bWriteFluidDepth: write FluidDepthOut (another volume is drawn after this one).
+    FRDGPassRef Raymarch(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMarchParams Params, bool bWriteFluidDepth);
+    FRDGPassRef CopyDepth(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidCopyDepthParams& Params);
 }
 
 namespace FluidMathDispatch
@@ -403,6 +455,8 @@ namespace Shaders
     		OutEnvironment.SetDefine(TEXT("THREADS_X"), 8);
     		OutEnvironment.SetDefine(TEXT("THREADS_Y"), 8);
     		OutEnvironment.SetDefine(TEXT("THREADS_Z"), 8);
+    		OutEnvironment.SetDefine(TEXT("RENDERPREP_BRICK"), AtlasRenderPrepBrickSize);
+    		OutEnvironment.SetDefine(TEXT("REGION_BRICK"), AtlasRegionBrickSize);
     	}
     };
 
@@ -423,6 +477,8 @@ namespace Shaders
     		OutEnvironment.SetDefine(TEXT("THREADS_X"), 8);
     		OutEnvironment.SetDefine(TEXT("THREADS_Y"), 8);
     		OutEnvironment.SetDefine(TEXT("THREADS_Z"), 8);
+    		OutEnvironment.SetDefine(TEXT("RENDERPREP_BRICK"), AtlasRenderPrepBrickSize);
+    		OutEnvironment.SetDefine(TEXT("REGION_BRICK"), AtlasRegionBrickSize);
     	}
     };
 
@@ -434,6 +490,10 @@ namespace Shaders
 
     	using FParameters = FFluidMarchParams;
 
+    	// B-032: also write the fluid depth chain (only when another volume is drawn after this one).
+    	class FWriteFluidDepth : SHADER_PERMUTATION_BOOL("ATLAS_WRITE_FLUID_DEPTH");
+    	using FPermutationDomain = TShaderPermutationDomain<FWriteFluidDepth>;
+
         // Basic shader initialization
         static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) {
             return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
@@ -444,6 +504,72 @@ namespace Shaders
     		OutEnvironment.SetDefine(TEXT("THREADS_X"), 8);
     		OutEnvironment.SetDefine(TEXT("THREADS_Y"), 8);
     		OutEnvironment.SetDefine(TEXT("THREADS_Z"), 1);
+    		OutEnvironment.SetDefine(TEXT("REGION_BRICK"), AtlasRegionBrickSize);
+    	}
+    };
+
+    class FFluidCopyDepthShader : public FGlobalShader
+    {
+    public:
+    	DECLARE_GLOBAL_SHADER(FFluidCopyDepthShader);
+    	SHADER_USE_PARAMETER_STRUCT(FFluidCopyDepthShader, FGlobalShader);
+
+    	using FParameters = FFluidCopyDepthParams;
+
+        static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) {
+            return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+        }
+
+    	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+    	{
+    		OutEnvironment.SetDefine(TEXT("THREADS_X"), 8);
+    		OutEnvironment.SetDefine(TEXT("THREADS_Y"), 8);
+    		OutEnvironment.SetDefine(TEXT("THREADS_Z"), 1);
+    		OutEnvironment.SetDefine(TEXT("REGION_BRICK"), AtlasRegionBrickSize);
+    	}
+    };
+
+    class FRenderBrickMarkShader : public FGlobalShader
+    {
+    public:
+    	DECLARE_GLOBAL_SHADER(FRenderBrickMarkShader);
+    	SHADER_USE_PARAMETER_STRUCT(FRenderBrickMarkShader, FGlobalShader);
+
+    	using FParameters = FRenderBrickMarkParams;
+
+        static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) {
+            return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+        }
+
+    	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+    	{
+    		OutEnvironment.SetDefine(TEXT("THREADS_X"), 64);
+    		OutEnvironment.SetDefine(TEXT("THREADS_Y"), 1);
+    		OutEnvironment.SetDefine(TEXT("THREADS_Z"), 1);
+    		OutEnvironment.SetDefine(TEXT("RENDERPREP_BRICK"), AtlasRenderPrepBrickSize);
+    		OutEnvironment.SetDefine(TEXT("REGION_BRICK"), AtlasRegionBrickSize);
+    	}
+    };
+
+    class FFluidRegionShader : public FGlobalShader
+    {
+    public:
+    	DECLARE_GLOBAL_SHADER(FFluidRegionShader);
+    	SHADER_USE_PARAMETER_STRUCT(FFluidRegionShader, FGlobalShader);
+
+    	using FParameters = FFluidRegionParams;
+
+        static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) {
+            return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+        }
+
+    	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+    	{
+    		OutEnvironment.SetDefine(TEXT("THREADS_X"), 4);
+    		OutEnvironment.SetDefine(TEXT("THREADS_Y"), 4);
+    		OutEnvironment.SetDefine(TEXT("THREADS_Z"), 4);
+    		OutEnvironment.SetDefine(TEXT("RENDERPREP_BRICK"), AtlasRenderPrepBrickSize);
+    		OutEnvironment.SetDefine(TEXT("REGION_BRICK"), AtlasRegionBrickSize);
     	}
     };
 
