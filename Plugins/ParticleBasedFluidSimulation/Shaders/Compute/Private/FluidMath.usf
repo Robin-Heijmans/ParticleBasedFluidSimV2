@@ -16,6 +16,10 @@
 #define COINCIDENT_DISTANCE 1e-4f
 // Particles clamped to a wall end up 1-2x this fraction of SmoothingRadius inside it (FluidWallInset on the CPU).
 #define WALL_INSET 1e-3f
+// Look-ahead time of the predicted positions (FluidLookAheadTime on the CPU).
+#define LOOK_AHEAD_TIME (1.0f / 120.0f)
+// Wall friction acts within this fraction of SmoothingRadius of a wall or collider (FluidWallFrictionLayer on the CPU).
+#define WALL_FRICTION_LAYER 0.5f
 
 struct FFluidVolumeLocal {
     // Volume Data
@@ -32,8 +36,22 @@ RWStructuredBuffer<float3> PredictedPositions;
 RWStructuredBuffer<float3> Velocities;
 RWStructuredBuffer<float> Densities;
 RWStructuredBuffer<float> NearDensities;
+// Spatial lookup (B-029: counting sort, see CountingSort.usf and FParticleBuffers::BuildSpatialLookup).
+// After ReorderParticles all particle buffers are sorted by key: SpatialIndices[i] = uint3(i, hash, key) and the
+// particles of key K are i in [SpatialOffsets[K], SpatialOffsets[K + 1]) (end = NumParticles for the last key).
+// RenderPrep.usf still walks SpatialIndices from SpatialOffsets[K] until the key changes; both layouts agree.
 RWStructuredBuffer<uint3> SpatialIndices; //uint3(index, hash, key)
-RWStructuredBuffer<uint> SpatialOffsets;
+RWStructuredBuffer<uint> SpatialOffsets;  // per key: particle count while building, then start index (exclusive prefix sum)
+RWStructuredBuffer<uint3> ParticleCells;  // per (unsorted) particle: uint3(hash, key, rank within key). Transient.
+// ReorderParticles only (FFluidReorderParams): inputs as SRVs, so the pass stays within the 8 UAVs of SM5.
+StructuredBuffer<float3> SrcPositions;
+StructuredBuffer<float3> SrcPredictedPositions;
+StructuredBuffer<float3> SrcVelocities;
+StructuredBuffer<uint3> SrcParticleCells;
+StructuredBuffer<uint> SrcSpatialOffsets;
+RWStructuredBuffer<float3> SortedPositions;          // ReorderParticles targets (transient, copied back by C++)
+RWStructuredBuffer<float3> SortedPredictedPositions;
+RWStructuredBuffer<float3> SortedVelocities;
 
 // Settings
 float PressureAmplifier;
@@ -46,12 +64,45 @@ float DeltaTime;
 float3 Gravity;
 uint NumParticles;
 
-// Collision Params (one collider per dispatch, see FFluidCollider in FluidSimulationSystem.h)
-// UE row-vector convention: P' = mul(float4(P, 1), M).
-float4x4 OtherLocalTransform;           // collider shape space -> simulation local space
-float4x4 OtherLocalTransformInverse;    // simulation local space -> collider shape space
-float3 OtherLocalExtent;                // box: half extent in shape space; capsule: x = cylinder half height (radius 1); sphere: unused (radius 1)
+// Colliders, all resolved in UpdatePositions (B-029: one pass instead of one full-particle dispatch per collider).
+// Same layout as FFluidColliderShaderData in Shaders.h. UE row-vector convention: P' = mul(float4(P, 1), M).
+struct FFluidColliderData {
+    row_major float4x4 ShapeToLocal;   // collider shape space -> simulation local space
+    row_major float4x4 LocalToShape;   // simulation local space -> collider shape space
+    float3 Extent;                     // box: half extent in shape space; capsule: x = cylinder half height (radius 1); sphere: unused (radius 1)
+    uint Shape;                        // EFluidColliderShape: 0 box, 1 sphere, 2 capsule
+};
+StructuredBuffer<FFluidColliderData> Colliders;
+uint NumColliders;
 float PenetrationStrength;              // extra push-out velocity per unit of penetration depth (local units)
+
+// External forces (B-006), applied in ExternalForces. Same layout as FFluidForceShaderData in Shaders.h, see FFluidForceGPU
+// in FluidGPUSettings.h for the meaning of the fields.
+struct FFluidForceData {
+    row_major float4x4 LocalToRegion;  // simulation local space -> region space (unit sphere / unit box)
+    float3 CentreLocal;                // region centre in local space (radial direction)
+    uint Shape;                        // EFluidForceShape: 0 radial, 1 directional
+    float3 AccelerationLocal;          // directional: constant acceleration (local units/s^2)
+    float Strength;                    // radial: acceleration away from the centre (< 0 pulls)
+    float Falloff;                     // 0 = constant inside the region, 1 = fades to 0 at the edge
+    float TargetSpeed;                 // > 0: only accelerate until this speed along the push direction
+    float2 Pad;
+};
+StructuredBuffer<FFluidForceData> Forces;
+uint NumForces;
+
+// Viscosity (B-034), ViscosityIteration only (FFluidViscosityParams): ping-pong velocity buffers so neighbours never
+// read a velocity that another thread is writing in the same pass.
+StructuredBuffer<float3> ViscosityVelocitiesStart;  // after the pressure step (implicit: wall-admissible, see ViscosityPrepare)
+StructuredBuffer<float3> ViscosityVelocitiesIn;     // previous iteration (= Start for the first one)
+RWStructuredBuffer<float3> ViscosityVelocitiesOut;
+RWStructuredBuffer<float3> ViscosityExcess;         // implicit: part of the velocity that walls / colliders cancel (ViscosityPrepare)
+float WallFriction;
+float YieldStrength;
+uint ViscosityExplicit;
+uint ViscosityApplyYield;
+uint ViscosityPrepare;                              // 1: the prepare pass of the implicit path (see ViscosityIteration)
+uint ViscosityLastPass;                             // 1: the last viscosity pass of this step
 
 // Never negative: below the target density particles do not pull each other in (tensile instability / clumping).
 float ConvertDensityToPressure(float Density) {
@@ -87,13 +138,12 @@ float3 CoincidentDirection(uint A, uint B) {
     return A < B ? Dir : -Dir;
 }
 
-void ResolveCollisions(uint ParticleIndex) {
+void ResolveCollisions(uint ParticleIndex, inout float3 Pos, inout float3 Vel) {
     // Clamp into the box and only bounce velocity that points out of the box, so a particle resting on a wall
     // is not flipped back into it every step. Same as FFluidSimulationSystem::ResolveCollisions.
     // Clamp a tiny, per-particle distance inside the wall, so particles pushed into the same corner do not land on
-    // exactly the same point every step.
-    float3 Pos = Positions[ParticleIndex];
-    float3 Vel = Velocities[ParticleIndex];
+    // exactly the same point every step. (ParticleIndex is the sorted slot since B-029, so the inset of one
+    // particle varies a little from step to step; it only has to differ between neighbours.)
     float Inset = SmoothingRadius * WALL_INSET * (1.0f + float(FluidHash(ParticleIndex) & 1023u) / 1023.0f);
 
     if (Pos.x < Bounds.MinBounds.x)      { Pos.x = Bounds.MinBounds.x + Inset; Vel.x =  abs(Vel.x) * CollisionDampening; }
@@ -102,9 +152,6 @@ void ResolveCollisions(uint ParticleIndex) {
     else if (Pos.y > Bounds.MaxBounds.y) { Pos.y = Bounds.MaxBounds.y - Inset; Vel.y = -abs(Vel.y) * CollisionDampening; }
     if (Pos.z < Bounds.MinBounds.z)      { Pos.z = Bounds.MinBounds.z + Inset; Vel.z =  abs(Vel.z) * CollisionDampening; }
     else if (Pos.z > Bounds.MaxBounds.z) { Pos.z = Bounds.MaxBounds.z - Inset; Vel.z = -abs(Vel.z) * CollisionDampening; }
-
-    Positions[ParticleIndex] = Pos;
-    Velocities[ParticleIndex] = Vel;
 }
 
 float3 ReflectVelocity(float3 Vel, float3 Normal) {
@@ -115,26 +162,116 @@ float3 ReflectVelocity(float3 Vel, float3 Normal) {
 }
 
 // Applies a push-out given in collider shape space and bounces the velocity off the shape-space normal.
-void ApplyColliderResponse(uint ParticleIndex, float3 DeltaShape, float3 NormalShape) {
-    // Positions transform with OtherLocalTransform, normals with its inverse transpose:
+void ApplyColliderResponse(FFluidColliderData C, float3 DeltaShape, float3 NormalShape, inout float3 Pos, inout float3 Vel) {
+    // Positions transform with ShapeToLocal, normals with its inverse transpose:
     // mul(M, v) == mul(v, transpose(M)).
-    float3 DeltaLocal = mul(float4(DeltaShape, 0.0f), OtherLocalTransform).xyz;
-    float3 NormalLocal = normalize(mul(OtherLocalTransformInverse, float4(NormalShape, 0.0f)).xyz);
-    Positions[ParticleIndex] += DeltaLocal;
+    float3 DeltaLocal = mul(float4(DeltaShape, 0.0f), C.ShapeToLocal).xyz;
+    float3 NormalLocal = normalize(mul(C.LocalToShape, float4(NormalShape, 0.0f)).xyz);
+    Pos += DeltaLocal;
     // Bounce, then add momentum proportional to the penetration depth along the normal (same as the CPU solver).
-    Velocities[ParticleIndex] = ReflectVelocity(Velocities[ParticleIndex], NormalLocal) + NormalLocal * (PenetrationStrength * length(DeltaLocal));
+    Vel = ReflectVelocity(Vel, NormalLocal) + NormalLocal * (PenetrationStrength * length(DeltaLocal));
+}
+
+// Mirrors FFluidSimulationSystem::ResolveCollider (box / sphere / capsule).
+void ResolveCollider(FFluidColliderData C, inout float3 Pos, inout float3 Vel) {
+    float3 Q = mul(float4(Pos, 1.0f), C.LocalToShape).xyz;
+
+    if (C.Shape == 0u) {
+        // Box
+        float3 E = C.Extent;
+        if (any(abs(Q) > E)) return;
+
+        // Leave through the face with the smallest penetration, measured in local units.
+        float3 Depth = (E - abs(Q)) * float3(
+            length(mul(float4(1, 0, 0, 0), C.ShapeToLocal).xyz),
+            length(mul(float4(0, 1, 0, 0), C.ShapeToLocal).xyz),
+            length(mul(float4(0, 0, 1, 0), C.ShapeToLocal).xyz));
+
+        float3 Axis = float3(1, 0, 0);
+        if (Depth.y < Depth.x && Depth.y <= Depth.z) Axis = float3(0, 1, 0);
+        else if (Depth.z < Depth.x && Depth.z < Depth.y) Axis = float3(0, 0, 1);
+
+        float QAxis = dot(Q, Axis);
+        float Sign = QAxis < 0.0f ? -1.0f : 1.0f;
+        float3 NormalShape = Axis * Sign;
+        float3 DeltaShape = NormalShape * (dot(E, Axis) - abs(QAxis));
+        ApplyColliderResponse(C, DeltaShape, NormalShape, Pos, Vel);
+    }
+    else {
+        // Sphere: unit sphere around the shape-space origin.
+        // Capsule: unit-radius capsule along shape-space Z, cylinder half height C.Extent.x.
+        float3 Closest = float3(0.0f, 0.0f, 0.0f);
+        if (C.Shape == 2u) Closest.z = clamp(Q.z, -C.Extent.x, C.Extent.x);
+        float3 Offset = Q - Closest;
+        float Distance = length(Offset);
+        if (Distance > 1.0f) return;
+
+        float3 NormalShape = Distance > 1e-6f ? Offset / Distance : float3(0.0f, 0.0f, 1.0f);
+        ApplyColliderResponse(C, NormalShape * (1.0f - Distance), NormalShape, Pos, Vel);
+    }
+}
+
+// Particles of one hash key, as an index range of the (sorted) particle buffers.
+void GetKeyRange(uint Key, out uint Start, out uint End) {
+    Start = SpatialOffsets[Key];
+    End = Key + 1u < NumParticles ? SpatialOffsets[Key + 1u] : NumParticles;
+}
+
+// Acceleration of all external forces at Pos for a particle moving with Vel (B-006).
+// Mirrors FFluidSimulationSystem::ExternalForceAcceleration.
+float3 ExternalForceAcceleration(float3 Pos, float3 Vel) {
+    float3 Total = float3(0.0f, 0.0f, 0.0f);
+    for (uint f = 0; f < NumForces; f++) {
+        FFluidForceData F = Forces[f];
+        float3 Q = mul(float4(Pos, 1.0f), F.LocalToRegion).xyz;
+        float3 Acceleration;
+        float EdgeFraction;
+        if (F.Shape == 0u) {
+            // Radial: inside the unit sphere, push along the offset from the centre (measured in local space).
+            EdgeFraction = length(Q);
+            if (EdgeFraction >= 1.0f) continue;
+            float3 Offset = Pos - F.CentreLocal;
+            float Length = length(Offset);
+            Acceleration = (Length > 1e-6f ? Offset / Length : float3(0.0f, 0.0f, 1.0f)) * F.Strength;
+        }
+        else {
+            // Directional: inside the unit box, constant push.
+            float3 AbsQ = abs(Q);
+            EdgeFraction = max(AbsQ.x, max(AbsQ.y, AbsQ.z));
+            if (EdgeFraction > 1.0f) continue;
+            Acceleration = F.AccelerationLocal;
+        }
+        Acceleration *= lerp(1.0f, 1.0f - EdgeFraction, F.Falloff);
+        if (F.TargetSpeed > 0.0f) {
+            // Accelerate only up to TargetSpeed along the push direction, without overshooting it this step.
+            float Magnitude = length(Acceleration);
+            if (Magnitude <= 1e-6f) continue;
+            float3 Push = Acceleration / Magnitude;
+            float Room = F.TargetSpeed - dot(Vel, Push);
+            if (Room <= 0.0f) continue;
+            Acceleration = Push * min(Magnitude, Room / max(DeltaTime, 1e-6f));
+        }
+        Total += Acceleration;
+    }
+    return Total;
 }
 
 [numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
 void ExternalForces (uint3 id : SV_DispatchThreadID) {
     if (id.x >= NumParticles) return;
 
-    // Gravity is already rotated into local space on the CPU (magnitude not scaled).
-    Velocities[id.x] += Gravity * DeltaTime;
+    // Gravity is already rotated into local space on the CPU (magnitude not scaled). External forces likewise (B-006).
+    float3 Vel = Velocities[id.x];
+    float3 Acceleration = Gravity + ExternalForceAcceleration(Positions[id.x], Vel);
+    Vel += Acceleration * DeltaTime;
+    Velocities[id.x] = Vel;
 
-    PredictedPositions[id.x] = Positions[id.x] + Velocities[id.x] * 1.0 / 120.0; // Fixed LookAheadTimeStep
+    PredictedPositions[id.x] = Positions[id.x] + Vel * 1.0 / 120.0; // Fixed look-ahead LOOK_AHEAD_TIME; the yield (ViscosityIteration) relies on it
 }
 
+// Counting sort, step 1 (SpatialOffsets was cleared to 0 before): count the particles per key and remember the rank
+// of this particle within its key. The order within a key depends on the atomics (not deterministic); like the
+// order of equal keys in the old bitonic sort, it does not change which neighbours are found.
 [numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
 void UpdateSpatialLookup (uint3 id : SV_DispatchThreadID) {
     if (id.x >= NumParticles) return;
@@ -143,7 +280,24 @@ void UpdateSpatialLookup (uint3 id : SV_DispatchThreadID) {
     int3 cell = PositionToCellCoords(PredictedPositions[index], SmoothingRadius);
     uint hash = HashCell(cell);
     uint key = GetKeyFromHash(hash, NumParticles);
-    SpatialIndices[id.x] = uint3(index, hash, key);
+    uint rank;
+    InterlockedAdd(SpatialOffsets[key], 1u, rank);
+    ParticleCells[index] = uint3(hash, key, rank);
+}
+
+// Counting sort, last step (after the prefix sum turned the counts into start indices): move every particle to its
+// sorted slot. C++ copies the Sorted* buffers back, so all per-particle state stays together and neighbours that
+// share a key are next to each other in memory.
+[numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
+void ReorderParticles (uint3 id : SV_DispatchThreadID) {
+    if (id.x >= NumParticles) return;
+
+    uint3 cellData = SrcParticleCells[id.x]; // (hash, key, rank)
+    uint dst = SrcSpatialOffsets[cellData.y] + cellData.z;
+    SortedPositions[dst] = SrcPositions[id.x];
+    SortedPredictedPositions[dst] = SrcPredictedPositions[id.x];
+    SortedVelocities[dst] = SrcVelocities[id.x];
+    SpatialIndices[dst] = uint3(dst, cellData.x, cellData.y);
 }
 
 [numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
@@ -161,13 +315,10 @@ void CalculateDensity (uint3 id : SV_DispatchThreadID) {
     for (int cellOffset = 0; cellOffset < 27; cellOffset++) {
         uint hash = HashCell(centreCoords + offsets3D[cellOffset]);
         uint key = GetKeyFromHash(hash, NumParticles);
-        uint currIndex = SpatialOffsets[key];
+        uint start, end;
+        GetKeyRange(key, start, end);
 
-        for (uint i = currIndex; i < NumParticles; i++) {
-            uint3 indexData = SpatialIndices[i];
-
-            if (indexData[2] != key) break;
-            uint particleIndex = indexData[0];
+        for (uint particleIndex = start; particleIndex < end; particleIndex++) {
             float3 offset = PredictedPositions[particleIndex] - pos;
             float sqrDistance = dot(offset, offset);
             if (sqrDistance <= sqrRadius) {
@@ -198,14 +349,11 @@ void CalculatePressureForce (uint3 id : SV_DispatchThreadID) {
     for (int cellOffset = 0; cellOffset < 27; cellOffset++) {
         uint hash = HashCell(centreCoords + offsets3D[cellOffset]);
         uint key = GetKeyFromHash(hash, NumParticles);
-        uint currIndex = SpatialOffsets[key];
+        uint start, end;
+        GetKeyRange(key, start, end);
 
-        for (uint i = currIndex; i < NumParticles; i++) {
-            uint3 indexData = SpatialIndices[i];
-
-            if (indexData[2] != key) break;
-            if (indexData[0] == id.x) continue;
-            uint particleIndex = indexData[0];
+        for (uint particleIndex = start; particleIndex < end; particleIndex++) {
+            if (particleIndex == id.x) continue;
             float3 offset = PredictedPositions[particleIndex] - pos;
             float sqrDistance = dot(offset, offset);
             if (sqrDistance <= sqrRadius) {
@@ -225,96 +373,229 @@ void CalculatePressureForce (uint3 id : SV_DispatchThreadID) {
     Velocities[id.x] += pressureAcceleration * DeltaTime;
 }
 
+// Fraction of a full neighbourhood (Poly6 kernel integrated over the half space behind a flat wall) that lies behind a
+// wall at Distance from the particle, for a kernel of radius Radius: 0.5 at the wall, 0 from Radius away (B-034 wall
+// friction). Mirrors WallKernelFraction in FluidSimulationSystem.cpp.
+float WallKernelFraction(float Distance, float Radius) {
+    float X = saturate(Distance / Radius);
+    float X2 = X * X;
+    // Antiderivative of (1 - x^2)^4, F(1) = 128/315.
+    float F = X * (1.0f + X2 * (-4.0f / 3.0f + X2 * (6.0f / 5.0f + X2 * (-4.0f / 7.0f + X2 * (1.0f / 9.0f)))));
+    return max(0.5f - (315.0f / 256.0f) * F, 0.0f);
+}
+
+// Surface of collider C as seen from Pos (local units, B-034): Distance from the surface (0 on or inside the shape) and the
+// outward unit Normal (inside: the normal of the face the particle leaves through, the same choice as ResolveCollider).
+// Normals transform with the inverse transpose of ShapeToLocal, as in ApplyColliderResponse.
+// Mirrors FFluidSimulationSystem::ColliderSurface.
+void ColliderSurface(FFluidColliderData C, float3 Pos, out float Distance, out float3 Normal) {
+    float3 Q = mul(float4(Pos, 1.0f), C.LocalToShape).xyz;
+    float3 DeltaShape = float3(0.0f, 0.0f, 0.0f);  // outside: from the closest surface point to Q
+    float3 NormalShape = float3(0.0f, 0.0f, 1.0f); // inside: outward normal
+    bool bInside;
+    if (C.Shape == 0u) {
+        // Box
+        float3 E = C.Extent;
+        bInside = all(abs(Q) <= E);
+        if (bInside) {
+            float3 Depth = (E - abs(Q)) * float3(
+                length(mul(float4(1, 0, 0, 0), C.ShapeToLocal).xyz),
+                length(mul(float4(0, 1, 0, 0), C.ShapeToLocal).xyz),
+                length(mul(float4(0, 0, 1, 0), C.ShapeToLocal).xyz));
+            float3 Axis = float3(1, 0, 0);
+            if (Depth.y < Depth.x && Depth.y <= Depth.z) Axis = float3(0, 1, 0);
+            else if (Depth.z < Depth.x && Depth.z < Depth.y) Axis = float3(0, 0, 1);
+            NormalShape = Axis * (dot(Q, Axis) < 0.0f ? -1.0f : 1.0f);
+        }
+        else {
+            DeltaShape = Q - clamp(Q, -E, E);
+        }
+    }
+    else {
+        // Sphere: unit sphere around the origin. Capsule: unit-radius capsule along Z, cylinder half height C.Extent.x.
+        float3 Closest = float3(0.0f, 0.0f, 0.0f);
+        if (C.Shape == 2u) Closest.z = clamp(Q.z, -C.Extent.x, C.Extent.x);
+        float3 Offset = Q - Closest;
+        float OffsetLength = length(Offset);
+        bInside = OffsetLength <= 1.0f;
+        if (bInside) NormalShape = OffsetLength > 1e-6f ? Offset / OffsetLength : float3(0.0f, 0.0f, 1.0f);
+        else DeltaShape = Offset * (1.0f - 1.0f / OffsetLength);
+    }
+    if (bInside) {
+        Distance = 0.0f;
+        Normal = normalize(mul(C.LocalToShape, float4(NormalShape, 0.0f)).xyz);
+    }
+    else {
+        Distance = length(mul(float4(DeltaShape, 0.0f), C.ShapeToLocal).xyz);
+        Normal = normalize(mul(C.LocalToShape, float4(DeltaShape, 0.0f)).xyz);
+    }
+}
+
+// How much a wall or collider surface with outward unit Normal grips (wall friction, B-034): only surfaces that carry the
+// liquid's weight. 1 for a floor, cos(tilt) for a tilted floor, 0 for vertical walls and ceilings, so a sticky liquid
+// sticks and piles up on the ground but never climbs, coats or hangs on walls. Without gravity every surface grips.
+// Mirrors WallGrip in FluidSimulationSystem.cpp.
+float WallGrip(float3 Normal) {
+    float GravityLength = length(Gravity);
+    return GravityLength > 1e-3f ? saturate(dot(Normal, -Gravity / GravityLength)) : 1.0f;
+}
+
+// One ghost wall (wall friction, B-034) at Distance along the outward unit Normal of the wall (pointing from the wall to
+// the particle). Only the layer within WALL_FRICTION_LAYER * SmoothingRadius of the wall feels it, with the weight of ghost
+// particles at rest density (divided by the layer fraction, so the total grip summed over the layer stays as for a full
+// kernel), times WallGrip. The ghost moves with the particle's normal velocity: only motion ALONG the wall is braked, never
+// towards or away from it. Mirrors the CPU AddBoundaryGhosts.
+void AddWallGhost(float Distance, float3 Normal, float3 Vel, inout float Weight, inout float3 Ghost) {
+    float Fraction = WallKernelFraction(Distance, WALL_FRICTION_LAYER * SmoothingRadius);
+    if (Fraction <= 0.0f) return;
+    float W = TargetDensity * WallFriction * Fraction / WALL_FRICTION_LAYER * WallGrip(Normal);
+    Weight += W;
+    Ghost += Normal * (dot(Normal, Vel) * W);
+}
+
+// Ghost walls of the 6 box walls and every collider at Pos (local units) for a particle moving with Vel.
+// Mirrors FFluidSimulationSystem::AddBoundaryGhosts.
+void AddBoundaryGhosts(float3 Pos, float3 Vel, inout float Weight, inout float3 Ghost) {
+    float3 ToMin = Pos - Bounds.MinBounds;
+    float3 ToMax = Bounds.MaxBounds - Pos;
+    AddWallGhost(ToMin.x, float3( 1.0f, 0.0f, 0.0f), Vel, Weight, Ghost);
+    AddWallGhost(ToMax.x, float3(-1.0f, 0.0f, 0.0f), Vel, Weight, Ghost);
+    AddWallGhost(ToMin.y, float3(0.0f,  1.0f, 0.0f), Vel, Weight, Ghost);
+    AddWallGhost(ToMax.y, float3(0.0f, -1.0f, 0.0f), Vel, Weight, Ghost);
+    AddWallGhost(ToMin.z, float3(0.0f, 0.0f,  1.0f), Vel, Weight, Ghost);
+    AddWallGhost(ToMax.z, float3(0.0f, 0.0f, -1.0f), Vel, Weight, Ghost);
+
+    for (uint c = 0; c < NumColliders; c++) {
+        float Distance;
+        float3 Normal;
+        ColliderSurface(Colliders[c], Pos, Distance, Normal);
+        AddWallGhost(Distance, Normal, Vel, Weight, Ghost);
+    }
+}
+
+// Velocity limited so a particle at Pred cannot move into a box wall or a collider further than it can travel this step
+// (inside a collider or beyond a wall: not at all). The part of a velocity beyond this is cancelled by the wall or collider
+// in UpdatePositions anyway; the implicit viscosity must not spread it to the neighbours (that made thick liquids climb
+// up the walls and corners, and squashed them flat on colliders).
+// Mirrors FFluidSimulationSystem::WallAdmissibleVelocity.
+float3 WallAdmissibleVelocity(float3 Pred, float3 Vel) {
+    float3 Lo = min(Bounds.MinBounds - Pred, 0.0f) / DeltaTime;
+    float3 Hi = max(Bounds.MaxBounds - Pred, 0.0f) / DeltaTime;
+    Vel = clamp(Vel, Lo, Hi);
+    for (uint c = 0; c < NumColliders; c++) {
+        float Distance;
+        float3 Normal;
+        ColliderSurface(Colliders[c], Pred, Distance, Normal);
+        float NormalSpeed = dot(Vel, Normal);
+        float MinNormalSpeed = -Distance / DeltaTime;
+        if (NormalSpeed < MinNormalSpeed) Vel += Normal * (MinNormalSpeed - NormalSpeed);
+    }
+    return Vel;
+}
+
+// One viscosity pass (B-034). Mirrors FFluidSimulationSystem::ApplyViscosity (see the comment there). With
+// W = sum of the Poly6 weights of the neighbours, S = sum W_ij v_j, mu = ViscosityStrength * dt, and the ghost walls
+// (weight Wg, weighted velocity G = the normal part of the particle's own velocity, see AddWallGhost):
+//  - explicit (ViscosityExplicit, e.g. water): v' = (v + mu (S - W v + G)) / (1 + mu Wg); with Wg = 0 exactly the pre-M5
+//    viscosity.
+//  - implicit: first the prepare pass (ViscosityPrepare): every velocity limited to what the walls and colliders allow
+//    (WallAdmissibleVelocity, written to ViscosityVelocitiesOut = the Start of the iterations) and the cut-off part kept in
+//    ViscosityExcess. Then the Jacobi iterations v' = (v + mu (S + G)) / (1 + mu (W + Wg)), with S and G from the previous
+//    iteration: a weighted average with positive weights, so it cannot overshoot or explode at any viscosity. Every
+//    iteration but the last writes wall-admissible velocities again; the last adds the excess back for the walls and
+//    colliders to bounce in UpdatePositions.
+//  - yield (last implicit iteration, YieldStrength > 0): the speed is reduced by up to YieldStrength * dt * Support and
+//    set to 0 below that (a soft threshold = the implicit step of a yield stress), so liquid at rest stays at rest until
+//    pushed harder than YieldStrength, and moving liquid stops in finite time. Support (0..1) = how firmly the particle is
+//    held up: (|pressure acceleration| + |wall push|) / |gravity|.
 [numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
-void CalculateViscosityForce (uint3 id : SV_DispatchThreadID) {
+void ViscosityIteration (uint3 id : SV_DispatchThreadID) {
     if (id.x >= NumParticles) return;
 
     float3 pos = PredictedPositions[id.x];
+    if (ViscosityPrepare != 0u) {
+        float3 raw = ViscosityVelocitiesStart[id.x];
+        float3 admissible = WallAdmissibleVelocity(pos, raw);
+        ViscosityVelocitiesOut[id.x] = admissible;
+        ViscosityExcess[id.x] = raw - admissible;
+        return;
+    }
+
     int3 centreCoords = PositionToCellCoords(pos, SmoothingRadius);
     float sqrRadius = SmoothingRadius * SmoothingRadius;
+    bool bImplicit = ViscosityExplicit == 0u;
 
-    float3 viscosityForce = float3(0.0f, 0.0f, 0.0f);
-    float3 velocity = Velocities[id.x];
+    float3 weightedVelocity = float3(0.0f, 0.0f, 0.0f);
+    float weightSum = 0.0f;
 
     for (int cellOffset = 0; cellOffset < 27; cellOffset++) {
         uint hash = HashCell(centreCoords + offsets3D[cellOffset]);
         uint key = GetKeyFromHash(hash, NumParticles);
-        uint currIndex = SpatialOffsets[key];
+        uint start, end;
+        GetKeyRange(key, start, end);
 
-        for (uint i = currIndex; i < NumParticles; i++) {
-            uint3 indexData = SpatialIndices[i];
-
-            if (indexData[2] != key) break;
-            if (indexData[0] == id.x) continue;
-            uint particleIndex = indexData[0];
+        for (uint particleIndex = start; particleIndex < end; particleIndex++) {
+            if (particleIndex == id.x) continue;
             float3 offset = PredictedPositions[particleIndex] - pos;
             float sqrDistance = dot(offset, offset);
             if (sqrDistance <= sqrRadius) {
-                float distance = sqrt(sqrDistance);
-                viscosityForce += (Velocities[particleIndex] - velocity) * SmoothingKernelViscosity(distance, SmoothingRadius); // assuming mass = 1.0f
+                float influence = SmoothingKernelViscosity(sqrt(sqrDistance), SmoothingRadius); // assuming mass = 1.0f
+                weightedVelocity += ViscosityVelocitiesIn[particleIndex] * influence; // implicit: already wall-admissible
+                weightSum += influence;
             }
         }
     }
-    Velocities[id.x] += viscosityForce * ViscosityStrength * DeltaTime;
+
+    float mu = ViscosityStrength * DeltaTime;
+    float3 v0 = ViscosityVelocitiesStart[id.x];
+
+    float ghostWeight = 0.0f;
+    float3 ghost = float3(0.0f, 0.0f, 0.0f);
+    if (WallFriction > 0.0f) {
+        AddBoundaryGhosts(pos, ViscosityVelocitiesIn[id.x], ghostWeight, ghost);
+    }
+
+    if (!bImplicit) {
+        // Same operation order as before M5's wall friction, so water (no ghosts) gives bit-identical results.
+        ViscosityVelocitiesOut[id.x] = (v0 + weightedVelocity * mu - v0 * (mu * weightSum) + ghost * mu) / (1.0f + mu * ghostWeight);
+        return;
+    }
+
+    float3 v = (v0 + (weightedVelocity + ghost) * mu) / (1.0f + mu * (weightSum + ghostWeight));
+    if (ViscosityLastPass == 0u) {
+        ViscosityVelocitiesOut[id.x] = WallAdmissibleVelocity(pos, v);
+        return;
+    }
+
+    float3 excess = ViscosityExcess[id.x]; // into a wall or collider, cancelled there in UpdatePositions
+    if (ViscosityApplyYield != 0u) {
+        // Pressure acceleration of this step: velocity after the pressure step minus the velocity the predicted
+        // position was made with (ExternalForces: Predicted = Position + Velocity * LOOK_AHEAD_TIME).
+        float3 velocityBeforePressure = (pos - Positions[id.x]) / LOOK_AHEAD_TIME;
+        float3 pressureAcceleration = (v0 + excess - velocityBeforePressure) / DeltaTime;
+        float support = saturate((length(pressureAcceleration) + length(excess) / DeltaTime) / max(length(Gravity), 1.0f));
+        float limit = YieldStrength * DeltaTime * support;
+        float speed = length(v);
+        v *= speed > limit ? 1.0f - limit / speed : 0.0f;
+    }
+
+    ViscosityVelocitiesOut[id.x] = v + excess;
 }
 
+// Integrate, clamp into the box, then resolve every collider in list order (same order and maths as the former
+// one-dispatch-per-collider passes; each particle is independent, so the result is the same).
 [numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
 void UpdatePositions (uint3 id : SV_DispatchThreadID) {
     if (id.x >= NumParticles) return;
 
-    Positions[id.x] += Velocities[id.x] * DeltaTime;
-    ResolveCollisions(id.x);
-}
+    float3 Vel = Velocities[id.x];
+    float3 Pos = Positions[id.x] + Vel * DeltaTime;
+    ResolveCollisions(id.x, Pos, Vel);
 
-[numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
-void ResolveBoxCollisions (uint3 id : SV_DispatchThreadID) {
-    if (id.x >= NumParticles) return;
+    for (uint c = 0; c < NumColliders; c++) {
+        ResolveCollider(Colliders[c], Pos, Vel);
+    }
 
-    float3 Q = mul(float4(Positions[id.x], 1.0f), OtherLocalTransformInverse).xyz;
-    float3 E = OtherLocalExtent;
-    if (any(abs(Q) > E)) return;
-
-    // Leave through the face with the smallest penetration, measured in local units.
-    float3 Depth = (E - abs(Q)) * float3(
-        length(mul(float4(1, 0, 0, 0), OtherLocalTransform).xyz),
-        length(mul(float4(0, 1, 0, 0), OtherLocalTransform).xyz),
-        length(mul(float4(0, 0, 1, 0), OtherLocalTransform).xyz));
-
-    float3 Axis = float3(1, 0, 0);
-    if (Depth.y < Depth.x && Depth.y <= Depth.z) Axis = float3(0, 1, 0);
-    else if (Depth.z < Depth.x && Depth.z < Depth.y) Axis = float3(0, 0, 1);
-
-    float QAxis = dot(Q, Axis);
-    float Sign = QAxis < 0.0f ? -1.0f : 1.0f;
-    float3 NormalShape = Axis * Sign;
-    float3 DeltaShape = NormalShape * (dot(E, Axis) - abs(QAxis));
-    ApplyColliderResponse(id.x, DeltaShape, NormalShape);
-}
-
-[numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
-void ResolveSphereCollisions (uint3 id : SV_DispatchThreadID) {
-    if (id.x >= NumParticles) return;
-
-    // Unit sphere around the shape-space origin.
-    float3 Q = mul(float4(Positions[id.x], 1.0f), OtherLocalTransformInverse).xyz;
-    float Distance = length(Q);
-    if (Distance > 1.0f) return;
-
-    float3 NormalShape = Distance > 1e-6f ? Q / Distance : float3(0.0f, 0.0f, 1.0f);
-    ApplyColliderResponse(id.x, NormalShape * (1.0f - Distance), NormalShape);
-}
-
-[numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
-void ResolveCapsuleCollisions (uint3 id : SV_DispatchThreadID) {
-    if (id.x >= NumParticles) return;
-
-    // Unit-radius capsule along shape-space Z, cylinder half height OtherLocalExtent.x.
-    float3 Q = mul(float4(Positions[id.x], 1.0f), OtherLocalTransformInverse).xyz;
-    float3 Closest = float3(0.0f, 0.0f, clamp(Q.z, -OtherLocalExtent.x, OtherLocalExtent.x));
-    float3 Offset = Q - Closest;
-    float Distance = length(Offset);
-    if (Distance > 1.0f) return;
-
-    float3 NormalShape = Distance > 1e-6f ? Offset / Distance : float3(0.0f, 0.0f, 1.0f);
-    ApplyColliderResponse(id.x, NormalShape * (1.0f - Distance), NormalShape);
+    Positions[id.x] = Pos;
+    Velocities[id.x] = Vel;
 }

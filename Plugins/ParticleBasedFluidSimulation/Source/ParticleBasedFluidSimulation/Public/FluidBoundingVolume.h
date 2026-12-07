@@ -6,7 +6,9 @@
 #include "Components/SceneComponent.h"
 #include "FluidSimulationSystem.h"
 #include "FluidGPUSettings.h"
+#include "FluidPreset.h"
 #include "Templates/UniquePtr.h"
+#include "Engine/TimerHandle.h"
 
 // Has to be last include in header
 #include "FluidBoundingVolume.generated.h"
@@ -19,12 +21,24 @@ enum class EAtlasVolumeState
 	SIMULATE = 3,
 };
 
-UCLASS(ClassGroup=(Custom), meta=(BlueprintSpawnableComponent, DisplayName="Atlas Bounding Volume"))
+/** What scaling the actor (or the volume component) does to the fluid (B-044). */
+UENUM(BlueprintType)
+enum class EFluidScaleMode : uint8
+{
+	/** Scaling the actor scales the whole fluid like a model: box, particles, splashes. The simulation itself is identical at any scale. */
+	ScaleEverything UMETA(DisplayName = "Scale Everything"),
+	/** Scaling the actor makes the box and the spawn box bigger in the world (per axis), while particle size, smoothing radius, particle count, gravity and look stay the same in world units: the same fluid gets more room. */
+	ExtendArea UMETA(DisplayName = "Extend Area"),
+};
+
+// Details panel layout (B-012): the "Atlas" category is shown first, with the sub-categories Preset, Simulation,
+// Spawning, Rendering, Debug in the order of their first property below.
+UCLASS(ClassGroup=(Custom), meta=(BlueprintSpawnableComponent, DisplayName="Atlas Bounding Volume"), PrioritizeCategories=("Atlas"))
 class PARTICLEBASEDFLUIDSIMULATION_API UFluidBoundingVolumeComponent  : public USceneComponent
 {
 	GENERATED_BODY()
-	
-public:	
+
+public:
 	// Sets default values for this actor's properties
 	UFluidBoundingVolumeComponent();
 	~UFluidBoundingVolumeComponent();
@@ -39,112 +53,195 @@ protected:
 	// Called every frame
 	virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
 
+	virtual void Serialize(FArchive& Ar) override;
+	// B-044: follows actor scale changes in Scale Mode = Extend Area (box size live, respawn after the change).
+	virtual void OnUpdateTransform(EUpdateTransformFlags UpdateTransformFlags, ETeleportType Teleport) override;
 	virtual void PostLoad() override;
 
 public:
-	// Must be a UPROPERTY (hidden, no edit flags): without it, Blueprint/level instances of this component keep
-	// the subobject attached to the Blueprint TEMPLATE component instead of the instance, so Bounds ignores the
-	// actor transform (location/rotation/scale) and the fluid does not scale with the actor.
-	UPROPERTY()
-	TObjectPtr<class UBoxComponent> Bounds;
+	// ---------------- Preset (B-033) ----------------
+
+	/** Built-in liquid. Picking one copies its values into Fluid Settings and Look; Custom keeps the current values. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Atlas/Preset", meta = (EditCondition = "PresetAsset == nullptr",
+		ToolTip = "Liquid of this volume. Picking Water, Honey or Lava copies its values into Fluid Settings and Look (also while playing). Custom keeps the current values. Editing a liquid value by hand switches to Custom. Greyed out while a Preset Asset is set (the asset wins). Gravity, Target Density and Smoothing Radius are never changed by a preset."))
+	EFluidPresetType Preset = EFluidPresetType::Water;
+
+	/** Optional preset asset (UFluidPreset). Overrides Preset while set. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Atlas/Preset", meta = (
+		ToolTip = "Optional Atlas Fluid Preset asset (your own liquid). While set it is used instead of Preset, and edits to the asset show up on this volume right away. Editing a liquid value on the volume by hand clears it (switches to Custom)."))
+	TObjectPtr<UFluidPreset> PresetAsset;
+
+	/** Copy the values of the current preset (Preset Asset if set, else Preset) into Fluid Settings and Look. */
+	UFUNCTION(CallInEditor, BlueprintCallable, Category = "Atlas/Preset", meta = (DisplayName = "Apply Preset",
+		ToolTip = "Copy the values of the current preset (Preset Asset if set, otherwise Preset) into Fluid Settings and Look again. Not needed normally: picking a preset applies it."))
+	void ApplyPreset();
+
+	/** Pick a built-in liquid at runtime (clears Preset Asset). Custom keeps the current values. */
+	UFUNCTION(BlueprintCallable, Category = "Atlas/Preset", meta = (ToolTip = "Switch to a built-in liquid (clears Preset Asset). Changes the running fluid right away. Custom keeps the current values."))
+	void SetPreset(EFluidPresetType NewPreset);
+
+	/** Use a preset asset at runtime. nullptr goes back to the built-in Preset. */
+	UFUNCTION(BlueprintCallable, Category = "Atlas/Preset", meta = (ToolTip = "Use an Atlas Fluid Preset asset. Changes the running fluid right away. None goes back to the built-in Preset."))
+	void SetPresetAsset(UFluidPreset* NewPresetAsset);
+
+	/** Re-apply the current preset if there is one (used when a preset asset is edited). No-op for Custom. */
+	void RefreshFromPreset();
+
+	// ---------------- Simulation ----------------
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Simulation", meta = (DisplayName = "Fluid Settings",
+		ToolTip = "SPH simulation settings, shared by the GPU fluid and the CPU debug spheres. All lengths are in unscaled local units of the volume (world units in Scale Mode = Extend Area). Edits apply to the running fluid right away."))
+	FFluidSimSettings Settings;
+
 	/** Half size of the simulation box in unscaled local units (applied to Bounds). Actor scale scales the fluid visually only. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Bounds", meta = (ToolTip = "Half size of the simulation box in unscaled local units. Scaling the actor scales the fluid visually without changing its behaviour."))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Simulation", meta = (ClampMin = "0.1", UIMin = "1", UIMax = "500",
+		ToolTip = "Half size of the simulation box in unscaled local units. Scale Mode = Scale Everything: scaling the actor scales the fluid visually without changing its behaviour (unless Scale Gravity With Volume is on). Scale Mode = Extend Area: the box in the world is Box Extents times the actor scale, the fluid keeps its size. Changing it respawns the fluid."))
 	FVector BoxExtents = FVector(32.0f);
 
-	UPROPERTY() // see Bounds
-	TObjectPtr<class UBoxComponent> SpawnParticlesBounds;
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Bounds", meta = (ToolTip = "Half size of the box the particles spawn in (same unscaled local units as BoxExtents). Particles are spread evenly over it."))
+	/** B-044: what scaling the actor does. Scale Everything (default) = scaled copy; Extend Area = bigger box, same fluid. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Simulation", meta = (DisplayName = "Scale Mode",
+		ToolTip = "What scaling the actor (or this component) does.\nScale Everything (default): the whole fluid is scaled like a model: box, particles, splashes. The simulation is identical at any scale.\nExtend Area: the box and the spawn box get bigger in the world (Box Extents and Spawn Box Extents/Offset times the scale, per axis), while particle size, Smoothing Radius, Num Particles, Gravity and the look stay the same in world units: the same fluid gets more room. Scale Gravity With Volume has no effect here (the simulation already runs in world units).\nChanging the mode, or the scale in Extend Area, respawns the fluid."))
+	EFluidScaleMode ScaleMode = EFluidScaleMode::ScaleEverything;
+
+	/** B-044: per-axis scale folded into the simulation box: the component's world scale in Extend Area, else (1,1,1). */
+	UFUNCTION(BlueprintPure, Category = "Atlas/Simulation", meta = (ToolTip = "Scale that is folded into the simulation box: the component's world scale (absolute, per axis) in Extend Area, otherwise 1. The simulation box is Box Extents times this."))
+	FVector GetSimulationScale() const;
+
+	/** Most fixed 1/60 s simulation steps per frame (GPU and CPU). Keeps the fluid at real-time speed when the frame rate drops below 60 fps. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Simulation", meta = (ClampMin = "1", ClampMax = "8", UIMin = "1", UIMax = "8",
+		ToolTip = "Most simulation steps (of 1/60 s each) per frame. The fluid moves at real-time speed down to 60 / MaxSubsteps fps (3 = 20 fps); below that it slows down instead of costing ever more GPU time. Each extra step costs about one more simulation's worth of GPU time in that frame. 1 = old behaviour (slow motion below 60 fps)."))
+	int32 MaxSubsteps = 3;
+
+	/** B-025: apply Gravity in world units instead of the volume's local units (off = the fluid behaves the same at any scale). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Simulation", meta = (DisplayName = "Scale Gravity With Volume", EditCondition = "ScaleMode == EFluidScaleMode::ScaleEverything",
+		ToolTip = "Off (default): the fluid behaves exactly the same at any actor scale, like a scaled copy (Gravity is in the volume's local units, so in the world it looks Scale times stronger). On: Gravity is in world units, so inside the volume it is divided by the actor scale: a volume scaled 4x falls and sloshes like a 4x bigger body of liquid (slower relative to its size, as in real life). Non-uniform scale divides each axis by its own scale. Only used with Scale Mode = Scale Everything (in Extend Area the simulation runs in world units already)."))
+	bool bScaleGravityWithVolume = false;
+
+	// ---------------- Spawning ----------------
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Spawning", meta = (ClampMin = "0.01", UIMin = "1", UIMax = "500",
+		ToolTip = "Half size of the box the particles spawn in (same unscaled local units as Box Extents; in Extend Area also multiplied by the actor scale). Particles are spread evenly over it. Changing it respawns the fluid."))
 	FVector SpawnBoxExtents = FVector(10.f);
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Bounds", meta = (ToolTip = "Offset of the spawn box from the centre of the volume, in unscaled local units."))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Spawning", meta = (
+		ToolTip = "Offset of the spawn box from the centre of the volume, in unscaled local units (scales with the actor in both Scale Modes). Changing it respawns the fluid."))
 	FVector SpawnBoxOffset = FVector::ZeroVector;
 
 	/** Number of particles along X of the spawn grid. Total particles = X * Y * Z, at most MaxGPUParticles. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Particles", meta = (DisplayName = "Num Particles X", ClampMin = "1", ClampMax = "262144", UIMin = "1", UIMax = "64",
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Spawning", meta = (DisplayName = "Num Particles X", ClampMin = "1", ClampMax = "262144", UIMin = "1", UIMax = "64",
 		ToolTip = "Particles along X of the spawn grid. Total = X * Y * Z and may not exceed Max Particles (the editor lowers the value you edit if it would). Changing it respawns the fluid."))
     int NumParticlesX = 5;
 	/** Number of particles along Y of the spawn grid. */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Particles", meta = (DisplayName = "Num Particles Y", ClampMin = "1", ClampMax = "262144", UIMin = "1", UIMax = "64",
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Spawning", meta = (DisplayName = "Num Particles Y", ClampMin = "1", ClampMax = "262144", UIMin = "1", UIMax = "64",
 		ToolTip = "Particles along Y of the spawn grid. Total = X * Y * Z and may not exceed Max Particles (the editor lowers the value you edit if it would). Changing it respawns the fluid."))
     int NumParticlesY = 5;
 	/** Number of particles along Z of the spawn grid. */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Particles", meta = (DisplayName = "Num Particles Z", ClampMin = "1", ClampMax = "262144", UIMin = "1", UIMax = "64",
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Spawning", meta = (DisplayName = "Num Particles Z", ClampMin = "1", ClampMax = "262144", UIMin = "1", UIMax = "64",
 		ToolTip = "Particles along Z of the spawn grid. Total = X * Y * Z and may not exceed Max Particles (the editor lowers the value you edit if it would). Changing it respawns the fluid."))
     int NumParticlesZ = 5;
 	/** Read-only: NumParticlesX * Y * Z. */
-	UPROPERTY(VisibleAnywhere, Transient, Category = "Atlas/Particles", meta = (DisplayName = "Total Particles", ToolTip = "Total number of particles (Num Particles X * Y * Z). Read only."))
+	UPROPERTY(VisibleAnywhere, Transient, Category = "Atlas/Spawning", meta = (DisplayName = "Total Particles", ToolTip = "Total number of particles (Num Particles X * Y * Z). Read only."))
 	int32 TotalParticles = 125;
 	/** Read-only: the GPU particle limit (MaxGPUParticles), shown so the limit is visible in the editor. */
-	UPROPERTY(VisibleAnywhere, Transient, Category = "Atlas/Particles", meta = (DisplayName = "Max Particles (GPU limit)", ToolTip = "Largest Total Particles the GPU simulation accepts. Volumes above it are not generated; a warning starting with 'Atlas:' appears in the Output Log and on screen."))
+	UPROPERTY(VisibleAnywhere, Transient, Category = "Atlas/Spawning", meta = (DisplayName = "Max Particles (GPU limit)", ToolTip = "Largest Total Particles the GPU simulation accepts. Volumes above it are not generated; a warning starting with 'Atlas:' appears in the Output Log and on screen."))
 	int32 MaxParticles = MaxGPUParticles;
-	/** Scale of the CPU debug sphere mesh (0.02 = radius 1 unscaled unit). Visual only; scales with the volume. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Debug", meta = (ClampMin = "0.0", EditCondition = "RunCPU", ToolTip = "Size of the CPU debug spheres (0.02 = radius 1 local unit). Visual only; the spheres scale with the volume. Only used when Show CPU Debug Spheres is on."))
-	float ParticleSize = 0.02f;
 
 	/** Maximum number of particles the GPU solver accepts (NumParticlesX * Y * Z). */
 	static constexpr int32 MaxGPUParticles = 262144;
-    UPROPERTY(EditAnywhere, Category = "Atlas/Rendering", meta = (ToolTip = "Light absorption per colour channel (R, G, B), per unit of fluid thickness. Higher values absorb that colour faster. The default absorbs red most and blue least, like real water: shallow water looks clear, deep water turns cyan to blue."))
-	FVector3f ExtinctionCoeff = FVector3f(0.9f, 0.32f, 0.14f);
-    UPROPERTY(EditAnywhere, Category = "Atlas/Rendering", meta = (ClampMin = "0.001", ToolTip = "Raymarch step size (local units) when searching for the fluid surface. Smaller finds thin splashes more reliably but is slower. Never smaller than half a density map texel (that is used instead)."))
-	float MarchStepSize = 0.25f;
-    UPROPERTY(EditAnywhere, Category = "Atlas/Rendering", meta = (ClampMin = "0.001", ToolTip = "Step size (local units) for the final light/absorption ray after the last refraction. Smaller is more accurate but slower. Never smaller than half a density map texel."))
-	float LightStepSize = 0.25f;
-    UPROPERTY(EditAnywhere, Category = "Atlas/Rendering", meta = (ClampMin = "0.001", ToolTip = "Step size (local units) used to measure fluid thickness along refracted/reflected rays. Smaller is more accurate but slower. Never smaller than half a density map texel."))
-	float DensityStepSize = 0.25f;
-    UPROPERTY(EditAnywhere, Category = "Atlas/Rendering", meta = (ClampMin = "0.0", ToolTip = "Scales the fluid density before absorption (ExtinctionCoeff) is applied. Higher values make the water look deeper and more coloured, lower values clearer."))
-	float DensityMultiplier = 3.f;
-    UPROPERTY(EditAnywhere, Category = "Atlas/Rendering", meta = (ClampMin = "1.0", ToolTip = "Index of refraction of the fluid (water is 1.33)."))
-	float indexOfRefraction = 1.33f;
-    UPROPERTY(EditAnywhere, Category = "Atlas/Rendering", meta = (ClampMin = "0", ClampMax = "16", ToolTip = "Maximum number of surface refractions/reflections followed per pixel. Higher is more realistic but slower."))
-	int32 NumRefraction = 4;
-    UPROPERTY(EditAnywhere, Category = "Atlas/Rendering", meta = (ClampMin = "16", ClampMax = "256", UIMin = "32", UIMax = "192", ToolTip = "Resolution (texels per axis) of the 3D density texture the water surface is raymarched through. Higher gives finer detail but costs GPU time and memory (cost grows with the cube of this value). 128 is a good default."))
-	int32 DensityMapResolution = 128;
-    UPROPERTY(EditAnywhere, Category = "Atlas/Rendering", meta = (ClampMin = "0.0", UIMax = "4.0", ToolTip = "How much the water surface is smoothed, in the same local units as the smoothing radius. 0 shows every particle as its own bump; higher values merge them into one smooth body of water (too high rounds off splashes)."))
-	float SurfaceSmoothing = 2.5f;
+
+	/** Respawn the particles and recreate the GPU buffers (release + generate). The fluid is generated automatically
+	 *  when the volume is placed / the level is loaded / Play starts, so this is only needed to reset the fluid. */
+	UFUNCTION(CallInEditor, BlueprintCallable, Category = "Atlas/Spawning", meta = (DisplayName = "Regenerate Fluid", ToolTip = "Respawn the particles and recreate the GPU buffers (start the fluid over). Not needed after edits: the fluid is generated automatically when the volume is placed, loaded or Play starts, and respawns when a spawn value changes."))
+    void GenerateParticleBuffers();
+
+	/** Release the GPU buffers of this volume (the fluid disappears until the next Regenerate, property change or Play). */
+    UFUNCTION(CallInEditor, BlueprintCallable, Category = "Atlas/Spawning", meta = (DisplayName = "Remove Fluid", ToolTip = "Release the GPU buffers of this volume. The fluid comes back on Regenerate Fluid, on the next spawn value change or when Play starts."))
+    void RemoveParticleBuffers();
+
+	// ---------------- Rendering ----------------
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Rendering", meta = (
+		ToolTip = "How the fluid looks: colour/absorption, refraction and surface smoothing. Part of the preset. Edits apply to the running fluid right away."))
+	FFluidLookSettings Look;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, AdvancedDisplay, Category = "Atlas/Rendering", meta = (DisplayName = "Render Quality",
+		ToolTip = "Raymarch quality versus GPU cost (density map resolution, refraction count, step sizes). Not part of the preset."))
+	FFluidRenderQualitySettings RenderQuality;
+
+	// ---------------- Debug ----------------
+
+	/** Debug only: also run the CPU reference solver and draw every particle as a sphere. The GPU fluid always runs. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Debug", meta = (DisplayName = "Show CPU Debug Spheres (slow)",
+		ToolTip = "Debug option. Runs the CPU reference simulation next to the GPU fluid and draws every particle as a sphere coloured by speed. Slow with many particles. Off by default; the raymarched GPU fluid does not need it."))
+	bool RunCPU = false;
+	/** Scale of the CPU debug sphere mesh (0.02 = radius 1 unscaled unit). Visual only; scales with the volume. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Debug", meta = (ClampMin = "0.0", UIMax = "0.2", EditCondition = "RunCPU", ToolTip = "Size of the CPU debug spheres (0.02 = radius 1 local unit). Visual only; the spheres scale with the volume. Only used when Show CPU Debug Spheres is on."))
+	float ParticleSize = 0.02f;
+	/** Colour scale of the CPU debug spheres: speed (local units/s) that is drawn fully red. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Debug", meta = (ClampMin = "0.001", UIMax = "200", EditCondition = "RunCPU", ToolTip = "Speed (local units per second) at which a CPU debug sphere is drawn red. Slower spheres go green, then blue. Only used when Show CPU Debug Spheres is on."))
+    float MaxSpeedGradient = 30.f;
+
+	// ---------------- Deprecated (B-012) ----------------
+	// Pre-M4 top-level render properties. UHT strips "_DEPRECATED" from the property name, so values saved under the
+	// old names load into these; PostLoad moves them into Look / RenderQuality (MigrateDeprecatedProperties) and resets
+	// them to the "not loaded" marker. Deprecated properties are never saved again. Do not use them in code.
+	UPROPERTY()
+	FVector3f ExtinctionCoeff_DEPRECATED = FVector3f(UnsetMarker);
+	UPROPERTY()
+	float MarchStepSize_DEPRECATED = UnsetMarker;
+	UPROPERTY()
+	float LightStepSize_DEPRECATED = UnsetMarker;
+	UPROPERTY()
+	float DensityStepSize_DEPRECATED = UnsetMarker;
+	UPROPERTY()
+	float DensityMultiplier_DEPRECATED = UnsetMarker;
+	UPROPERTY()
+	float indexOfRefraction_DEPRECATED = UnsetMarker;
+	UPROPERTY()
+	int32 NumRefraction_DEPRECATED = UnsetIntMarker;
+	UPROPERTY()
+	int32 DensityMapResolution_DEPRECATED = UnsetIntMarker;
+	UPROPERTY()
+	float SurfaceSmoothing_DEPRECATED = UnsetMarker;
 	// Deprecated (B-004): the density map now uses Settings.SmoothingRadius, the same radius as the simulation.
 	// Kept only so saved levels / Blueprints that still store "SmoothingRadius" load without warnings. Not used.
     UPROPERTY(meta = (DeprecatedProperty, DeprecationMessage = "Use Settings.SmoothingRadius. One smoothing radius now drives the CPU and GPU simulation and the density map."))
 	float SmoothingRadius_DEPRECATED = 3.0f;
 
-	/** Respawn the particles and recreate the GPU buffers (release + generate). The fluid is generated automatically
-	 *  when the volume is placed / the level is loaded / Play starts, so this is only needed to reset the fluid. */
-	UFUNCTION(CallInEditor, BlueprintCallable, Category = "Atlas/Particles", meta = (DisplayName = "Regenerate Fluid", ToolTip = "Respawn the particles and recreate the GPU buffers. Not needed normally: the fluid is generated automatically when the volume is placed, loaded or Play starts."))
-    void GenerateParticleBuffers();
-
-	/** Release the GPU buffers of this volume (the fluid disappears until the next Regenerate, property change or Play). */
-    UFUNCTION(CallInEditor, BlueprintCallable, Category = "Atlas/Particles", meta = (DisplayName = "Remove Fluid", ToolTip = "Release the GPU buffers of this volume. The fluid comes back on Regenerate Fluid, on the next property change or when Play starts."))
-    void RemoveParticleBuffers();
-
-	/** Colour scale of the CPU debug spheres: speed (local units/s) that is drawn fully red. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Debug", meta = (ClampMin = "0.001", EditCondition = "RunCPU", ToolTip = "Speed (local units per second) at which a CPU debug sphere is drawn red. Slower spheres go green, then blue. Only used when Show CPU Debug Spheres is on."))
-    float MaxSpeedGradient = 30.f;
-	/** Debug only: also run the CPU reference solver and draw every particle as a sphere. The GPU fluid always runs. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Debug", meta = (DisplayName = "Show CPU Debug Spheres (slow)",
-		ToolTip = "Debug option. Runs the CPU reference simulation next to the GPU fluid and draws every particle as a sphere coloured by speed. Slow with many particles. Off by default; the raymarched GPU fluid does not need it."))
-	bool RunCPU = false;
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Atlas/Fluid system", meta = (ToolTip = "SPH simulation settings, shared by the GPU fluid and the CPU debug spheres. All lengths are in unscaled local units of the volume."))
-	FFluidSimSettings Settings;
 	//UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Atlas/Fluid system")
 	TUniquePtr<FFluidSimulationSystem> Simulation;
 
 	TArray<FParticle> Particles;
 	TArray<FVector3f> InitialPositions;
 	EAtlasVolumeState State = EAtlasVolumeState::EMPTY;
+	// Bumped by ReleaseGPUBuffersNow. FFluidExtention drops GPU buffers made for an older generation.
+	uint32 GPUResourceGeneration = 0;
 
 public:
 	uint32 GetNumParticles();
 	/** Respawn the particles and (re)create the GPU buffers: synchronous release, then GENERATE for the render thread. */
 	void RegenerateFluid();
-	/** Unregister this volume's GPU buffer components now (game thread) and go back to EMPTY. */
+	/** Mark this volume's GPU buffers stale (FFluidExtention releases them on the render thread) and go back to EMPTY. */
 	void ReleaseGPUBuffersNow();
 	/** Min/max corner of the simulation box in the unscaled local space of Bounds (= -/+ unscaled box extent). */
 	TArray<FVector> GetVolumeBounds();
 	TArray<FOverlapResult> GetCollisionOverlaps() const;
 	/** Overlapping box/sphere/capsule colliders, transformed into the unscaled local simulation space. */
-	TArray<FFluidCollider> GetLocalColliders() const;
+	TArray<FFluidCollider> GetLocalColliders(int32* OutNumUnsupported = nullptr) const;
+	/** Active UExternalForceComponents of this world whose region overlaps the volume, in the unscaled local simulation space (B-006). */
+	TArray<FFluidForceGPU> GetLocalForces() const;
+	/** A world-space acceleration in the unscaled local simulation space: rotated, and divided by the scale when bScaleGravityWithVolume (same rule as GetLocalGravity). */
+	FVector WorldToLocalAcceleration(const FVector& WorldAcceleration) const;
+	/** Settings.Gravity in the unscaled local simulation space: rotated into the volume, and divided by the scale when bScaleGravityWithVolume (B-025). */
+	UFUNCTION(BlueprintPure, Category = "Atlas/Simulation", meta = (ToolTip = "Gravity the simulation actually uses, in the volume's unscaled local units: Fluid Settings > Gravity rotated into the volume, and divided by the actor scale when Scale Gravity With Volume is on."))
+	FVector GetLocalGravity() const;
 	// Game thread only. Snapshot of everything the GPU simulation and renderer need this frame
-	// (transform, unscaled extent, Settings, render settings). Implemented in FluidGPUSettings.cpp.
+	// (transform, unscaled extent, Settings, Look, RenderQuality). Implemented in FluidGPUSettings.cpp.
 	FFluidGPUSettings MakeGPUSettings() const;
 private:
+	// "Not loaded" markers of the deprecated properties (no real value can be this).
+	static constexpr float UnsetMarker = -1.0e30f;
+	static constexpr int32 UnsetIntMarker = MIN_int32;
+
 	void FixSubobjectAttachment();
 	/** True if 1 <= X*Y*Z <= MaxGPUParticles. With bReport, a warning goes to the Output Log, the screen and (editor) a notification. */
 	bool CheckParticleCount(bool bReport) const;
@@ -153,34 +250,66 @@ private:
 	void RequestGPUBuffers(bool bIgnorePlayingInEditor = false);
 	/** Respawn particles (and regenerate GPU buffers) if the spawn values changed since the last spawn. */
 	void SyncParticlesWithProperties();
-	bool HasRegisteredGPUBuffers() const;
+	/** B-012: move values loaded into the *_DEPRECATED properties into Look / RenderQuality. */
+	void MigrateDeprecatedProperties();
+	/**
+	 * B-033: the Settings and Look this volume gets from the current preset (PresetAsset if set, else Preset). Scene and
+	 * spacing values (Gravity, TargetDensity, SmoothingRadius) are kept; ViscosityStrength is rescaled to this volume's
+	 * TargetDensity. False for Custom without an asset.
+	 */
+	bool GetPresetResult(FFluidSimSettings& OutSettings, FFluidLookSettings& OutLook) const;
+	/** Copy the preset result into Settings/Look (no side effects). False if there is no preset (Custom). */
+	bool ApplyPresetValues();
+	/** True if Settings/Look equal the current preset's result (always true for Custom). */
+	bool MatchesPreset() const;
+	/** Push Settings to the CPU debug solver (the GPU path reads the component every frame) and update the glow light. */
+	void OnFluidValuesChanged();
+	/** B-036: create / update / remove the glow point light from Look.GlowLightStrength, EmissiveIntensity and EmissiveColor. */
+	void UpdateGlowLight();
+	void DestroyGlowLight();
 	void UpdateDebugSpheres();
 	void InitializeParticles();
 	void UpdateVolumeBounds();
+	/** B-044: Bounds / SpawnParticlesBounds absolute-scale flag and (scale-folded) extents up to date with ScaleMode and the scale. True if anything changed. */
+	bool ApplyScaleModeToBoxes();
+	/** B-044: relative transform of a box child in the unscaled space of this component, as the simulation sees it (handles absolute scale). */
+	FTransform GetSimRelativeTransform(const class USceneComponent* Child) const;
 	void UpdateMaterials();
 	void UpdateInstances();
 	FTransform GetInstanceWorldTransform(const FVector& LocalPosition) const;
 	FLinearColor VelocityToColor(const float& Speed);
-	void GetExternalForce();
-	void CollisionsCheck();
 
 	#if WITH_EDITOR
 	virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;
 	virtual void PostEditUndo() override;
-	// The editor world's fluid is released while Play In Editor runs (the render passes draw every volume's buffers in
-	// every view, so it would show up as a second, frozen copy in the PIE viewport).
+	// The editor world's fluid is released while Play In Editor runs (it is only drawn in editor views, but would keep
+	// using GPU memory and time while nobody sees it).
 	void OnBeginPIE(const bool bIsSimulating);
 	void OnEndPIE(const bool bIsSimulating);
 	FDelegateHandle BeginPIEHandle;
 	FDelegateHandle EndPIEHandle;
+	// B-044: editor-world respawn after an Extend Area scale change (debounced: the editor world does not tick this component).
+	FTimerHandle ScaleRespawnTimer;
 	#endif
 
 	UPROPERTY() // keep the mesh referenced for GC
 	TObjectPtr<UStaticMesh> DefaultSphereMesh;
+	// Must be a UPROPERTY (hidden, no edit flags): without it, Blueprint/level instances of this component keep
+	// the subobject attached to the Blueprint TEMPLATE component instead of the instance, so Bounds ignores the
+	// actor transform (location/rotation/scale) and the fluid does not scale with the actor.
+public:
+	UPROPERTY()
+	TObjectPtr<class UBoxComponent> Bounds;
+	UPROPERTY() // see Bounds
+	TObjectPtr<class UBoxComponent> SpawnParticlesBounds;
+private:
 	UPROPERTY() // see Bounds
 	TObjectPtr<class UInstancedStaticMeshComponent> ParticleMesh;
+	// B-036: point light that lets a glowing fluid (lava) light its surroundings. Created at runtime, never saved.
+	UPROPERTY(Transient)
+	TObjectPtr<class UPointLightComponent> GlowLight;
 
-	const float FixedTimeStep = 1.f/60.f;
+	// Seconds not yet simulated by the CPU reference solver (FluidAdvanceFixedStepClock).
 	float TotalTime = 0.0f;
 	bool IsInitialized = false;
 	/** Property values the current particles were spawned with (see SyncParticlesWithProperties). */
@@ -190,9 +319,11 @@ private:
 		FVector BoxExtents = FVector::ZeroVector;
 		FVector SpawnBoxExtents = FVector::ZeroVector;
 		FVector SpawnBoxOffset = FVector::ZeroVector;
+		FVector SimScale = FVector::OneVector; // B-044: GetSimulationScale()
 		bool operator==(const FSpawnParams& Other) const
 		{
-			return Counts == Other.Counts && BoxExtents == Other.BoxExtents && SpawnBoxExtents == Other.SpawnBoxExtents && SpawnBoxOffset == Other.SpawnBoxOffset;
+			return Counts == Other.Counts && BoxExtents == Other.BoxExtents && SpawnBoxExtents == Other.SpawnBoxExtents && SpawnBoxOffset == Other.SpawnBoxOffset
+				&& SimScale.Equals(Other.SimScale, 1.e-4);
 		}
 	};
 	FSpawnParams GetSpawnParams() const;

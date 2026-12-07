@@ -60,6 +60,33 @@ BEGIN_UNIFORM_BUFFER_STRUCT(FFluidEnvironment, )
 
 END_UNIFORM_BUFFER_STRUCT()
 
+// One collider as the shaders read it (struct FFluidColliderData in FluidMath.usf, 144 bytes). Built from
+// FFluidColliderGPU (FluidGPUSettings.h). Matrices are stored row by row and declared row_major in HLSL.
+struct FFluidColliderShaderData
+{
+    FMatrix44f ShapeToLocal = FMatrix44f::Identity;
+    FMatrix44f LocalToShape = FMatrix44f::Identity;
+    FVector3f Extent = FVector3f::ZeroVector;
+    uint32 Shape = 0; // EFluidColliderShape
+};
+static_assert(sizeof(FFluidColliderShaderData) == 144, "Must match FFluidColliderData in FluidMath.usf");
+
+// One external force as the shaders read it (struct FFluidForceData in FluidMath.usf, 112 bytes). Built from
+// FFluidForceGPU (FluidGPUSettings.h, B-006). The matrix is stored row by row and declared row_major in HLSL.
+struct FFluidForceShaderData
+{
+    FMatrix44f LocalToRegion = FMatrix44f::Identity;
+    FVector3f CentreLocal = FVector3f::ZeroVector;
+    uint32 Shape = 0; // EFluidForceShape
+    FVector3f AccelerationLocal = FVector3f::ZeroVector;
+    float Strength = 0.f;
+    float Falloff = 0.f;
+    float TargetSpeed = 0.f;
+    float Pad0 = 0.f;
+    float Pad1 = 0.f;
+};
+static_assert(sizeof(FFluidForceShaderData) == 112, "Must match FFluidForceData in FluidMath.usf");
+
 // -- .usf files --
 // FluidMath
 BEGIN_SHADER_PARAMETER_STRUCT(FFluidMathParams, )
@@ -72,7 +99,9 @@ BEGIN_SHADER_PARAMETER_STRUCT(FFluidMathParams, )
     SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float>, NearDensities)
     SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint3>, SpatialIndices) //uint3(index, hash, key)
     SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, SpatialOffsets)
-    
+    // Counting sort / reorder (B-029), transient per graph. See FParticleBuffers::BuildSpatialLookup.
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint3>, ParticleCells) //uint3(hash, key, rank)
+
     SHADER_PARAMETER(float, PressureAmplifier)
     SHADER_PARAMETER(float, TargetDensity)
     SHADER_PARAMETER(float, NearPressureMultiplier)
@@ -83,42 +112,116 @@ BEGIN_SHADER_PARAMETER_STRUCT(FFluidMathParams, )
     SHADER_PARAMETER(FVector3f, Gravity)
     SHADER_PARAMETER(uint32, NumParticles)
 
-    SHADER_PARAMETER(FMatrix44f, OtherLocalTransform)
-    SHADER_PARAMETER(FMatrix44f, OtherLocalTransformInverse)
-    SHADER_PARAMETER(FVector3f, OtherLocalExtent)
+    // All colliders of the volume, resolved in one pass (UpdatePositions). Never empty: a dummy element is bound
+    // when NumColliders is 0.
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FFluidColliderShaderData>, Colliders)
+    SHADER_PARAMETER(uint32, NumColliders)
     SHADER_PARAMETER(float, PenetrationStrength)
+
+    // External forces (B-006), applied in ExternalForces. Never empty: a dummy element is bound when NumForces is 0.
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FFluidForceShaderData>, Forces)
+    SHADER_PARAMETER(uint32, NumForces)
 
 END_SHADER_PARAMETER_STRUCT()
 
-BEGIN_SHADER_PARAMETER_STRUCT(FFluidGPUSortParams, )
+// FluidMath.usf ViscosityIteration (B-034): one explicit pass or one implicit Jacobi iteration of the viscosity.
+// Reads the velocities after the pressure step (ViscosityVelocitiesStart) and the previous iteration
+// (ViscosityVelocitiesIn), writes ViscosityVelocitiesOut (ping-pong, so neighbours never race).
+// PredictedPositions / SpatialOffsets / Positions are only read (UAVs because FluidMath.usf declares them RW).
+// Positions: only read by the yield (to tell supported from free-falling particles), in the last iteration.
+BEGIN_SHADER_PARAMETER_STRUCT(FFluidViscosityParams, )
+    SHADER_PARAMETER_STRUCT_REF(FFluidVolumeLocal, FluidBounds)
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float3>, Positions)
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float3>, PredictedPositions)
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, SpatialOffsets)
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float3>, ViscosityVelocitiesStart)
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float3>, ViscosityVelocitiesIn)
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float3>, ViscosityVelocitiesOut)
+    // Implicit path: velocity part that walls / colliders cancel. Written by the prepare pass, read by the last iteration.
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float3>, ViscosityExcess)
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FFluidColliderShaderData>, Colliders)
+    SHADER_PARAMETER(uint32, NumColliders)
+    SHADER_PARAMETER(float, SmoothingRadius)
+    SHADER_PARAMETER(float, ViscosityStrength)
+    SHADER_PARAMETER(float, TargetDensity)
+    SHADER_PARAMETER(float, WallFriction)
+    SHADER_PARAMETER(float, YieldStrength)
+    SHADER_PARAMETER(FVector3f, Gravity)        // local gravity: its length (yield support) and direction (wall grip)
+    SHADER_PARAMETER(float, DeltaTime)
+    SHADER_PARAMETER(uint32, NumParticles)
+    SHADER_PARAMETER(uint32, ViscosityExplicit) // 1 = explicit pass (FluidViscosityIterations == 0), 0 = implicit iteration
+    SHADER_PARAMETER(uint32, ViscosityApplyYield) // 1 in the last implicit iteration when YieldStrength > 0
+    SHADER_PARAMETER(uint32, ViscosityPrepare)  // 1 = implicit prepare pass: wall-admissible velocities + ViscosityExcess
+    SHADER_PARAMETER(uint32, ViscosityLastPass) // 1 in the last pass of the step (implicit: adds ViscosityExcess back)
+END_SHADER_PARAMETER_STRUCT()
 
-    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint3>, Entries) //uint3(index, hash, key)
-    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, Offsets)
+// FluidMath.usf ReorderParticles (B-029): particle i -> sorted slot. Inputs are SRVs: with them as UAVs the
+// pass would need 9 UAVs, SM5 allows 8.
+BEGIN_SHADER_PARAMETER_STRUCT(FFluidReorderParams, )
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float3>, SrcPositions)
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float3>, SrcPredictedPositions)
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float3>, SrcVelocities)
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint3>, SrcParticleCells) //uint3(hash, key, rank)
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, SrcSpatialOffsets) // start index per key
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float3>, SortedPositions)
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float3>, SortedPredictedPositions)
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float3>, SortedVelocities)
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint3>, SpatialIndices) //uint3(index, hash, key)
+    SHADER_PARAMETER(uint32, NumParticles)
+END_SHADER_PARAMETER_STRUCT()
 
-    SHADER_PARAMETER(int, numEntries)
-    SHADER_PARAMETER(int, groupWidth)
-    SHADER_PARAMETER(int, groupHeight)
-    SHADER_PARAMETER(int, stepIndex)
-
+// CountingSort.usf: exclusive prefix sum, in place, SCAN_BLOCK_SIZE elements per group.
+BEGIN_SHADER_PARAMETER_STRUCT(FFluidScanParams, )
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, ScanData)
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, ScanBlockSums)
+    SHADER_PARAMETER(uint32, ScanCount)
 END_SHADER_PARAMETER_STRUCT()
 
 // -- .usf files --
 
-// RenderPrep
+// RenderPrep.usf: density map texels per side of one RenderPrep brick (= one 8x8x8 thread group) and of one
+// fluid region brick (FluidMarch empty-space skipping). Must match RENDERPREP_BRICK / REGION_BRICK in the shaders.
+static constexpr uint32 AtlasRenderPrepBrickSize = 8;
+static constexpr uint32 AtlasRegionBrickSize = 4;
+
+// RenderPrep.usf "MarkBricks" (B-031): one thread per particle marks the RenderPrep bricks its kernel reaches, so
+// the density gather can skip empty bricks (most of the box above the water) with one read per thread group.
+BEGIN_SHADER_PARAMETER_STRUCT(FRenderBrickMarkParams, )
+    SHADER_PARAMETER_STRUCT_REF(FFluidVolumeLocal, FluidBounds)
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float3>, PredictedPositions)
+    SHADER_PARAMETER(uint32, NumParticles)
+    SHADER_PARAMETER(float, SmoothingRadius)
+    SHADER_PARAMETER(FUintVector3, DensityMapSize)
+    SHADER_PARAMETER(FUintVector3, BrickCount)
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, RWBrickOccupancy) // 1 = some particle reaches the brick
+END_SHADER_PARAMETER_STRUCT()
+
+// RenderPrep: gather the SPH density at every density map texel from the sorted particles (B-029 cell ranges).
 BEGIN_SHADER_PARAMETER_STRUCT(FRenderPrepParams, )
     SHADER_PARAMETER_STRUCT_REF(FFluidVolume, FluidVolume)
     SHADER_PARAMETER_STRUCT_REF(FFluidVolumeLocal, FluidBounds)
 
-    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float3>, Positions)
-    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float3>, PredictedPositions)
-    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint3>, SpatialIndices) //uint3(index, hash, key)
-    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, SpatialOffsets)
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float3>, PredictedPositions) // sorted by hash key
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, SpatialOffsets)       // start index per key
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, BrickOccupancy)       // from MarkBricks
     SHADER_PARAMETER(uint32, NumParticles)
     SHADER_PARAMETER(float, SmoothingRadius)
+    SHADER_PARAMETER(FUintVector3, BrickCount)
 
     SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<float>, DensityMap)
     SHADER_PARAMETER(FUintVector3, DensityMapSize)
 
+END_SHADER_PARAMETER_STRUCT()
+
+// RenderPrep.usf "BuildFluidRegion" (B-031): one thread per AtlasRegionBrickSize^3 texels of the final (blurred)
+// density map. Bricks that can hold fluid (max density incl. the trilinear border above the surface threshold) grow the
+// occupied region, 6 uints (see FluidMarch.usf LoadFluidRegion). FluidMarch clips every ray to that region, so the
+// empty part of the box (usually most of it) costs nothing. Cleared to 0 (= no fluid) first.
+BEGIN_SHADER_PARAMETER_STRUCT(FFluidRegionParams, )
+    SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture3D<float>, SourceDensity)
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, RWFluidRegion)
+    SHADER_PARAMETER(FUintVector3, DensityMapSize)
+    SHADER_PARAMETER(FUintVector3, RegionBrickCount)
 END_SHADER_PARAMETER_STRUCT()
 
 // RenderPrep.usf "Blur": one axis of a separable Gaussian blur of the density map (render only, smooths
@@ -141,34 +244,72 @@ BEGIN_SHADER_PARAMETER_STRUCT(FFluidMarchParams, )
     
     SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, Target)
     SHADER_PARAMETER_RDG_TEXTURE(Texture2D, SceneColor)
-    // Scene depth (device Z), so fluid behind opaque geometry is hidden
+    // Opaque scene depth (device Z), so fluid behind opaque geometry is hidden
     SHADER_PARAMETER_RDG_TEXTURE(Texture2D, InputSceneDepth)
-    
+    // B-032: opaque depth combined with the front surfaces of the fluid volumes drawn before this one (device Z).
+    // Same texture as InputSceneDepth for the first volume of a view.
+    SHADER_PARAMETER_RDG_TEXTURE(Texture2D, FluidDepthIn)
+    // FluidDepthIn plus this volume's front fluid surface. Only with the ATLAS_WRITE_FLUID_DEPTH permutation (more volumes follow).
+    SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float>, FluidDepthOut)
+    // Pixels this volume can cover (projected box, buffer coordinates, Max exclusive); the dispatch covers only these.
+    SHADER_PARAMETER(FIntPoint, DispatchMin)
+    SHADER_PARAMETER(FIntPoint, DispatchMax)
+
     SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture3D<float>, DensityMap)
     SHADER_PARAMETER(FUintVector3, DensityMapSize)
+    // B-031: bricks that hold fluid (RenderPrep.usf BuildFluidRegion). Rays are clipped to them.
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, FluidRegion)
+    SHADER_PARAMETER(FUintVector3, RegionBrickCount)
+
+    // B-036 material look (FFluidLookSettings via FFluidGPUSettings). ShadingModel: 0 Transparent, 1 Scattering, 2 Emissive.
+    SHADER_PARAMETER(uint32, ShadingModel)
+    SHADER_PARAMETER(float, Roughness)
+    SHADER_PARAMETER(FVector3f, ScatteringColor)
+    SHADER_PARAMETER(FVector3f, EmissiveColor)
+    SHADER_PARAMETER(float, EmissiveIntensity)
+    SHADER_PARAMETER(float, CrustAmount)
+    SHADER_PARAMETER(float, CrustScale)
+    SHADER_PARAMETER(FVector3f, CrustColor)
+    SHADER_PARAMETER(float, FlowSpeed)
+END_SHADER_PARAMETER_STRUCT()
+
+// FluidMarch.usf "CopyDepth" (B-032): opaque scene depth -> R32F fluid depth texture (view rect), the start of the
+// fluid depth chain when several volumes are visible.
+BEGIN_SHADER_PARAMETER_STRUCT(FFluidCopyDepthParams, )
+    SHADER_PARAMETER_RDG_TEXTURE(Texture2D, InputSceneDepth)
+    SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float>, FluidDepthOut)
+    SHADER_PARAMETER(FIntPoint, DispatchMin)
+    SHADER_PARAMETER(FIntPoint, DispatchMax)
 END_SHADER_PARAMETER_STRUCT()
 
 
 
 namespace RenderDispatch
 {
+    FRDGPassRef MarkDensityBricks(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FRenderBrickMarkParams& Params);
     FRDGPassRef GenerateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FRenderPrepParams Params);
     FRDGPassRef BlurDensityMap(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FDensityBlurParams Params);
-    FRDGPassRef Raymarch(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMarchParams Params);
+    FRDGPassRef BuildFluidRegion(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidRegionParams& Params);
+    // bWriteFluidDepth: write FluidDepthOut (another volume is drawn after this one).
+    FRDGPassRef Raymarch(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMarchParams Params, bool bWriteFluidDepth);
+    FRDGPassRef CopyDepth(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidCopyDepthParams& Params);
 }
 
 namespace FluidMathDispatch
 {
     FRDGPassRef ExternalForces(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params);
+    // Counting sort (B-029): count per key (SpatialOffsets must be cleared to 0 first) ...
     FRDGPassRef UpdateSpatialLookup(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params);
-    FRDGPassRef SortAndCalculateOffsets(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params);
+    // ... exclusive prefix sum of Count uint elements of Data, in place (counts -> start indices) ...
+    void ScanExclusive(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FRDGBufferRef Data, uint32 Count);
+    // ... move every particle to its sorted slot (into the Sorted* buffers).
+    FRDGPassRef ReorderParticles(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidReorderParams& Params);
     FRDGPassRef CalculateDensity(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params);
     FRDGPassRef CalculatePressureForce(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params);
-    FRDGPassRef CalculateViscosityForce(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params);
+    // One viscosity pass (B-034): explicit, or one implicit Jacobi iteration. See FluidViscosityIterations.
+    FRDGPassRef ViscosityIteration(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidViscosityParams& Params, uint32 Iteration, uint32 NumIterations);
+    // Integrate, box walls and every collider (one pass, B-029).
     FRDGPassRef UpdatePositions(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params);
-    FRDGPassRef ResolveBoxCollision(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params);
-    FRDGPassRef ResolveSphereCollision(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params);
-    FRDGPassRef ResolveCapsuleCollision(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params);
 }
 
 
@@ -244,13 +385,13 @@ namespace Shaders
     	}
     };
 
-    class FFluidMathCalculateViscosityForce : public FGlobalShader
+    class FFluidMathViscosityIteration : public FGlobalShader
     {
     public:
-    	DECLARE_GLOBAL_SHADER(FFluidMathCalculateViscosityForce);
-    	SHADER_USE_PARAMETER_STRUCT(FFluidMathCalculateViscosityForce, FGlobalShader);
+    	DECLARE_GLOBAL_SHADER(FFluidMathViscosityIteration);
+    	SHADER_USE_PARAMETER_STRUCT(FFluidMathViscosityIteration, FGlobalShader);
 
-    	using FParameters = FFluidMathParams;
+    	using FParameters = FFluidViscosityParams;
 
         // Basic shader initialization
         static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) {
@@ -286,48 +427,6 @@ namespace Shaders
     	}
     };
 
-    class FFluidMathSortSpatialLookup : public FGlobalShader
-    {
-    public:
-    	DECLARE_GLOBAL_SHADER(FFluidMathSortSpatialLookup);
-    	SHADER_USE_PARAMETER_STRUCT(FFluidMathSortSpatialLookup, FGlobalShader);
-
-    	using FParameters = FFluidGPUSortParams;
-
-        // Basic shader initialization
-        static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) {
-            return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
-        }
-
-    	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
-    	{
-    		OutEnvironment.SetDefine(TEXT("THREADS_X"), 32);
-    		OutEnvironment.SetDefine(TEXT("THREADS_Y"), 1);
-    		OutEnvironment.SetDefine(TEXT("THREADS_Z"), 1);
-    	}
-    };
-      
-    class FFluidMathCalculateOffsets : public FGlobalShader
-    {
-    public:
-    	DECLARE_GLOBAL_SHADER(FFluidMathCalculateOffsets);
-    	SHADER_USE_PARAMETER_STRUCT(FFluidMathCalculateOffsets, FGlobalShader);
-
-    	using FParameters = FFluidGPUSortParams;
-
-        // Basic shader initialization
-        static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) {
-            return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
-        }
-
-    	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
-    	{
-    		OutEnvironment.SetDefine(TEXT("THREADS_X"), 32);
-    		OutEnvironment.SetDefine(TEXT("THREADS_Y"), 1);
-    		OutEnvironment.SetDefine(TEXT("THREADS_Z"), 1);
-    	}
-    };
-
     class FFluidMathUpdatePositions : public FGlobalShader
     {
     public:
@@ -349,13 +448,13 @@ namespace Shaders
     	}
     };
 
-    class FFluidMathResolveBoxCollision : public FGlobalShader
+    class FFluidMathReorderParticles : public FGlobalShader
     {
     public:
-    	DECLARE_GLOBAL_SHADER(FFluidMathResolveBoxCollision);
-    	SHADER_USE_PARAMETER_STRUCT(FFluidMathResolveBoxCollision, FGlobalShader);
+    	DECLARE_GLOBAL_SHADER(FFluidMathReorderParticles);
+    	SHADER_USE_PARAMETER_STRUCT(FFluidMathReorderParticles, FGlobalShader);
 
-    	using FParameters = FFluidMathParams;
+    	using FParameters = FFluidReorderParams;
 
         // Basic shader initialization
         static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) {
@@ -370,46 +469,35 @@ namespace Shaders
     	}
     };
 
-    class FFluidMathResolveSphereCollision : public FGlobalShader
+    // CountingSort.usf (numthreads fixed in the shader: SCAN_THREADS = 512)
+    class FFluidScanBlocks : public FGlobalShader
     {
     public:
-    	DECLARE_GLOBAL_SHADER(FFluidMathResolveSphereCollision);
-    	SHADER_USE_PARAMETER_STRUCT(FFluidMathResolveSphereCollision, FGlobalShader);
+    	DECLARE_GLOBAL_SHADER(FFluidScanBlocks);
+    	SHADER_USE_PARAMETER_STRUCT(FFluidScanBlocks, FGlobalShader);
 
-    	using FParameters = FFluidMathParams;
+    	using FParameters = FFluidScanParams;
 
         // Basic shader initialization
         static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) {
             return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
         }
 
-    	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
-    	{
-    		OutEnvironment.SetDefine(TEXT("THREADS_X"), 32);
-    		OutEnvironment.SetDefine(TEXT("THREADS_Y"), 1);
-    		OutEnvironment.SetDefine(TEXT("THREADS_Z"), 1);
-    	}
     };
 
-    class FFluidMathResolveCapsuleCollision : public FGlobalShader
+    class FFluidScanAddBlockOffsets : public FGlobalShader
     {
     public:
-    	DECLARE_GLOBAL_SHADER(FFluidMathResolveCapsuleCollision);
-    	SHADER_USE_PARAMETER_STRUCT(FFluidMathResolveCapsuleCollision, FGlobalShader);
+    	DECLARE_GLOBAL_SHADER(FFluidScanAddBlockOffsets);
+    	SHADER_USE_PARAMETER_STRUCT(FFluidScanAddBlockOffsets, FGlobalShader);
 
-    	using FParameters = FFluidMathParams;
+    	using FParameters = FFluidScanParams;
 
         // Basic shader initialization
         static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) {
             return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
         }
 
-    	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
-    	{
-    		OutEnvironment.SetDefine(TEXT("THREADS_X"), 32);
-    		OutEnvironment.SetDefine(TEXT("THREADS_Y"), 1);
-    		OutEnvironment.SetDefine(TEXT("THREADS_Z"), 1);
-    	}
     };
 
     class FRenderPrepShader : public FGlobalShader
@@ -430,6 +518,8 @@ namespace Shaders
     		OutEnvironment.SetDefine(TEXT("THREADS_X"), 8);
     		OutEnvironment.SetDefine(TEXT("THREADS_Y"), 8);
     		OutEnvironment.SetDefine(TEXT("THREADS_Z"), 8);
+    		OutEnvironment.SetDefine(TEXT("RENDERPREP_BRICK"), AtlasRenderPrepBrickSize);
+    		OutEnvironment.SetDefine(TEXT("REGION_BRICK"), AtlasRegionBrickSize);
     	}
     };
 
@@ -450,6 +540,8 @@ namespace Shaders
     		OutEnvironment.SetDefine(TEXT("THREADS_X"), 8);
     		OutEnvironment.SetDefine(TEXT("THREADS_Y"), 8);
     		OutEnvironment.SetDefine(TEXT("THREADS_Z"), 8);
+    		OutEnvironment.SetDefine(TEXT("RENDERPREP_BRICK"), AtlasRenderPrepBrickSize);
+    		OutEnvironment.SetDefine(TEXT("REGION_BRICK"), AtlasRegionBrickSize);
     	}
     };
 
@@ -461,6 +553,10 @@ namespace Shaders
 
     	using FParameters = FFluidMarchParams;
 
+    	// B-032: also write the fluid depth chain (only when another volume is drawn after this one).
+    	class FWriteFluidDepth : SHADER_PERMUTATION_BOOL("ATLAS_WRITE_FLUID_DEPTH");
+    	using FPermutationDomain = TShaderPermutationDomain<FWriteFluidDepth>;
+
         // Basic shader initialization
         static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) {
             return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
@@ -471,6 +567,72 @@ namespace Shaders
     		OutEnvironment.SetDefine(TEXT("THREADS_X"), 8);
     		OutEnvironment.SetDefine(TEXT("THREADS_Y"), 8);
     		OutEnvironment.SetDefine(TEXT("THREADS_Z"), 1);
+    		OutEnvironment.SetDefine(TEXT("REGION_BRICK"), AtlasRegionBrickSize);
+    	}
+    };
+
+    class FFluidCopyDepthShader : public FGlobalShader
+    {
+    public:
+    	DECLARE_GLOBAL_SHADER(FFluidCopyDepthShader);
+    	SHADER_USE_PARAMETER_STRUCT(FFluidCopyDepthShader, FGlobalShader);
+
+    	using FParameters = FFluidCopyDepthParams;
+
+        static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) {
+            return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+        }
+
+    	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+    	{
+    		OutEnvironment.SetDefine(TEXT("THREADS_X"), 8);
+    		OutEnvironment.SetDefine(TEXT("THREADS_Y"), 8);
+    		OutEnvironment.SetDefine(TEXT("THREADS_Z"), 1);
+    		OutEnvironment.SetDefine(TEXT("REGION_BRICK"), AtlasRegionBrickSize);
+    	}
+    };
+
+    class FRenderBrickMarkShader : public FGlobalShader
+    {
+    public:
+    	DECLARE_GLOBAL_SHADER(FRenderBrickMarkShader);
+    	SHADER_USE_PARAMETER_STRUCT(FRenderBrickMarkShader, FGlobalShader);
+
+    	using FParameters = FRenderBrickMarkParams;
+
+        static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) {
+            return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+        }
+
+    	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+    	{
+    		OutEnvironment.SetDefine(TEXT("THREADS_X"), 64);
+    		OutEnvironment.SetDefine(TEXT("THREADS_Y"), 1);
+    		OutEnvironment.SetDefine(TEXT("THREADS_Z"), 1);
+    		OutEnvironment.SetDefine(TEXT("RENDERPREP_BRICK"), AtlasRenderPrepBrickSize);
+    		OutEnvironment.SetDefine(TEXT("REGION_BRICK"), AtlasRegionBrickSize);
+    	}
+    };
+
+    class FFluidRegionShader : public FGlobalShader
+    {
+    public:
+    	DECLARE_GLOBAL_SHADER(FFluidRegionShader);
+    	SHADER_USE_PARAMETER_STRUCT(FFluidRegionShader, FGlobalShader);
+
+    	using FParameters = FFluidRegionParams;
+
+        static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) {
+            return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+        }
+
+    	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+    	{
+    		OutEnvironment.SetDefine(TEXT("THREADS_X"), 4);
+    		OutEnvironment.SetDefine(TEXT("THREADS_Y"), 4);
+    		OutEnvironment.SetDefine(TEXT("THREADS_Z"), 4);
+    		OutEnvironment.SetDefine(TEXT("RENDERPREP_BRICK"), AtlasRenderPrepBrickSize);
+    		OutEnvironment.SetDefine(TEXT("REGION_BRICK"), AtlasRegionBrickSize);
     	}
     };
 

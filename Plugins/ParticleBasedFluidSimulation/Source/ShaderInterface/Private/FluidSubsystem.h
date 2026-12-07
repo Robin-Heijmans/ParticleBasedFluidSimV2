@@ -14,4 +14,5 @@ public:
 
 private:
 	TSharedPtr<class FFluidExtention, ESPMode::ThreadSafe> FluidExtention;
+	FDelegateHandle WorldCleanupHandle;
 };
