@@ -85,9 +85,9 @@ void UFluidBoundingVolumeComponent::OnUnregister()
 #endif
 
     // Only release when this component really goes away (actor deleted, Blueprint construction script rerun on
-    // a property edit). The GPU buffer component would otherwise outlive us and keep rendering stale fluid.
-    // A plain re-register (native property edit) keeps the running fluid; PostEditChangeProperty regenerates
-    // when a setting that needs new particles changed. World teardown unregisters the buffers by itself.
+    // a property edit). A plain re-register (native property edit) keeps the running fluid; PostEditChangeProperty
+    // regenerates when a setting that needs new particles changed. FFluidExtention also releases the buffers of
+    // unregistered / destroyed volumes and of worlds that are cleaned up, so this is only the fast path.
     const AActor* Owner = GetOwner();
     if (IsBeingDestroyed() || (Owner && Owner->IsActorBeingDestroyed()))
     {
@@ -106,11 +106,8 @@ void UFluidBoundingVolumeComponent::OnRegister()
 
     if (IsTemplate()) return;
 
-    // Buffers were unregistered behind our back (level streaming, world cleanup): start again.
-    if (State == EAtlasVolumeState::SIMULATE && !HasRegisteredGPUBuffers())
-    {
-        State = EAtlasVolumeState::EMPTY;
-    }
+    // (If the GPU buffers were dropped while we were unregistered, FFluidExtention recreates them for a volume
+    // that is still in SIMULATE.)
     // Blueprint actors register this component TWICE when they are constructed (editor property edit, World
     // Partition load, PIE of a World Partition map): first with the Blueprint defaults, then again after the
     // per-instance values were applied. Respawn whenever the values differ from the ones the particles were made
@@ -195,30 +192,12 @@ void UFluidBoundingVolumeComponent::SyncParticlesWithProperties()
 
 void UFluidBoundingVolumeComponent::ReleaseGPUBuffersNow()
 {
-    // The GPU buffer components (UParticleBuffers, ShaderInterface module) are created by FFluidExtention with this
-    // component as Outer and attached to it. This module cannot name that class, so find them by Outer.
-    // Unregistering releases their GPU resources on the render thread and stops them from rendering.
-    TArray<USceneComponent*> Children(GetAttachChildren());
-    for (USceneComponent* Child : Children)
-    {
-        if (!Child || Child->GetOuter() != this || Child->IsDefaultSubobject()) continue;
-        if (Child->IsRegistered())
-        {
-            Child->UnregisterComponent();
-        }
-        // No Modify: runtime-only objects must not mark the level dirty.
-        Child->DetachFromComponent(FDetachmentTransformRules(EDetachmentRule::KeepRelative, /*bInCallModify*/ false));
-    }
+    // The GPU buffers live on the render thread, owned by FFluidExtention (ShaderInterface module), keyed by this
+    // component. A new generation tells the extension that the buffers it holds for us are stale: it releases
+    // them (render thread, after their last use) on its next pass, before anything of this frame is rendered.
+    // Volumes that are destroyed, unregistered or whose world goes away are released by the extension as well.
+    ++GPUResourceGeneration;
     State = EAtlasVolumeState::EMPTY;
-}
-
-bool UFluidBoundingVolumeComponent::HasRegisteredGPUBuffers() const
-{
-    for (const USceneComponent* Child : GetAttachChildren())
-    {
-        if (Child && Child->GetOuter() == this && !Child->IsDefaultSubobject() && Child->IsRegistered()) return true;
-    }
-    return false;
 }
 
 void UFluidBoundingVolumeComponent::RequestGPUBuffers(bool bIgnorePlayingInEditor)
@@ -632,9 +611,10 @@ void UFluidBoundingVolumeComponent::CollisionsCheck() {
     Simulation->ResolveColliders(GetLocalColliders());
 }
 
-TArray<FFluidCollider> UFluidBoundingVolumeComponent::GetLocalColliders() const
+TArray<FFluidCollider> UFluidBoundingVolumeComponent::GetLocalColliders(int32* OutNumUnsupported) const
 {
     TArray<FFluidCollider> Colliders;
+    if (OutNumUnsupported) *OutNumUnsupported = 0;
     if (!Bounds || !GetWorld()) return Colliders;
 
     const FTransform& BoundsTransform = Bounds->GetComponentTransform();
@@ -675,7 +655,8 @@ TArray<FFluidCollider> UFluidBoundingVolumeComponent::GetLocalColliders() const
         }
         else
         {
-            // Complex shapes (static meshes) are not supported yet.
+            // Complex shapes (static meshes) are not supported yet (counted for Atlas.Debug).
+            if (OutNumUnsupported) ++*OutNumUnsupported;
             continue;
         }
 

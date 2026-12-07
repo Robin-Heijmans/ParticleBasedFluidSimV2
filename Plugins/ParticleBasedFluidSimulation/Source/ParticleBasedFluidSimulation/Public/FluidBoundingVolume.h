@@ -129,18 +129,20 @@ public:
 	TArray<FParticle> Particles;
 	TArray<FVector3f> InitialPositions;
 	EAtlasVolumeState State = EAtlasVolumeState::EMPTY;
+	// Bumped by ReleaseGPUBuffersNow. FFluidExtention drops GPU buffers made for an older generation.
+	uint32 GPUResourceGeneration = 0;
 
 public:
 	uint32 GetNumParticles();
 	/** Respawn the particles and (re)create the GPU buffers: synchronous release, then GENERATE for the render thread. */
 	void RegenerateFluid();
-	/** Unregister this volume's GPU buffer components now (game thread) and go back to EMPTY. */
+	/** Mark this volume's GPU buffers stale (FFluidExtention releases them on the render thread) and go back to EMPTY. */
 	void ReleaseGPUBuffersNow();
 	/** Min/max corner of the simulation box in the unscaled local space of Bounds (= -/+ unscaled box extent). */
 	TArray<FVector> GetVolumeBounds();
 	TArray<FOverlapResult> GetCollisionOverlaps() const;
 	/** Overlapping box/sphere/capsule colliders, transformed into the unscaled local simulation space. */
-	TArray<FFluidCollider> GetLocalColliders() const;
+	TArray<FFluidCollider> GetLocalColliders(int32* OutNumUnsupported = nullptr) const;
 	// Game thread only. Snapshot of everything the GPU simulation and renderer need this frame
 	// (transform, unscaled extent, Settings, render settings). Implemented in FluidGPUSettings.cpp.
 	FFluidGPUSettings MakeGPUSettings() const;
@@ -153,7 +155,6 @@ private:
 	void RequestGPUBuffers(bool bIgnorePlayingInEditor = false);
 	/** Respawn particles (and regenerate GPU buffers) if the spawn values changed since the last spawn. */
 	void SyncParticlesWithProperties();
-	bool HasRegisteredGPUBuffers() const;
 	void UpdateDebugSpheres();
 	void InitializeParticles();
 	void UpdateVolumeBounds();
@@ -167,8 +168,8 @@ private:
 	#if WITH_EDITOR
 	virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;
 	virtual void PostEditUndo() override;
-	// The editor world's fluid is released while Play In Editor runs (the render passes draw every volume's buffers in
-	// every view, so it would show up as a second, frozen copy in the PIE viewport).
+	// The editor world's fluid is released while Play In Editor runs (it is only drawn in editor views, but would keep
+	// using GPU memory and time while nobody sees it).
 	void OnBeginPIE(const bool bIsSimulating);
 	void OnEndPIE(const bool bIsSimulating);
 	FDelegateHandle BeginPIEHandle;

@@ -6,7 +6,7 @@
 // Game thread -> render thread contract (see BACKLOG.md, "Game thread -> render thread contract").
 //
 // Built on the game thread by UFluidBoundingVolumeComponent::MakeGPUSettings(), copied into
-// UParticleBuffers with ENQUEUE_RENDER_COMMAND every frame. Render-thread code reads only this copy,
+// the volume's FParticleBuffers (ShaderInterface) with ENQUEUE_RENDER_COMMAND every frame. Render-thread code reads only this copy,
 // never the UObject. Keep this struct plain: no UObject pointers, no references to game-thread data.
 //
 // Space: the simulation runs in the UNSCALED local space of the volume's Bounds box. Particles live in
@@ -82,4 +82,7 @@ struct FFluidGPUSettings
 	// --- Collisions (B-022) ---
 	// Colliders overlapping the volume this frame, in local simulation space (gathered on the game thread).
 	TArray<FFluidColliderGPU> Colliders;
+	// Overlapping components that are not box/sphere/capsule (e.g. static meshes): ignored by the fluid.
+	// Only reported on screen with Atlas.Debug 1.
+	int32 NumUnsupportedColliders = 0;
 };

@@ -1,229 +1,137 @@
 #include "ParticleLibrary.h"
 #include "Shaders.h"
 
-#include "PixelShaderUtils.h"
-#include "MeshPassProcessor.inl"
-#include "StaticMeshResources.h"
-#include "DynamicMeshBuilder.h"
-#include "RenderGraphResources.h"
-#include "GlobalShader.h"
-#include "UnifiedBuffer.h"
-#include "CanvasTypes.h"
-#include "MeshDrawShaderBindings.h"
-#include "RHIGPUReadback.h"
-#include "MeshPassUtils.h"
-#include "MaterialShader.h"
 #include "CoreMinimal.h"
-#include "Shader.h"
 #include "RHI.h"
 #include "GlobalShader.h"
 #include "RenderGraphUtils.h"
-#include "Components/BoxComponent.h"
-#include "Components/SphereComponent.h"
-#include "Components/CapsuleComponent.h"
-#include "Engine/OverlapResult.h"
-
-#include "FluidBoundingVolume.h"
-#include "Engine/TextureRenderTarget2D.h"
-
+#include "RenderGraphResources.h"
 #include "RenderTargetPool.h"
 #include "SceneRendering.h" // FViewInfo (Renderer/Private include path is set in the Build.cs)
-int buffer_count = 0;
 
-void UParticleBuffers::Initialize(UFluidBoundingVolumeComponent* Volume)
+bool FParticleBuffers::Initialize_RenderThread(FRHICommandListImmediate& RHICmdList, FParticleBuffersInitData&& InitData)
 {
-    ParentVolume = Volume;
-
-    // Copy everything the simulation buffers need on the game thread; the render command below must not read
-    // the simulation's particle array. Positions/velocities are in the unscaled local space of Bounds.
-    TArray<FVector3f> InitialPositions;
-    TArray<FVector3f> InitialVelocities;
-    if (Volume && Volume->Simulation)
-    {
-        const TArray<FParticle>& SimParticles = Volume->Simulation->GetParticles();
-        InitialPositions.Reserve(SimParticles.Num());
-        InitialVelocities.Reserve(SimParticles.Num());
-        for (const FParticle& Particle : SimParticles)
-        {
-            InitialPositions.Add(FVector3f(Particle.Position));
-            InitialVelocities.Add(FVector3f(Particle.Velocity));
-        }
-    }
-    if (InitialPositions.IsEmpty())
+    check(IsInRenderingThread());
+    if (InitData.Positions.IsEmpty())
     {
         UE_LOG(LogTemp, Warning, TEXT("Atlas: No particles to upload, GPU buffers not created"));
-        return;
+        return false;
     }
-    // Snapshot the settings on the game thread; the render command below only reads this copy.
-    FFluidGPUSettings InitialSettings = Volume->MakeGPUSettings();
+    const TArray<FVector3f>& InitialPositions = InitData.Positions;
+    TArray<FVector3f>& InitialVelocities = InitData.Velocities;
+    InitialVelocities.SetNumZeroed(InitialPositions.Num()); // same size as the positions in any case
 
-    ENQUEUE_RENDER_COMMAND(ParticleBufferInit)(
-    [this, InitialPositions = MoveTemp(InitialPositions), InitialVelocities = MoveTemp(InitialVelocities), InitialSettings = MoveTemp(InitialSettings)](FRHICommandListImmediate& RHICmdList) {
-        // Size from the uploaded particles (not NumParticlesX*Y*Z, which can change after the particles were made).
-        NumAllocatedParticles = InitialPositions.Num();
-        GPUSettings = InitialSettings;
+    OwnerScene = InitData.OwnerScene;
+    // Size from the uploaded particles (not NumParticlesX*Y*Z, which can change after the particles were made).
+    NumAllocatedParticles = InitialPositions.Num();
+    GPUSettings = MoveTemp(InitData.Settings);
+    GPUSettings.NumParticles = NumAllocatedParticles;
+    GPUSettings.DeltaTime = 0.f;
+    LookupSmoothingRadius = -1.f;
+
+    FRDGBuilder GraphBuilder(RHICmdList);
+
+    // Create External Particle Buffers | make them persistent :3
+    // (The density map is created on first use by GetOrCreateDensityMap.)
+    // Note: RDG names must be string literals (they are stored as pointers, not copied).
+    const FRDGBufferDesc Float3Desc  = FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector3f),    NumAllocatedParticles);
+    const FRDGBufferDesc FloatDesc   = FRDGBufferDesc::CreateStructuredDesc(sizeof(float),        NumAllocatedParticles);
+    const FRDGBufferDesc IndicesDesc = FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector3), NumAllocatedParticles);
+    const FRDGBufferDesc OffsetsDesc = FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32),       NumAllocatedParticles);
+
+    PositionsRef            = GraphBuilder.CreateBuffer(Float3Desc,  TEXT("Atlas Positions"));
+    PredictedPositionsRef   = GraphBuilder.CreateBuffer(Float3Desc,  TEXT("Atlas PredictedPositions"));
+    VelocitiesRef           = GraphBuilder.CreateBuffer(Float3Desc,  TEXT("Atlas Velocities"));
+    DensitiesRef            = GraphBuilder.CreateBuffer(FloatDesc,   TEXT("Atlas Densities"));
+    NearDensitiesRef        = GraphBuilder.CreateBuffer(FloatDesc,   TEXT("Atlas NearDensities"));
+    SpatialIndicesRef       = GraphBuilder.CreateBuffer(IndicesDesc, TEXT("Atlas SpatialIndices"));
+    SpatialOffsetsRef       = GraphBuilder.CreateBuffer(OffsetsDesc, TEXT("Atlas SpatialOffsets"));
+
+    Positions             = GraphBuilder.ConvertToExternalBuffer(PositionsRef);
+    PredictedPositions    = GraphBuilder.ConvertToExternalBuffer(PredictedPositionsRef);
+    Velocities            = GraphBuilder.ConvertToExternalBuffer(VelocitiesRef);
+    Densities             = GraphBuilder.ConvertToExternalBuffer(DensitiesRef);
+    NearDensities         = GraphBuilder.ConvertToExternalBuffer(NearDensitiesRef);
+    SpatialIndices        = GraphBuilder.ConvertToExternalBuffer(SpatialIndicesRef);
+    SpatialOffsets        = GraphBuilder.ConvertToExternalBuffer(SpatialOffsetsRef);
+
+    // Upload Initial Values (QueueBufferUpload copies the data by default)
+    TArray<float> _densities;
+    TArray<FUintVector3> _spatialindicies;
+    TArray<uint32> _spatialoffsets;
+    _densities.SetNumZeroed(NumAllocatedParticles);
+    _spatialindicies.Init(FUintVector3(uint32(-1)), NumAllocatedParticles);
+    _spatialoffsets.Init(uint32(-1), NumAllocatedParticles);
+
+    GraphBuilder.QueueBufferUpload(PositionsRef, InitialPositions.GetData(), InitialPositions.NumBytes());
+    GraphBuilder.QueueBufferUpload(PredictedPositionsRef, InitialPositions.GetData(), InitialPositions.NumBytes());
+    GraphBuilder.QueueBufferUpload(VelocitiesRef, InitialVelocities.GetData(), InitialVelocities.NumBytes());
+    GraphBuilder.QueueBufferUpload(DensitiesRef,_densities.GetData(), _densities.NumBytes());
+    GraphBuilder.QueueBufferUpload(NearDensitiesRef,_densities.GetData(), _densities.NumBytes());
+    GraphBuilder.QueueBufferUpload(SpatialIndicesRef,_spatialindicies.GetData(), _spatialindicies.NumBytes());
+    GraphBuilder.QueueBufferUpload(SpatialOffsetsRef,_spatialoffsets.GetData(), _spatialoffsets.NumBytes());
+
+    // Create UBs (from the settings snapshot, never from the UObject)
+    UpdateUniformBuffers(EUniformBufferUsage::UniformBuffer_MultiFrame);
+    UE_LOG(LogTemp, Log, TEXT("Atlas: Volume local extent %s, %u particles"), *GPUSettings.LocalExtent.ToString(), NumAllocatedParticles);
+
+    // Generate Spatial indices and offsets
+    bInitialized = true;
+    FGlobalShaderMap* GlobalShaderMap = GetGlobalShaderMap(GMaxRHIFeatureLevel);
+    DispatchFluidMath(GraphBuilder, GlobalShaderMap);
+    OnSimulationDispatched();
+
+    GraphBuilder.Execute();
+
+    // The *Ref members belonged to that graph.
+    RegisteredBuilder = nullptr;
+    RegisteredFrame = MAX_uint64;
+    return true;
+}
+
+void FParticleBuffers::Register(FRDGBuilder& GraphBuilder)
+{
+    if (!bInitialized) return;
+    if (RegisteredBuilder == &GraphBuilder && RegisteredFrame == GFrameCounterRenderThread) return;
+    RegisteredBuilder = &GraphBuilder;
+    RegisteredFrame = GFrameCounterRenderThread;
+
+    PositionsRef            = GraphBuilder.RegisterExternalBuffer(Positions, TEXT("Atlas Positions"));
+    PredictedPositionsRef   = GraphBuilder.RegisterExternalBuffer(PredictedPositions, TEXT("Atlas PredictedPositions"));
+    VelocitiesRef           = GraphBuilder.RegisterExternalBuffer(Velocities, TEXT("Atlas Velocities"));
+    DensitiesRef            = GraphBuilder.RegisterExternalBuffer(Densities, TEXT("Atlas Densities"));
+    NearDensitiesRef        = GraphBuilder.RegisterExternalBuffer(NearDensities, TEXT("Atlas NearDensities"));
+    SpatialIndicesRef       = GraphBuilder.RegisterExternalBuffer(SpatialIndices, TEXT("Atlas SpatialIndices"));
+    SpatialOffsetsRef       = GraphBuilder.RegisterExternalBuffer(SpatialOffsets, TEXT("Atlas SpatialOffsets"));
+
+    // This frame's uniform buffers, from the settings pushed by the game thread.
+    UpdateUniformBuffers(EUniformBufferUsage::UniformBuffer_SingleFrame);
+}
+
+void FParticleBuffers::SetGPUSettings(FFluidGPUSettings&& InSettings)
+{
+    check(IsInRenderingThread());
+    GPUSettings = MoveTemp(InSettings);
+    // Buffers are sized at allocation: never dispatch more particles than were allocated.
+    // Changing the particle count needs Remove + Generate.
+    if (NumAllocatedParticles > 0)
+    {
         GPUSettings.NumParticles = NumAllocatedParticles;
-        LookupSmoothingRadius = -1.f;
-
-        FRDGBuilder GraphBuilder(RHICmdList);
-
-        // Creating Density Map
-        FRHITextureCreateDesc DensityMapDesc = FRHITextureCreateDesc::Create3D(TEXT("Atlas DensityMap " + (++buffer_count)))
-            .SetExtent(DensityMapSize.X, DensityMapSize.Y)
-            .SetDepth(DensityMapSize.Z)
-            .SetFormat(EPixelFormat::PF_R8)
-            .SetFlags(ETextureCreateFlags::UAV | ETextureCreateFlags::ShaderResource)
-            .SetInitialState(ERHIAccess::SRVCompute);
-        FTextureRHIRef DensityMapRHI = RHICreateTexture(DensityMapDesc);
-        DensityMap = CreateRenderTarget(DensityMapRHI, TEXT("Atlas DensityMap " + (buffer_count)));
-
-        // Create External Particle Buffers | make them persistent :3
-        
-        FRDGBufferDesc PositionsDesc            = FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector3f),       NumAllocatedParticles);
-        FRDGBufferDesc PredictedPositionsDesc   = FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector3f),       NumAllocatedParticles);
-        FRDGBufferDesc VelocitiesDesc           = FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector3f),       NumAllocatedParticles);
-        FRDGBufferDesc DensitiesDesc            = FRDGBufferDesc::CreateStructuredDesc(sizeof(float),           NumAllocatedParticles);
-        FRDGBufferDesc SpatialIndicesDesc       = FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector3),    NumAllocatedParticles);
-        FRDGBufferDesc SpatialOffsetsDesc       = FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32),          NumAllocatedParticles);
-
-        FRDGBufferRef TmpPositionsRef            = GraphBuilder.CreateBuffer(PositionsDesc,             TEXT("Atlas Positions " + (buffer_count)));
-        FRDGBufferRef TmpPredictedPositionsRef   = GraphBuilder.CreateBuffer(PredictedPositionsDesc,    TEXT("Atlas PredictedPositions " + (buffer_count)));
-        FRDGBufferRef TmpVelocitiesRef           = GraphBuilder.CreateBuffer(VelocitiesDesc,            TEXT("Atlas Velocities " + (buffer_count)));
-        FRDGBufferRef TmpDensitiesRef            = GraphBuilder.CreateBuffer(DensitiesDesc,             TEXT("Atlas Densities " + (buffer_count)));
-        FRDGBufferRef TmpNearDensitiesRef        = GraphBuilder.CreateBuffer(DensitiesDesc,             TEXT("Atlas NearDensities " + (buffer_count)));
-        FRDGBufferRef TmpSpatialIndicesRef       = GraphBuilder.CreateBuffer(SpatialIndicesDesc,        TEXT("Atlas SpatialIndices " + (buffer_count)));
-        FRDGBufferRef TmpSpatialOffsetsRef       = GraphBuilder.CreateBuffer(SpatialOffsetsDesc,        TEXT("Atlas SpatialOffsets " + (buffer_count)));
-
-        Positions             = GraphBuilder.ConvertToExternalBuffer(TmpPositionsRef         );
-        PredictedPositions    = GraphBuilder.ConvertToExternalBuffer(TmpPredictedPositionsRef);
-        Velocities            = GraphBuilder.ConvertToExternalBuffer(TmpVelocitiesRef        );
-        Densities             = GraphBuilder.ConvertToExternalBuffer(TmpDensitiesRef         );
-        NearDensities         = GraphBuilder.ConvertToExternalBuffer(TmpNearDensitiesRef     );
-        SpatialIndices        = GraphBuilder.ConvertToExternalBuffer(TmpSpatialIndicesRef    );
-        SpatialOffsets        = GraphBuilder.ConvertToExternalBuffer(TmpSpatialOffsetsRef    );
-
-        PositionsRef            = GraphBuilder.RegisterExternalBuffer(Positions         ,   TEXT("Atlas Positions " + (buffer_count)));
-        PredictedPositionsRef   = GraphBuilder.RegisterExternalBuffer(PredictedPositions,   TEXT("Atlas PredictedPositions " + (buffer_count)));
-        VelocitiesRef           = GraphBuilder.RegisterExternalBuffer(Velocities        ,   TEXT("Atlas Velocities " + (buffer_count)));
-        DensitiesRef            = GraphBuilder.RegisterExternalBuffer(Densities         ,   TEXT("Atlas Densities " + (buffer_count)));
-        NearDensitiesRef        = GraphBuilder.RegisterExternalBuffer(NearDensities     ,   TEXT("Atlas NearDensities " + (buffer_count)));
-        SpatialIndicesRef       = GraphBuilder.RegisterExternalBuffer(SpatialIndices    ,   TEXT("Atlas SpatialIndices " + (buffer_count)));
-        SpatialOffsetsRef       = GraphBuilder.RegisterExternalBuffer(SpatialOffsets    ,   TEXT("Atlas SpatialOffsets " + (buffer_count)));
-        
-        // Upload Initial Values (QueueBufferUpload copies the data by default)
-        TArray<float> _densities;
-        TArray<FUintVector3> _spatialindicies;
-        TArray<uint32> _spatialoffsets;
-        _densities.SetNumZeroed(NumAllocatedParticles);
-        _spatialindicies.Init(FUintVector3(uint32(-1)), NumAllocatedParticles);
-        _spatialoffsets.Init(uint32(-1), NumAllocatedParticles);
-
-        GraphBuilder.QueueBufferUpload(PositionsRef, InitialPositions.GetData(), InitialPositions.NumBytes());
-        GraphBuilder.QueueBufferUpload(PredictedPositionsRef, InitialPositions.GetData(), InitialPositions.NumBytes());
-        GraphBuilder.QueueBufferUpload(VelocitiesRef, InitialVelocities.GetData(), InitialVelocities.NumBytes());
-        GraphBuilder.QueueBufferUpload(DensitiesRef,_densities.GetData(), _densities.NumBytes());
-        GraphBuilder.QueueBufferUpload(NearDensitiesRef,_densities.GetData(), _densities.NumBytes());
-        GraphBuilder.QueueBufferUpload(SpatialIndicesRef,_spatialindicies.GetData(), _spatialindicies.NumBytes());
-        GraphBuilder.QueueBufferUpload(SpatialOffsetsRef,_spatialoffsets.GetData(), _spatialoffsets.NumBytes());
-
-        // Create UBs (from the settings snapshot, never from the UObject)
-        UpdateUniformBuffers(EUniformBufferUsage::UniformBuffer_MultiFrame);
-        UE_LOG(LogTemp, Log, TEXT("Atlas: Volume local extent %s, %u particles"), *GPUSettings.LocalExtent.ToString(), NumAllocatedParticles);
-
-        // Generate Spatial indices and offsets
-        FGlobalShaderMap* GlobalShaderMap = GetGlobalShaderMap(GMaxRHIFeatureLevel);
-        DispatchFluidMath(GraphBuilder, GlobalShaderMap);
-
-        GraphBuilder.Execute();
-
-        bInitialized = true;
-    });
-
-}
-
-void UParticleBuffers::OnUnregister()
-{
-
-    ENQUEUE_RENDER_COMMAND(DeleteResource)([this](FRHICommandListImmediate& RHICmdList)
-    {
-        if(Positions.IsValid())
-        {
-            Positions.SafeRelease();
-            PredictedPositions.SafeRelease();
-            Velocities.SafeRelease();
-            Densities.SafeRelease();
-            NearDensities.SafeRelease();
-            SpatialIndices.SafeRelease();
-            SpatialOffsets.SafeRelease();
-        }
-        else
-        {
-            UE_LOG(LogTemp, Warning, TEXT("Atlas: Num Positions Refs in pipeline: %d. Buffers cannot be released"), Positions.GetRefCount());
-        }
-
-        if(DensityMap.IsValid())
-        {
-            DensityMap.SafeRelease();
-        }
-        else
-        {
-            UE_LOG(LogTemp, Warning, TEXT("Atlas: Num DensityMap Refs in pipeline: %d. Texture cannot be released"), DensityMap.GetRefCount());
-        }
-    });
-
-    ParentVolume = nullptr;
-    bInitialized = false;
-
-    Super::OnUnregister();
-}
-
-void UParticleBuffers::Register(FRDGBuilder& GraphBuilder)
-{   
-    if(bInitialized)
-    {
-        PositionsRef            = GraphBuilder.RegisterExternalBuffer(Positions, TEXT("Atlas Positions " + (buffer_count)));
-        PredictedPositionsRef   = GraphBuilder.RegisterExternalBuffer(PredictedPositions, TEXT("Atlas PredictedPositions " + (buffer_count)));
-        VelocitiesRef           = GraphBuilder.RegisterExternalBuffer(Velocities, TEXT("Atlas Velocities " + (buffer_count)));
-        DensitiesRef            = GraphBuilder.RegisterExternalBuffer(Densities, TEXT("Atlas Densities " + (buffer_count)));
-        NearDensitiesRef        = GraphBuilder.RegisterExternalBuffer(NearDensities, TEXT("Atlas NearDensities " + (buffer_count)));
-        SpatialIndicesRef       = GraphBuilder.RegisterExternalBuffer(SpatialIndices, TEXT("Atlas SpatialIndices " + (buffer_count)));
-        SpatialOffsetsRef       = GraphBuilder.RegisterExternalBuffer(SpatialOffsets, TEXT("Atlas SpatialOffsets " + (buffer_count)));
-
-        // This frame's uniform buffers, from the settings pushed by the game thread.
-        UpdateUniformBuffers(EUniformBufferUsage::UniformBuffer_SingleFrame);
     }
 }
-
-void UParticleBuffers::SetGPUSettings_GameThread(FFluidGPUSettings InSettings)
-{
-    check(IsInGameThread());
-
-    ENQUEUE_RENDER_COMMAND(AtlasUpdateGPUSettings)(
-    [this, NewSettings = MoveTemp(InSettings)](FRHICommandListImmediate& RHICmdList) mutable
-    {
-        GPUSettings = MoveTemp(NewSettings);
-        // Buffers are sized at allocation: never dispatch more particles than were allocated.
-        // Changing the particle count needs Remove + Generate.
-        if (NumAllocatedParticles > 0)
-        {
-            GPUSettings.NumParticles = NumAllocatedParticles;
-        }
-    });
-}
-
-bool UParticleBuffers::NeedsSimulationDispatch() const
+bool FParticleBuffers::NeedsSimulationDispatch() const
 {
     return GPUSettings.DeltaTime > 0.f || LookupSmoothingRadius != GPUSettings.SmoothingRadius;
 }
 
-void UParticleBuffers::OnSimulationDispatched()
+void FParticleBuffers::OnSimulationDispatched()
 {
     LookupSmoothingRadius = GPUSettings.SmoothingRadius;
     // One step per frame, even when several views render this frame. The next settings push sets it again.
     GPUSettings.DeltaTime = 0.f;
 }
 
-void UParticleBuffers::UpdateUniformBuffers(EUniformBufferUsage Usage)
+void FParticleBuffers::UpdateUniformBuffers(EUniformBufferUsage Usage)
 {
     const FVector3f LocalExtent = GPUSettings.LocalExtent;
 
@@ -254,7 +162,7 @@ void UParticleBuffers::UpdateUniformBuffers(EUniformBufferUsage Usage)
     UBFluidEnvironment = TUniformBufferRef<FFluidEnvironment>::CreateUniformBufferImmediate(FluidEnvironment, Usage);
 }
 
-void UParticleBuffers::DispatchFluidMath(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap)
+void FParticleBuffers::DispatchFluidMath(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap)
 {
     if(!bInitialized) return;
 
@@ -306,7 +214,7 @@ void UParticleBuffers::DispatchFluidMath(FRDGBuilder& GraphBuilder, FGlobalShade
     DispatchPOCollisionResolution(GraphBuilder, GlobalShaderMap, FluidMath);
 }
 
-void UParticleBuffers::DispatchPOCollisionResolution(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams& FluidMath) {
+void FParticleBuffers::DispatchPOCollisionResolution(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams& FluidMath) {
     // Colliders were gathered and transformed into the unscaled local simulation space on the game thread
     // (MakeGPUSettings -> GetLocalColliders, same data the CPU solver uses). No world/UObject access here.
     // FluidMath.PenetrationStrength is filled from the settings copy in DispatchFluidMath.
@@ -331,7 +239,7 @@ void UParticleBuffers::DispatchPOCollisionResolution(FRDGBuilder& GraphBuilder, 
     }
 }
 
-FRDGTextureRef UParticleBuffers::GetOrCreateDensityMap(FRDGBuilder& GraphBuilder)
+FRDGTextureRef FParticleBuffers::GetOrCreateDensityMap(FRDGBuilder& GraphBuilder)
 {
     const uint32 Resolution = FMath::Clamp<uint32>(GPUSettings.DensityMapResolution, 16, 256);
     if (!DensityMap.IsValid() || DensityMapResolution != Resolution)
@@ -349,11 +257,12 @@ FRDGTextureRef UParticleBuffers::GetOrCreateDensityMap(FRDGBuilder& GraphBuilder
     return GraphBuilder.RegisterExternalTexture(DensityMap);
 }
 
-void UParticleBuffers::DispatchFluidRender(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FRDGTexture* SceneColor, FRDGTexture* SceneDepth, const FSceneView& InView)
+void FParticleBuffers::DispatchFluidRender(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FRDGTexture* SceneColor, FRDGTexture* SceneDepth, const FSceneView& InView)
 {
     if(!bInitialized) return;
 
-    // Uniform buffers were built from GPUSettings in Register() this frame.
+    // Normally already done by the simulation step of this graph (no-op then); uniform buffers come from it.
+    Register(GraphBuilder);
 
     // Render Prep
     FRenderPrepParams RenderPrep;

@@ -49,7 +49,7 @@ FFluidGPUSettings UFluidBoundingVolumeComponent::MakeGPUSettings() const
 
 	// --- Collisions ---
 	// World overlap query + transform into local space happen here, on the game thread.
-	Out.Colliders = GetLocalColliders();
+	Out.Colliders = GetLocalColliders(&Out.NumUnsupportedColliders);
 
 	return Out;
 }

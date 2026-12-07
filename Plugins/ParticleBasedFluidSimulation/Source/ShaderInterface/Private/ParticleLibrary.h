@@ -7,34 +7,43 @@
 #include "RHI.h"
 #include "GlobalShader.h"
 #include "RenderGraphUtils.h"
-#include "Components/SceneComponent.h"
 
 #include "Shaders.h"
 #include "FluidGPUSettings.h"
-#include "ParticleLibrary.generated.h"
 
+class FSceneInterface;
 
-UCLASS()
-class SHADERINTERFACE_API UParticleBuffers : public USceneComponent
+// Everything the render thread needs to create the GPU buffers of one volume. Built on the game thread
+// (FFluidExtention::CreateRenderVolume) and moved into the render command: no UObject pointers.
+struct FParticleBuffersInitData
 {
-GENERATED_BODY()
+	TArray<FVector3f> Positions;   // unscaled local space of Bounds
+	TArray<FVector3f> Velocities;
+	FFluidGPUSettings Settings;
+	// Scene of the world that owns the volume. Only compared against FSceneView::Family->Scene, never dereferenced.
+	const FSceneInterface* OwnerScene = nullptr;
+};
+
+// GPU state of ONE fluid volume: persistent particle buffers, density map, settings copy.
+// Plain render-thread object (not a UObject): created, used and destroyed only on the render thread, inside
+// FFluidRenderRegistry (FluidExtention.h). The game thread talks to it only through ENQUEUE_RENDER_COMMAND.
+class FParticleBuffers
+{
 public:
-	UParticleBuffers() = default;
+	// Render thread: allocate the buffers, upload the initial particles and build the first spatial lookup.
+	// Returns false (nothing allocated) when there are no particles.
+	bool Initialize_RenderThread(FRHICommandListImmediate& RHICmdList, FParticleBuffersInitData&& InitData);
 
-	void Initialize(class UFluidBoundingVolumeComponent* Volume);
-	
-	// Call this at the beginning of the frame
+	// Render thread: register the persistent buffers with this graph and build this frame's uniform buffers.
+	// Safe to call several times per graph (later calls reuse the registration).
 	void Register(FRDGBuilder& GraphBuilder);
-
-	virtual void OnUnregister() override;
 
 	void DispatchFluidMath(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap);
 	void DispatchPOCollisionResolution(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams& FluidMath);
 	void DispatchFluidRender(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FRDGTexture* SceneColor, FRDGTexture* SceneDepth, const FSceneView& InView);
 
-	// Game thread: queue a copy of the volume's settings for the render thread (built by
-	// UFluidBoundingVolumeComponent::MakeGPUSettings). Called every frame by FFluidExtention.
-	void SetGPUSettings_GameThread(FFluidGPUSettings InSettings);
+	// Render thread: take the settings the game thread pushed this frame.
+	void SetGPUSettings(FFluidGPUSettings&& InSettings);
 
 	// Render thread: true when DispatchFluidMath has to run this frame (a simulation step is due, or the
 	// spatial lookup is missing / was built with a different smoothing radius and the density map needs it).
@@ -42,12 +51,10 @@ public:
 	// Render thread: call after DispatchFluidMath, so further views in the same frame don't step again.
 	void OnSimulationDispatched();
 
-	// Render-thread copy of the volume settings. Only read/written on the render thread.
-	FFluidGPUSettings GPUSettings;
-	bool bInitialized = false;
-	// Scene of the world that owns this volume (set on the game thread before Initialize). Only compared against
-	// FSceneView::Family->Scene on the render thread, never dereferenced.
-	const class FSceneInterface* OwnerScene = nullptr;
+	bool IsInitialized() const { return bInitialized; }
+	bool IsInScene(const FSceneInterface* Scene) const { return OwnerScene == nullptr || OwnerScene == Scene; }
+	const FFluidGPUSettings& GetGPUSettings() const { return GPUSettings; }
+
 private:
 	// Render thread: (re)create the density map when the requested resolution changed (or on first use).
 	FRDGTextureRef GetOrCreateDensityMap(FRDGBuilder& GraphBuilder);
@@ -55,11 +62,20 @@ private:
 	// Render thread: (re)create the uniform buffers from GPUSettings.
 	void UpdateUniformBuffers(EUniformBufferUsage Usage);
 
+	// Render-thread copy of the volume settings.
+	FFluidGPUSettings GPUSettings;
+	bool bInitialized = false;
+	const FSceneInterface* OwnerScene = nullptr;
+
 	// Particle count the buffers were allocated with. Settings pushed later cannot change it.
 	uint32 NumAllocatedParticles = 0;
 	// Smoothing radius the current spatial lookup was built with (< 0: no lookup yet).
 	float LookupSmoothingRadius = -1.f;
 
+	// Graph the *Ref members below belong to (Register). Builder address + render frame, because builders live
+	// on the stack and can reuse the same address in a later frame.
+	const FRDGBuilder* RegisteredBuilder = nullptr;
+	uint64 RegisteredFrame = MAX_uint64;
 
 	// Persistent through frames
 	TRefCountPtr<FRDGPooledBuffer> Positions;
@@ -69,8 +85,7 @@ private:
 	TRefCountPtr<FRDGPooledBuffer> NearDensities;
 	TRefCountPtr<FRDGPooledBuffer> SpatialIndices;
 	TRefCountPtr<FRDGPooledBuffer> SpatialOffsets;
-	
-	const FUintVector3 DensityMapSize = FUintVector3(128, 128, 128); // initial allocation only, see GetOrCreateDensityMap
+
 	TRefCountPtr<IPooledRenderTarget> DensityMap;
 	// Size the density map was (re)created with by GetOrCreateDensityMap (0 = not yet).
 	uint32 DensityMapResolution = 0;
@@ -80,7 +95,7 @@ private:
 	TUniformBufferRef<FFluidVolumeLocal> UBFluidBounds;
 	TUniformBufferRef<FFluidVolume> UBFluidVolume;
 
-	// These are local to a single frame
+	// These are local to a single graph (see RegisteredBuilder)
 	FRDGBufferRef PositionsRef = nullptr;
 	FRDGBufferRef PredictedPositionsRef = nullptr;
 	FRDGBufferRef VelocitiesRef = nullptr;
@@ -88,7 +103,4 @@ private:
 	FRDGBufferRef NearDensitiesRef = nullptr;
 	FRDGBufferRef SpatialIndicesRef = nullptr;
 	FRDGBufferRef SpatialOffsetsRef = nullptr;
-	
-	// Only used by the initial particle upload and collision queries (B-022 moves those to the game thread).
-	class UFluidBoundingVolumeComponent* ParentVolume = nullptr;
 };

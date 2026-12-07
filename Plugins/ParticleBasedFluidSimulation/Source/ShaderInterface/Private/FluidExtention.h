@@ -12,10 +12,21 @@
 #include "ParticleLibrary.h"
 #include "Shaders.h"
 
-class FFluidExtention : public FSceneViewExtensionBase 
+class UFluidBoundingVolumeComponent;
+
+// GPU state of every fluid volume, keyed by a volume id. RENDER THREAD ONLY: the game thread never touches
+// the map; it adds, updates and removes entries with ENQUEUE_RENDER_COMMAND (lambdas hold a shared ref, so
+// the registry outlives the extension while commands are in flight).
+struct FFluidRenderRegistry
+{
+	TMap<uint32, TUniquePtr<FParticleBuffers>> Volumes;
+};
+
+class FFluidExtention : public FSceneViewExtensionBase
 {
 public:
 	FFluidExtention(const FAutoRegister& AutoRegister);
+	virtual ~FFluidExtention() override;
 
 	virtual int32 GetPriority() const { return 1 << 16; };
 	virtual void SetupViewFamily(FSceneViewFamily& InViewFamily) override {};
@@ -23,25 +34,44 @@ public:
 
 	/* Setup before rendering happens in here. */
 	virtual void BeginRenderViewFamily(FSceneViewFamily& InViewFamily) override;
-	
+
 	/* All the rendering happens in here. */
 	virtual void PreRenderView_RenderThread(FRDGBuilder& GraphBuilder, FSceneView& InViewy) override;
 	virtual void PrePostProcessPass_RenderThread(FRDGBuilder& GraphBuilder, const FSceneView& InView, const FPostProcessingInputs& Inputs) override;
 
+	// Game thread: release the GPU buffers of every volume of this world (world cleanup: PIE end, level unload).
+	void OnWorldCleanup(UWorld* World, bool bSessionEnded, bool bCleanupResources);
+	// Game thread: release every volume (subsystem shutdown).
+	void ReleaseAll_GameThread();
+
 private:
-
-	void ReleaseBufferComponents(UFluidBoundingVolumeComponent* FluidComp);
-	void GenerateBufferComponents(UFluidBoundingVolumeComponent* FluidComp);
-	// Game thread: copy the volume's FFluidGPUSettings to its UParticleBuffers (render thread).
-	void PushGPUSettings(UFluidBoundingVolumeComponent* FluidComp, float StepDeltaTime);
-
-	// Game thread: fixed-step accumulator per world (editor world, PIE worlds, ...).
-	struct FSimClock
+	// Game-thread bookkeeping of one volume that has GPU buffers on the render thread.
+	struct FVolumeEntry
 	{
-		float TotalTime = 0.0f;
-		uint64 LastFrame = MAX_uint64;
+		uint32 Id = 0;                     // key into FFluidRenderRegistry::Volumes
+		uint32 Generation = 0;             // UFluidBoundingVolumeComponent::GPUResourceGeneration at creation
+		TObjectKey<UWorld> World;          // world the buffers were made for
+		int32 NumParticles = 0;            // particles uploaded at creation (Atlas.Debug only)
+		float Accumulator = 0.f;           // own fixed-step clock (seconds not yet simulated)
+		uint64 LastUpdateFrame = MAX_uint64; // GFrameCounter of the last clock advance / settings push
 	};
-	TMap<TObjectKey<UWorld>, FSimClock> SimClocks;
-    const float FixedTimeStep = 1.f / 60.f;
-	bool bIsReleasing = false;
+
+	// Game thread: drop entries whose volume is gone, unregistered, released, regenerated or moved worlds.
+	void SweepStaleVolumes();
+	// Game thread: create / release / update the GPU state of one volume of the world being rendered.
+	void UpdateVolume(UFluidBoundingVolumeComponent* FluidComp, UWorld* World);
+	FVolumeEntry* CreateRenderVolume(UFluidBoundingVolumeComponent* FluidComp, UWorld* World);
+	void RemoveRenderVolume(const TObjectKey<UFluidBoundingVolumeComponent>& Key);
+	// Game thread: advance the volume's fixed-step clock by this frame; returns the step to simulate (0 = none).
+	float AdvanceClock(FVolumeEntry& Entry, const UWorld* World) const;
+
+	// Game thread only.
+	TMap<TObjectKey<UFluidBoundingVolumeComponent>, FVolumeEntry> Volumes;
+	uint32 NextVolumeId = 1;
+	uint64 LastSweepFrame = MAX_uint64;
+
+	// Render thread only (see FFluidRenderRegistry).
+	TSharedRef<FFluidRenderRegistry, ESPMode::ThreadSafe> RenderRegistry;
+
+	const float FixedTimeStep = 1.f / 60.f;
 };
