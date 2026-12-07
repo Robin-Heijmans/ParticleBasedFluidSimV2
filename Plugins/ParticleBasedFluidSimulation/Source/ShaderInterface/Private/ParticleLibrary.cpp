@@ -92,7 +92,10 @@ bool FParticleBuffers::Initialize_RenderThread(FRHICommandListImmediate& RHICmdL
 void FParticleBuffers::Register(FRDGBuilder& GraphBuilder)
 {
     if (!bInitialized) return;
-    if (RegisteredBuilder == &GraphBuilder && RegisteredFrame == GFrameCounterRenderThread) return;
+    // Always register: RDG returns the same ref when a buffer is registered twice in one builder, so
+    // this is cheap. Caching on (builder address, frame) was unsafe: the editor renders extra view
+    // families in the same frame (e.g. on a viewport click), and a new FRDGBuilder can sit at the same
+    // stack address as the previous one, so stale refs from a finished graph were used -> crash.
     RegisteredBuilder = &GraphBuilder;
     RegisteredFrame = GFrameCounterRenderThread;
 
