@@ -16,30 +16,53 @@ bool UFluidPreset::GetBuiltIn(EFluidPresetType Type, FFluidSimSettings& OutSimul
 		return true;
 
 	case EFluidPresetType::Honey:
-		// FIRST GUESS, tuned in M5 (B-034) and M6 (B-036).
-		// Viscous: damping rate ~ ViscosityStrength * TargetDensity = 16 /s (water 4 /s). The explicit viscosity of the
-		// current solver becomes unstable around ViscosityStrength * TargetDensity * dt ~ 1 (300 at TargetDensity 0.2),
-		// so this stays at ~0.27 (also safe where the fluid is compressed to twice the rest density). M5 makes much
-		// higher viscosity stable; then honey can be far thicker.
-		OutSimulation.ViscosityStrength = 80.f;
-		OutSimulation.CollisionDampening = 0.15f; // barely bounces
+		// B-034 (M5): thick, slow and sticky. The viscosity is solved implicitly (FluidViscosityIterations), so it is stable at
+		// any value. Stiffness per step A = ViscosityStrength * TargetDensity * dt = 1200 * 0.2 / 60 (water 0.067), and
+		// WallFriction 1 makes it stick to the ground (floors and collider tops; walls do not grip, so it does not climb or
+		// coat them), so it piles up and creeps down a slope instead of sliding.
+		// No yield: honey always flows, just slowly.
+		OutSimulation.ViscosityStrength = 1200.f;
+		OutSimulation.WallFriction = 1.f;
+		OutSimulation.CollisionDampening = 0.1f; // barely bounces
 		// Amber: absorbs blue strongly, green moderately, red little. Honey IOR is about 1.49.
-		OutLook.ExtinctionCoeff = FVector3f(0.25f, 0.9f, 3.0f);
+		OutLook.ExtinctionCoeff = FVector3f(0.08f, 0.3f, 1.2f); // B-036: lower, so a thick body stays translucent amber
 		OutLook.DensityMultiplier = 3.f;
 		OutLook.IndexOfRefraction = 1.49f;
 		OutLook.SurfaceSmoothing = 3.0f; // smoother, blobby surface
+		// B-036 (M6): translucent amber body that glows when lit (in-scattering), a softer highlight than water.
+		OutLook.ShadingModel = EFluidShadingModel::Scattering;
+		OutLook.Roughness = 0.35f;
+		OutLook.ScatteringColor = FLinearColor(0.3f, 0.13f, 0.01f);
 		return true;
 
 	case EFluidPresetType::Lava:
-		// FIRST GUESS, tuned in M5 (B-034) and M6 (B-036: emissive glow, no refraction).
-		// More viscous than honey, but kept moderate for the current explicit solver (~0.4 of the stability limit).
-		OutSimulation.ViscosityStrength = 120.f;
+		// B-034: real lava is a Bingham material: it only flows where it is pushed harder than its yield stress, so it holds
+		// its shape, keeps a thick, steep front, stops on gentle slopes and glides as one rigid mass over a thin sheared base
+		// when the slope is steep. Viscosity 3000 (A = 10) is already past the point where the implicit viscosity gets any
+		// thicker (6000 did nothing extra); the yield does the rest: 35 local units/s^2 holds it on slopes below about
+		// 21 degrees (gravity 98.1 * sin(angle) < 35) and lets it slide on steeper ones. No wall friction: through the high
+		// viscosity even 0.01 glued the layer touching a wall or the floor (lava hung on walls, the back of a sliding mass
+		// stuck to the slope); the yield alone stops it on gentle slopes. No bounce.
+		OutSimulation.ViscosityStrength = 3000.f;
+		OutSimulation.YieldStrength = 35.f;
+		OutSimulation.WallFriction = 0.f;
 		OutSimulation.CollisionDampening = 0.05f; // no bounce
-		// Dark, nearly opaque, red-orange where thin. The glow comes with the emissive shading model in M6.
+		// B-036 (M6): opaque and glowing (Emissive shading: no refraction, ExtinctionCoeff / DensityMultiplier / IOR unused).
+		// Rough, matte, dark basalt crust broken by orange-yellow glowing cracks; thin streams stay molten. The point light
+		// lets it light its surroundings (also through Lumen GI).
 		OutLook.ExtinctionCoeff = FVector3f(1.2f, 3.0f, 5.0f);
 		OutLook.DensityMultiplier = 4.f;
 		OutLook.IndexOfRefraction = 1.6f;
 		OutLook.SurfaceSmoothing = 3.0f;
+		OutLook.ShadingModel = EFluidShadingModel::Emissive;
+		OutLook.Roughness = 0.8f;
+		OutLook.EmissiveColor = FLinearColor(1.f, 0.3f, 0.04f);
+		OutLook.EmissiveIntensity = 8.f;
+		OutLook.CrustAmount = 0.7f;
+		OutLook.CrustScale = 6.f;
+		OutLook.CrustColor = FLinearColor(0.035f, 0.03f, 0.028f);
+		OutLook.FlowSpeed = 1.f;
+		OutLook.GlowLightStrength = 1.5f;
 		return true;
 
 	case EFluidPresetType::Custom:

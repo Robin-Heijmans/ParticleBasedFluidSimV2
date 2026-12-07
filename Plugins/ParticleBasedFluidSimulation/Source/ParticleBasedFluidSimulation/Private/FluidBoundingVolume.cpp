@@ -6,6 +6,7 @@
 #include "Components/SphereComponent.h"
 #include "Components/CapsuleComponent.h"
 #include "Components/InstancedStaticMeshComponent.h"
+#include "Components/PointLightComponent.h"
 
 #include "PhysicsEngine/BodyInstance.h"
 
@@ -18,6 +19,7 @@
 #include "Engine/OverlapResult.h"
 #include "Engine/Engine.h"
 #include "Serialization/CustomVersion.h"
+#include "TimerManager.h"
 
 #if WITH_EDITOR
 #include "Editor.h"
@@ -50,6 +52,8 @@ UFluidBoundingVolumeComponent::UFluidBoundingVolumeComponent()
 {
  	// Set this actor to call Tick() every frame.  You can turn this off to improve performance if you don't need it.
 	PrimaryComponentTick.bCanEverTick = true;
+	// B-044: OnUpdateTransform follows actor scale changes (Scale Mode Extend Area), also in the editor world (no tick there).
+	bWantsOnUpdateTransform = true;
 
 
 	Bounds = CreateDefaultSubobject<UBoxComponent>(TEXT("Bounds"));
@@ -102,6 +106,10 @@ void UFluidBoundingVolumeComponent::OnUnregister()
     FEditorDelegates::EndPIE.Remove(EndPIEHandle);
     BeginPIEHandle.Reset();
     EndPIEHandle.Reset();
+    if (GEditor && ScaleRespawnTimer.IsValid())
+    {
+        GEditor->GetTimerManager()->ClearTimer(ScaleRespawnTimer);
+    }
 #endif
 
     // Only release when this component really goes away (actor deleted, Blueprint construction script rerun on
@@ -113,6 +121,8 @@ void UFluidBoundingVolumeComponent::OnUnregister()
     {
         ReleaseGPUBuffersNow();
     }
+    // B-036: the glow light is a transient helper; OnRegister makes a new one.
+    DestroyGlowLight();
     Super::OnUnregister();
 }
 
@@ -136,6 +146,7 @@ void UFluidBoundingVolumeComponent::OnRegister()
     // GPU fluid is the default: create the buffers right away, also in the level editor, so a freshly placed
     // volume shows raymarched fluid without pressing "Regenerate Fluid".
     RequestGPUBuffers();
+    UpdateGlowLight();
 
 #if WITH_EDITOR
     UWorld* World = GetWorld();
@@ -192,6 +203,7 @@ UFluidBoundingVolumeComponent::FSpawnParams UFluidBoundingVolumeComponent::GetSp
     Params.BoxExtents = BoxExtents;
     Params.SpawnBoxExtents = SpawnBoxExtents;
     Params.SpawnBoxOffset = SpawnBoxOffset;
+    Params.SimScale = GetSimulationScale();
     return Params;
 }
 
@@ -246,6 +258,62 @@ void UFluidBoundingVolumeComponent::OnFluidValuesChanged()
     // GPU: MakeGPUSettings reads Settings/Look every frame (a Surface Smoothing change rebuilds the density map).
     // CPU debug solver: copy the settings.
     if (Simulation) Simulation->ApplySettings(Settings);
+    // B-036: the glow light follows Look (Glow Light Intensity, Emissive Color).
+    UpdateGlowLight();
+}
+
+void UFluidBoundingVolumeComponent::UpdateGlowLight()
+{
+    UWorld* World = GetWorld();
+    const bool bGlows = Look.ShadingModel == EFluidShadingModel::Emissive && Look.GlowLightStrength > 0.f && Look.EmissiveIntensity > 0.f;
+    if (IsTemplate() || !IsRegistered() || !World || !Bounds || !bGlows)
+    {
+        DestroyGlowLight();
+        return;
+    }
+
+    if (!IsValid(GlowLight))
+    {
+        // Transient: never saved or duplicated (PIE makes its own in OnRegister), not listed in the details panel.
+        // Deliberately NOT owned by our actor (outer = the level): fluid volume actors are usually Hidden In Game, and an
+        // owned light would be hidden with them. It is attached to Bounds, so it still moves with the volume, and this
+        // component destroys it in OnUnregister.
+        UObject* Outer = GetComponentLevel() ? static_cast<UObject*>(GetComponentLevel()) : static_cast<UObject*>(World);
+        GlowLight = NewObject<UPointLightComponent>(Outer, NAME_None, RF_Transient | RF_TextExportTransient | RF_DuplicateTransient);
+        GlowLight->SetMobility(EComponentMobility::Movable);
+        GlowLight->SetupAttachment(Bounds);
+        GlowLight->SetIntensityUnits(ELightUnits::Candelas);
+        GlowLight->SetCastShadows(true);
+        GlowLight->RegisterComponentWithWorld(World);
+        UE_LOG(LogTemp, Log, TEXT("Atlas: %s: glow light created."), *GetPathName());
+    }
+
+    // In the lower half of the box (where the fluid settles), not on the floor (no hot spot under it). Bounds' space is
+    // the unscaled local space, so the offset scales with the actor.
+    const FVector Extent = Bounds->GetUnscaledBoxExtent();
+    GlowLight->SetRelativeLocation(FVector(0.0, 0.0, -0.5 * Extent.Z));
+    const FVector WorldExtent = Extent * Bounds->GetComponentScale().GetAbs();
+    GlowLight->SetAttenuationRadius(static_cast<float>(FMath::Max(WorldExtent.GetMax() * 4.0, 100.0)));
+    GlowLight->SetSourceRadius(static_cast<float>(WorldExtent.GetMin() * 0.5));
+    // Luminous intensity of a glowing patch ~ luminance (nits) * area (m^2). Strength 1 = the volume's floor covered with
+    // this glow, where crust and cooler lava average about a quarter of the hottest glow. Scales with the actor size, so a
+    // small test volume does not flood the scene with light and a big lava lake lights a whole valley.
+    constexpr double AverageGlowFraction = 0.25;
+    const double FloorAreaM2 = 4.0 * WorldExtent.X * WorldExtent.Y * 1e-4; // cm^2 -> m^2
+    GlowLight->SetIntensity(static_cast<float>(Look.GlowLightStrength * Look.EmissiveIntensity * AverageGlowFraction * FloorAreaM2));
+    FLinearColor Color = Look.EmissiveColor;
+    Color.A = 1.f;
+    const float MaxChannel = FMath::Max3(Color.R, Color.G, Color.B);
+    GlowLight->SetLightColor(MaxChannel > UE_KINDA_SMALL_NUMBER ? Color / MaxChannel : FLinearColor::White, /*bSRGB*/ false);
+}
+
+void UFluidBoundingVolumeComponent::DestroyGlowLight()
+{
+    if (IsValid(GlowLight))
+    {
+        GlowLight->DestroyComponent();
+    }
+    GlowLight = nullptr;
 }
 
 void UFluidBoundingVolumeComponent::ApplyPreset()
@@ -287,16 +355,121 @@ void UFluidBoundingVolumeComponent::RefreshFromPreset()
 
 FVector UFluidBoundingVolumeComponent::GetLocalGravity() const
 {
-    if (!Bounds) return Settings.Gravity;
+    return WorldToLocalAcceleration(Settings.Gravity);
+}
+
+FVector UFluidBoundingVolumeComponent::WorldToLocalAcceleration(const FVector& WorldAcceleration) const
+{
+    if (!Bounds) return WorldAcceleration;
     const FTransform& BoundsTransform = Bounds->GetComponentTransform();
     if (bScaleGravityWithVolume && BoundsTransform.GetScale3D().GetAbsMin() > UE_KINDA_SMALL_NUMBER)
     {
-        // B-025: Gravity is a world-space acceleration. Into the unscaled local space: un-rotate and divide by the
+        // B-025: a world-space acceleration. Into the unscaled local space: un-rotate and divide by the
         // scale per axis (exact for non-uniform scale).
-        return BoundsTransform.InverseTransformVector(Settings.Gravity);
+        return BoundsTransform.InverseTransformVector(WorldAcceleration);
     }
     // Default (space decision in BACKLOG.md): rotate into local space, do not scale the magnitude.
-    return BoundsTransform.GetRotation().UnrotateVector(Settings.Gravity);
+    return BoundsTransform.GetRotation().UnrotateVector(WorldAcceleration);
+}
+
+FVector UFluidBoundingVolumeComponent::GetSimulationScale() const
+{
+    if (ScaleMode != EFluidScaleMode::ExtendArea || IsTemplate())
+    {
+        return FVector::OneVector;
+    }
+    // Absolute per-axis world scale of this component (actor scale and any parent / own scale). Mirroring does not
+    // change the box size. Kept above zero so a zero scale cannot make an empty box.
+    return GetComponentTransform().GetScale3D().GetAbs().ComponentMax(FVector(1.e-3));
+}
+
+bool UFluidBoundingVolumeComponent::ApplyScaleModeToBoxes()
+{
+    if (!Bounds || !SpawnParticlesBounds) return false;
+    bool bChanged = false;
+
+    // B-044 Extend Area: both boxes ignore the parent's scale (absolute scale; their location still follows it), and
+    // the scale is folded into their extents instead. So the simulation space (= Bounds' space) stays unscaled in the
+    // world: particle size, smoothing radius, gravity, colliders, forces and the renderer all work in world units, and
+    // everything that reads Bounds (MakeGPUSettings, CPU solver, colliders, forces, glow light) needs no special case.
+    const bool bExtend = ScaleMode == EFluidScaleMode::ExtendArea;
+    for (UBoxComponent* Box : { Bounds.Get(), SpawnParticlesBounds.Get() })
+    {
+        if (Box->IsUsingAbsoluteScale() != bExtend)
+        {
+            Box->SetAbsolute(Box->IsUsingAbsoluteLocation(), Box->IsUsingAbsoluteRotation(), bExtend);
+            bChanged = true;
+        }
+    }
+
+    const FVector SimScale = GetSimulationScale();
+    const FVector SimExtent = BoxExtents * SimScale;
+    if (!Bounds->GetUnscaledBoxExtent().Equals(SimExtent, 1.e-3))
+    {
+        Bounds->SetBoxExtent(SimExtent, false);
+        bChanged = true;
+    }
+    // The offset is a relative location, so the parent's scale applies to it in both modes.
+    if (!SpawnParticlesBounds->GetRelativeLocation().Equals(SpawnBoxOffset, 1.e-3))
+    {
+        SpawnParticlesBounds->SetRelativeLocation(SpawnBoxOffset);
+        bChanged = true;
+    }
+    const FVector SpawnExtent = SpawnBoxExtents * SimScale;
+    if (!SpawnParticlesBounds->GetUnscaledBoxExtent().Equals(SpawnExtent, 1.e-3))
+    {
+        SpawnParticlesBounds->SetBoxExtent(SpawnExtent, false);
+        bChanged = true;
+    }
+    return bChanged;
+}
+
+FTransform UFluidBoundingVolumeComponent::GetSimRelativeTransform(const USceneComponent* Child) const
+{
+    FTransform Relative = Child->GetRelativeTransform();
+    if (Child->IsUsingAbsoluteScale() && !IsTemplate())
+    {
+        // Absolute scale: the child's scale is its relative scale, but its relative location is still scaled by this
+        // component's world scale. Express both in this component's unscaled space.
+        Relative.SetTranslation(Relative.GetTranslation() * GetComponentTransform().GetScale3D());
+    }
+    return Relative;
+}
+
+void UFluidBoundingVolumeComponent::OnUpdateTransform(EUpdateTransformFlags UpdateTransformFlags, ETeleportType Teleport)
+{
+    Super::OnUpdateTransform(UpdateTransformFlags, Teleport);
+
+    // B-044: only Extend Area depends on the scale. Moving/rotating changes nothing here (ApplyScaleModeToBoxes
+    // returns false), so this is cheap.
+    if (ScaleMode != EFluidScaleMode::ExtendArea || IsTemplate() || !IsRegistered()) return;
+    if (!ApplyScaleModeToBoxes()) return;
+
+    // The box follows the scale right away (GPU: LocalExtent is read every frame; CPU: the solver's walls).
+    if (Simulation)
+    {
+        FVector LocalMax = Bounds->GetUnscaledBoxExtent();
+        FVector LocalMin = -LocalMax;
+        Simulation->SetVolumeBounds(LocalMin, LocalMax);
+    }
+    UpdateGlowLight();
+
+    // Respawn like an edit of Box/Spawn Box Extents does (M4). Game / PIE: TickComponent respawns on its next tick.
+    // Editor world (no tick): shortly after the last scale change, so dragging the scale gizmo does not respawn on
+    // every mouse move.
+#if WITH_EDITOR
+    UWorld* World = GetWorld();
+    if (IsInitialized && GEditor && World && World->WorldType == EWorldType::Editor && !(SpawnedWith == GetSpawnParams()))
+    {
+        GEditor->GetTimerManager()->SetTimer(ScaleRespawnTimer, FTimerDelegate::CreateWeakLambda(this, [this]()
+        {
+            if (IsRegistered() && !IsTemplate())
+            {
+                SyncParticlesWithProperties();
+            }
+        }), 0.25f, false);
+    }
+#endif
 }
 
 void UFluidBoundingVolumeComponent::SyncParticlesWithProperties()
@@ -430,9 +603,10 @@ void UFluidBoundingVolumeComponent::InitializeParticles()
     // The grid is built in the spawn box's own space and mapped into the simulation space with matrices,
     // so it is exact for any relative transform/scale between the spawn box and Bounds.
     // Both boxes are attached to this component (FixSubobjectAttachment), so use their RELATIVE transforms:
-    // the result cannot depend on the actor transform/scale or on world transforms that are not updated yet.
-    const FMatrix SpawnToLocal = SpawnParticlesBounds->GetRelativeTransform().ToMatrixWithScale()
-        * Bounds->GetRelativeTransform().ToInverseMatrixWithScale();
+    // the result cannot depend on the actor transform or on world transforms that are not updated yet. In Scale Mode
+    // Extend Area (B-044) the boxes ignore the parent's scale, which GetSimRelativeTransform accounts for.
+    const FMatrix SpawnToLocal = GetSimRelativeTransform(SpawnParticlesBounds).ToMatrixWithScale()
+        * GetSimRelativeTransform(Bounds).ToInverseMatrixWithScale();
     const FVector SpawnExtent = SpawnParticlesBounds->GetUnscaledBoxExtent();
     const FIntVector Count(FMath::Max(NumParticlesX, 1), FMath::Max(NumParticlesY, 1), FMath::Max(NumParticlesZ, 1));
     const FVector Spacing = (SpawnExtent * 2.0) / FVector(Count.X, Count.Y, Count.Z);
@@ -468,8 +642,11 @@ void UFluidBoundingVolumeComponent::InitializeParticles()
         const double SpawnDensity = Particles.Num() / SpawnVolume;
         if (Settings.TargetDensity > 4.0 * SpawnDensity)
         {
-            UE_LOG(LogTemp, Warning, TEXT("Atlas: %s: Target Density %.3f is %.0fx the density of the spawned particles (%.3f per cubic unit). The fluid will be squeezed into a dense, clumpy layer. Lower Target Density (about %.2f) or spawn the particles closer together."),
-                *GetPathName(), Settings.TargetDensity, Settings.TargetDensity / SpawnDensity, SpawnDensity, SpawnDensity);
+            // B-044: in Extend Area the spawn box grows with the actor scale while the particle count stays, so say why.
+            const bool bExtended = ScaleMode == EFluidScaleMode::ExtendArea && !GetSimulationScale().Equals(FVector::OneVector, 1.e-3);
+            UE_LOG(LogTemp, Warning, TEXT("Atlas: %s: Target Density %.3f is %.0fx the density of the spawned particles (%.3f per cubic unit). The fluid will be squeezed into a dense, clumpy layer. Lower Target Density (about %.2f) or spawn the particles closer together.%s"),
+                *GetPathName(), Settings.TargetDensity, Settings.TargetDensity / SpawnDensity, SpawnDensity, SpawnDensity,
+                bExtended ? TEXT(" (Scale Mode is Extend Area: the spawn box grew with the actor scale; lower Spawn Box Extents or raise Num Particles to keep the spawn dense.)") : TEXT(""));
         }
     }
 
@@ -481,10 +658,13 @@ void UFluidBoundingVolumeComponent::InitializeParticles()
 void UFluidBoundingVolumeComponent::UpdateVolumeBounds() {
     if (!Simulation) Simulation = MakeUnique<FFluidSimulationSystem>();
 
-    // BoxExtents is the unscaled extent of the simulation box; the actor scale is applied on top visually.
-    Bounds->SetBoxExtent(BoxExtents, false);
-    SpawnParticlesBounds->SetRelativeLocation(SpawnBoxOffset);
-    SpawnParticlesBounds->SetBoxExtent(SpawnBoxExtents, false);
+    // Scale Everything: BoxExtents is the unscaled extent of the simulation box; the actor scale is applied on top
+    // visually. Extend Area (B-044): the scale is folded into the extents and removed from the boxes' transforms.
+    if (!IsTemplate())
+    {
+        ConditionalUpdateComponentToWorld(); // GetSimulationScale reads our world scale
+    }
+    ApplyScaleModeToBoxes();
 
     FVector LocalMax = Bounds->GetUnscaledBoxExtent();
     FVector LocalMin = -LocalMax;
@@ -508,6 +688,15 @@ void UFluidBoundingVolumeComponent::BeginPlay()
 void UFluidBoundingVolumeComponent::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
 {
     Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
+
+    // B-044: Scale Mode can be changed at runtime (Blueprint, details panel during PIE) without an edit event.
+    if (ApplyScaleModeToBoxes())
+    {
+        UpdateVolumeBounds();
+    }
+
+    // B-036: Look can be changed at runtime without an edit event (Blueprint writes to Look).
+    UpdateGlowLight();
 
     // B-013: spawn values changed at runtime (Blueprint, details panel during PIE on a native component) respawn the
     // fluid, like an edit in the editor does. No-op while they match the spawned particles.
@@ -535,11 +724,14 @@ void UFluidBoundingVolumeComponent::TickComponent(float DeltaTime, ELevelTick Ti
         // Same fixed-step clock as the GPU solver (FFluidExtention::AdvanceClock, B-030): up to MaxSubsteps
         // steps of FluidFixedTimeStep per frame, the remainder carried over, excess time dropped.
         const uint32 NumSteps = FluidAdvanceFixedStepClock(TotalTime, DeltaTime, static_cast<uint32>(FMath::Clamp(MaxSubsteps, 1, 8)));
-        // Colliders are gathered once per frame (world overlap query), like the GPU path.
+        // Colliders and external forces are gathered once per frame (world queries), like the GPU path.
         const TArray<FFluidCollider> Colliders = NumSteps > 0 ? GetLocalColliders() : TArray<FFluidCollider>();
+        if (NumSteps > 0)
+        {
+            Simulation->SetFrameInputs(Colliders, GetLocalForces());
+        }
         for (uint32 Step = 0; Step < NumSteps; Step++)
         {
-            GetExternalForce();
             Simulation->StepSimulation(FluidFixedTimeStep, LocalGravity);
             Simulation->ResolveColliders(Colliders);
         }
@@ -786,8 +978,12 @@ void UFluidBoundingVolumeComponent::PostEditChangeProperty(FPropertyChangedEvent
     if (EditedAxis ||
         MemberName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, BoxExtents) ||
         MemberName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, SpawnBoxExtents) ||
-        MemberName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, SpawnBoxOffset))
+        MemberName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, SpawnBoxOffset) ||
+        MemberName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, ScaleMode))
     {
+        // B-044: the box size/transform follows Scale Mode even when the particles need no respawn (scale 1).
+        UpdateVolumeBounds();
+        UpdateGlowLight();
         // Particle count/positions depend on these (no-op if OnRegister already respawned).
         SyncParticlesWithProperties();
     }
@@ -823,28 +1019,67 @@ TArray<FVector> UFluidBoundingVolumeComponent::GetVolumeBounds() {
     return bounds;
 }
 
-void UFluidBoundingVolumeComponent::GetExternalForce() {
+TArray<FFluidForceGPU> UFluidBoundingVolumeComponent::GetLocalForces() const
+{
+    TArray<FFluidForceGPU> Forces;
     UWorld* World = GetWorld();
-    if (!World || !Simulation) return;
+    if (!World || !Bounds) return Forces;
 
     const FTransform& BoundsTransform = Bounds->GetComponentTransform();
-    const double MaxScale = FMath::Max(BoundsTransform.GetScale3D().GetAbsMax(), UE_KINDA_SMALL_NUMBER);
+    if (BoundsTransform.GetScale3D().GetAbsMin() < UE_KINDA_SMALL_NUMBER) return Forces;
+    // World -> unscaled local simulation space (exact for non-uniform scale + rotation).
+    const FMatrix WorldToLocal = BoundsTransform.ToInverseMatrixWithScale();
+    const FVector LocalExtent = Bounds->GetUnscaledBoxExtent();
+    const FBox LocalBox(-LocalExtent, LocalExtent);
 
-    for (TObjectIterator<UExternalForceComponent> It; It; ++It)
+    for (const TWeakObjectPtr<UExternalForceComponent>& Ptr : UExternalForceComponent::GetRegisteredForces())
     {
-        UExternalForceComponent* ForceComp = *It;
-        if (!ForceComp || !ForceComp->GetWorld() || ForceComp->GetWorld() != World)
-            continue;
+        const UExternalForceComponent* ForceComp = Ptr.Get();
+        if (!ForceComp || ForceComp->GetWorld() != World || !ForceComp->IsActive() || ForceComp->ForceAmplifier == 0.f) continue;
 
-        // Force object lives in the world: bring its position and radius into the unscaled local space.
-        const FVector LocalPos = BoundsTransform.InverseTransformPosition(ForceComp->GetComponentLocation());
-        Simulation->ApplyExternalForce(LocalPos, ForceComp->ForceAmplifier, ForceComp->Radius / MaxScale);
+        const bool bRadial = ForceComp->Mode == EFluidForceMode::Radial;
+        // Region shape space (unit sphere / unit box) -> world: the component transform (incl. its scale) with the
+        // sphere radius or box extent folded in.
+        const FTransform& ForceTransform = ForceComp->GetComponentTransform();
+        const FVector RegionSize = bRadial ? FVector(ForceComp->Radius) : ForceComp->BoxExtent;
+        if (RegionSize.GetMin() <= UE_KINDA_SMALL_NUMBER || ForceTransform.GetScale3D().GetAbsMin() < UE_KINDA_SMALL_NUMBER) continue;
+        const FMatrix RegionToLocal = FScaleMatrix(RegionSize) * ForceTransform.ToMatrixWithScale() * WorldToLocal;
+
+        // Skip forces whose region does not reach the box (local AABB of the region's 8 corners).
+        const FBox RegionBox = FBox(FVector(-1.0), FVector(1.0)).TransformBy(RegionToLocal);
+        if (!RegionBox.Intersect(LocalBox)) continue;
+
+        if (Forces.Num() >= FluidMaxForcesPerVolume)
+        {
+            UE_LOG(LogTemp, Warning, TEXT("Atlas: %s: more than %d external forces overlap the volume, the rest are ignored."), *GetPathName(), FluidMaxForcesPerVolume);
+            break;
+        }
+
+        FFluidForceGPU& Force = Forces.AddDefaulted_GetRef();
+        Force.Shape = bRadial ? EFluidForceShape::Radial : EFluidForceShape::Directional;
+        Force.LocalToRegion = FMatrix44f(RegionToLocal.Inverse());
+        Force.CentreLocal = FVector3f(RegionToLocal.GetOrigin());
+        Force.Falloff = FMath::Clamp(ForceComp->Falloff, 0.f, 1.f);
+        Force.TargetSpeed = FMath::Max(ForceComp->TargetSpeed, 0.f);
+        if (bRadial)
+        {
+            // Direction comes from the particle's offset (local space). Magnitude like gravity: unscaled, unless
+            // bScaleGravityWithVolume (then divided by the volume's mean scale).
+            float Strength = ForceComp->ForceAmplifier;
+            if (bScaleGravityWithVolume)
+            {
+                const FVector Scale = BoundsTransform.GetScale3D().GetAbs();
+                Strength /= FMath::Max(FMath::Pow(Scale.X * Scale.Y * Scale.Z, 1.0 / 3.0), UE_KINDA_SMALL_NUMBER);
+            }
+            Force.Strength = Strength;
+        }
+        else
+        {
+            // Push along the component's forward (X) axis, as a world acceleration into local space (like gravity).
+            Force.AccelerationLocal = FVector3f(WorldToLocalAcceleration(ForceTransform.GetUnitAxis(EAxis::X) * ForceComp->ForceAmplifier));
+        }
     }
-}
-
-void UFluidBoundingVolumeComponent::CollisionsCheck() {
-    if (!Simulation) return;
-    Simulation->ResolveColliders(GetLocalColliders());
+    return Forces;
 }
 
 TArray<FFluidCollider> UFluidBoundingVolumeComponent::GetLocalColliders(int32* OutNumUnsupported) const

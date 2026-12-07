@@ -71,6 +71,22 @@ struct FFluidColliderShaderData
 };
 static_assert(sizeof(FFluidColliderShaderData) == 144, "Must match FFluidColliderData in FluidMath.usf");
 
+// One external force as the shaders read it (struct FFluidForceData in FluidMath.usf, 112 bytes). Built from
+// FFluidForceGPU (FluidGPUSettings.h, B-006). The matrix is stored row by row and declared row_major in HLSL.
+struct FFluidForceShaderData
+{
+    FMatrix44f LocalToRegion = FMatrix44f::Identity;
+    FVector3f CentreLocal = FVector3f::ZeroVector;
+    uint32 Shape = 0; // EFluidForceShape
+    FVector3f AccelerationLocal = FVector3f::ZeroVector;
+    float Strength = 0.f;
+    float Falloff = 0.f;
+    float TargetSpeed = 0.f;
+    float Pad0 = 0.f;
+    float Pad1 = 0.f;
+};
+static_assert(sizeof(FFluidForceShaderData) == 112, "Must match FFluidForceData in FluidMath.usf");
+
 // -- .usf files --
 // FluidMath
 BEGIN_SHADER_PARAMETER_STRUCT(FFluidMathParams, )
@@ -102,6 +118,41 @@ BEGIN_SHADER_PARAMETER_STRUCT(FFluidMathParams, )
     SHADER_PARAMETER(uint32, NumColliders)
     SHADER_PARAMETER(float, PenetrationStrength)
 
+    // External forces (B-006), applied in ExternalForces. Never empty: a dummy element is bound when NumForces is 0.
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FFluidForceShaderData>, Forces)
+    SHADER_PARAMETER(uint32, NumForces)
+
+END_SHADER_PARAMETER_STRUCT()
+
+// FluidMath.usf ViscosityIteration (B-034): one explicit pass or one implicit Jacobi iteration of the viscosity.
+// Reads the velocities after the pressure step (ViscosityVelocitiesStart) and the previous iteration
+// (ViscosityVelocitiesIn), writes ViscosityVelocitiesOut (ping-pong, so neighbours never race).
+// PredictedPositions / SpatialOffsets / Positions are only read (UAVs because FluidMath.usf declares them RW).
+// Positions: only read by the yield (to tell supported from free-falling particles), in the last iteration.
+BEGIN_SHADER_PARAMETER_STRUCT(FFluidViscosityParams, )
+    SHADER_PARAMETER_STRUCT_REF(FFluidVolumeLocal, FluidBounds)
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float3>, Positions)
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float3>, PredictedPositions)
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, SpatialOffsets)
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float3>, ViscosityVelocitiesStart)
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float3>, ViscosityVelocitiesIn)
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float3>, ViscosityVelocitiesOut)
+    // Implicit path: velocity part that walls / colliders cancel. Written by the prepare pass, read by the last iteration.
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float3>, ViscosityExcess)
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FFluidColliderShaderData>, Colliders)
+    SHADER_PARAMETER(uint32, NumColliders)
+    SHADER_PARAMETER(float, SmoothingRadius)
+    SHADER_PARAMETER(float, ViscosityStrength)
+    SHADER_PARAMETER(float, TargetDensity)
+    SHADER_PARAMETER(float, WallFriction)
+    SHADER_PARAMETER(float, YieldStrength)
+    SHADER_PARAMETER(FVector3f, Gravity)        // local gravity: its length (yield support) and direction (wall grip)
+    SHADER_PARAMETER(float, DeltaTime)
+    SHADER_PARAMETER(uint32, NumParticles)
+    SHADER_PARAMETER(uint32, ViscosityExplicit) // 1 = explicit pass (FluidViscosityIterations == 0), 0 = implicit iteration
+    SHADER_PARAMETER(uint32, ViscosityApplyYield) // 1 in the last implicit iteration when YieldStrength > 0
+    SHADER_PARAMETER(uint32, ViscosityPrepare)  // 1 = implicit prepare pass: wall-admissible velocities + ViscosityExcess
+    SHADER_PARAMETER(uint32, ViscosityLastPass) // 1 in the last pass of the step (implicit: adds ViscosityExcess back)
 END_SHADER_PARAMETER_STRUCT()
 
 // FluidMath.usf ReorderParticles (B-029): particle i -> sorted slot. Inputs are SRVs: with them as UAVs the
@@ -209,6 +260,17 @@ BEGIN_SHADER_PARAMETER_STRUCT(FFluidMarchParams, )
     // B-031: bricks that hold fluid (RenderPrep.usf BuildFluidRegion). Rays are clipped to them.
     SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, FluidRegion)
     SHADER_PARAMETER(FUintVector3, RegionBrickCount)
+
+    // B-036 material look (FFluidLookSettings via FFluidGPUSettings). ShadingModel: 0 Transparent, 1 Scattering, 2 Emissive.
+    SHADER_PARAMETER(uint32, ShadingModel)
+    SHADER_PARAMETER(float, Roughness)
+    SHADER_PARAMETER(FVector3f, ScatteringColor)
+    SHADER_PARAMETER(FVector3f, EmissiveColor)
+    SHADER_PARAMETER(float, EmissiveIntensity)
+    SHADER_PARAMETER(float, CrustAmount)
+    SHADER_PARAMETER(float, CrustScale)
+    SHADER_PARAMETER(FVector3f, CrustColor)
+    SHADER_PARAMETER(float, FlowSpeed)
 END_SHADER_PARAMETER_STRUCT()
 
 // FluidMarch.usf "CopyDepth" (B-032): opaque scene depth -> R32F fluid depth texture (view rect), the start of the
@@ -244,7 +306,8 @@ namespace FluidMathDispatch
     FRDGPassRef ReorderParticles(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidReorderParams& Params);
     FRDGPassRef CalculateDensity(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params);
     FRDGPassRef CalculatePressureForce(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params);
-    FRDGPassRef CalculateViscosityForce(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params);
+    // One viscosity pass (B-034): explicit, or one implicit Jacobi iteration. See FluidViscosityIterations.
+    FRDGPassRef ViscosityIteration(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidViscosityParams& Params, uint32 Iteration, uint32 NumIterations);
     // Integrate, box walls and every collider (one pass, B-029).
     FRDGPassRef UpdatePositions(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params);
 }
@@ -322,13 +385,13 @@ namespace Shaders
     	}
     };
 
-    class FFluidMathCalculateViscosityForce : public FGlobalShader
+    class FFluidMathViscosityIteration : public FGlobalShader
     {
     public:
-    	DECLARE_GLOBAL_SHADER(FFluidMathCalculateViscosityForce);
-    	SHADER_USE_PARAMETER_STRUCT(FFluidMathCalculateViscosityForce, FGlobalShader);
+    	DECLARE_GLOBAL_SHADER(FFluidMathViscosityIteration);
+    	SHADER_USE_PARAMETER_STRUCT(FFluidMathViscosityIteration, FGlobalShader);
 
-    	using FParameters = FFluidMathParams;
+    	using FParameters = FFluidViscosityParams;
 
         // Basic shader initialization
         static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) {

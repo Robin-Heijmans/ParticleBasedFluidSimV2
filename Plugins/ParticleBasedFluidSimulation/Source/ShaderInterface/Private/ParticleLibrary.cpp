@@ -229,6 +229,24 @@ void FParticleBuffers::DispatchFluidMath(FRDGBuilder& GraphBuilder, FGlobalShade
     // Copies the data (ERDGInitialDataFlags::None); an empty array gets one dummy element.
     FluidMath.Colliders = GraphBuilder.CreateSRV(CreateStructuredBuffer(GraphBuilder, TEXT("Atlas Colliders"), ColliderData));
 
+    // External forces (B-006), gathered and transformed into local space on the game thread (MakeGPUSettings ->
+    // GetLocalForces, the same data the CPU solver uses).
+    TArray<FFluidForceShaderData, TInlineAllocator<8>> ForceData;
+    ForceData.Reserve(GPUSettings.Forces.Num());
+    for (const FFluidForceGPU& Force : GPUSettings.Forces)
+    {
+        FFluidForceShaderData& Data = ForceData.AddDefaulted_GetRef();
+        Data.LocalToRegion = Force.LocalToRegion;
+        Data.CentreLocal = Force.CentreLocal;
+        Data.Shape = static_cast<uint32>(Force.Shape);
+        Data.AccelerationLocal = Force.AccelerationLocal;
+        Data.Strength = Force.Strength;
+        Data.Falloff = Force.Falloff;
+        Data.TargetSpeed = Force.TargetSpeed;
+    }
+    FluidMath.NumForces = static_cast<uint32>(ForceData.Num());
+    FluidMath.Forces = GraphBuilder.CreateSRV(CreateStructuredBuffer(GraphBuilder, TEXT("Atlas Forces"), ForceData));
+
     // Render-only frame (no fixed step due): keep the particle state as is. Running the passes with DeltaTime 0
     // would still bounce/damp the velocity of particles touching walls or colliders every frame.
     // The spatial lookup from the last step stays valid for RenderPrep.
@@ -245,6 +263,40 @@ void FParticleBuffers::DispatchFluidMath(FRDGBuilder& GraphBuilder, FGlobalShade
         return;
     }
 
+    // B-034 viscosity: explicit pass (water) or implicit Jacobi iterations (thick liquids, wall friction ghosts, yield),
+    // ping-pong between the persistent velocities (= after the pressure step) and two transient buffers, then copied back.
+    // Implicit: a prepare pass first limits every velocity to what the walls and colliders allow (into Start, the
+    // velocities the iterations start from) and keeps the cut-off part (Excess) for the last iteration to add back.
+    const uint32 ViscosityIterations = FluidViscosityIterations(GPUSettings.ViscosityStrength, GPUSettings.TargetDensity, GPUSettings.DeltaTime, GPUSettings.YieldStrength);
+    const uint32 NumViscosityPasses = (GPUSettings.ViscosityStrength > 0.f || GPUSettings.YieldStrength > 0.f) ? FMath::Max(ViscosityIterations, 1u) : 0u;
+    const bool bImplicitViscosity = NumViscosityPasses > 0 && ViscosityIterations > 0;
+    FRDGBufferRef ViscosityPingRef = NumViscosityPasses > 0 ? GraphBuilder.CreateBuffer(Float3Desc, TEXT("Atlas ViscosityVelocities A")) : nullptr;
+    FRDGBufferRef ViscosityPongRef = NumViscosityPasses > 1 ? GraphBuilder.CreateBuffer(Float3Desc, TEXT("Atlas ViscosityVelocities B")) : nullptr;
+    FRDGBufferRef ViscosityStartRef = bImplicitViscosity ? GraphBuilder.CreateBuffer(Float3Desc, TEXT("Atlas ViscosityVelocities Start")) : nullptr;
+    // The explicit pass never touches Excess, but the shader declares it: bind a one-element buffer then.
+    FRDGBufferRef ViscosityExcessRef = NumViscosityPasses > 0
+        ? GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector3f), bImplicitViscosity ? NumParticles : 1u), TEXT("Atlas ViscosityExcess"))
+        : nullptr;
+    FFluidViscosityParams Viscosity;
+    Viscosity.FluidBounds = UBFluidBounds;
+    Viscosity.Positions = FluidMath.Positions;
+    Viscosity.PredictedPositions = FluidMath.PredictedPositions;
+    Viscosity.SpatialOffsets = FluidMath.SpatialOffsets;
+    Viscosity.Colliders = FluidMath.Colliders;
+    Viscosity.NumColliders = FluidMath.NumColliders;
+    Viscosity.SmoothingRadius = GPUSettings.SmoothingRadius;
+    Viscosity.ViscosityStrength = GPUSettings.ViscosityStrength;
+    Viscosity.TargetDensity = GPUSettings.TargetDensity;
+    Viscosity.WallFriction = GPUSettings.WallFriction;
+    Viscosity.YieldStrength = GPUSettings.YieldStrength;
+    Viscosity.Gravity = GPUSettings.GravityLocal;
+    Viscosity.DeltaTime = GPUSettings.DeltaTime;
+    Viscosity.NumParticles = NumParticles;
+    Viscosity.ViscosityExplicit = ViscosityIterations == 0 ? 1u : 0u;
+    Viscosity.ViscosityApplyYield = 0u;
+    Viscosity.ViscosityPrepare = 0u;
+    Viscosity.ViscosityLastPass = 0u;
+
     // B-030: several fixed steps per frame when the frame took longer than one step (FFluidExtention::AdvanceClock).
     const uint32 NumSteps = FMath::Max<uint32>(GPUSettings.NumSubsteps, 1u);
     ++SimulationVersion; // the particles move: the density map has to be rebuilt (B-031)
@@ -255,7 +307,37 @@ void FParticleBuffers::DispatchFluidMath(FRDGBuilder& GraphBuilder, FGlobalShade
         BuildSpatialLookup(GraphBuilder, GlobalShaderMap, FluidMath, ParticleCellsRef, SortedPositionsRef, SortedPredictedPositionsRef, SortedVelocitiesRef);
         FluidMathDispatch::CalculateDensity(GraphBuilder, GlobalShaderMap, FluidMath);
         FluidMathDispatch::CalculatePressureForce(GraphBuilder, GlobalShaderMap, FluidMath);
-        FluidMathDispatch::CalculateViscosityForce(GraphBuilder, GlobalShaderMap, FluidMath);
+        if (NumViscosityPasses > 0)
+        {
+            RDG_EVENT_SCOPE(GraphBuilder, "Atlas Viscosity");
+            Viscosity.ViscosityExcess = GraphBuilder.CreateUAV(ViscosityExcessRef);
+            Viscosity.ViscosityVelocitiesStart = GraphBuilder.CreateSRV(VelocitiesRef);
+            FRDGBufferRef InRef = VelocitiesRef;
+            if (bImplicitViscosity)
+            {
+                // Prepare pass (shown as "implicit 0/N"): Start = wall-admissible velocities, Excess = the cut-off part.
+                Viscosity.ViscosityVelocitiesIn = GraphBuilder.CreateSRV(VelocitiesRef);
+                Viscosity.ViscosityVelocitiesOut = GraphBuilder.CreateUAV(ViscosityStartRef);
+                Viscosity.ViscosityPrepare = 1u;
+                FluidMathDispatch::ViscosityIteration(GraphBuilder, GlobalShaderMap, Viscosity, ~0u, NumViscosityPasses);
+                Viscosity.ViscosityPrepare = 0u;
+                Viscosity.ViscosityVelocitiesStart = GraphBuilder.CreateSRV(ViscosityStartRef);
+                InRef = ViscosityStartRef;
+            }
+            FRDGBufferRef OutRef = ViscosityPingRef;
+            for (uint32 Pass = 0; Pass < NumViscosityPasses; Pass++)
+            {
+                Viscosity.ViscosityVelocitiesIn = GraphBuilder.CreateSRV(InRef);
+                Viscosity.ViscosityVelocitiesOut = GraphBuilder.CreateUAV(OutRef);
+                Viscosity.ViscosityLastPass = Pass + 1 == NumViscosityPasses ? 1u : 0u;
+                // The yield is applied once per step, in the last iteration (applied in every iteration it would add up).
+                Viscosity.ViscosityApplyYield = (GPUSettings.YieldStrength > 0.f && ViscosityIterations > 0 && Pass + 1 == NumViscosityPasses) ? 1u : 0u;
+                FluidMathDispatch::ViscosityIteration(GraphBuilder, GlobalShaderMap, Viscosity, Pass, NumViscosityPasses);
+                InRef = OutRef;
+                OutRef = OutRef == ViscosityPingRef ? ViscosityPongRef : ViscosityPingRef;
+            }
+            AddCopyBufferPass(GraphBuilder, VelocitiesRef, InRef);
+        }
         FluidMathDispatch::UpdatePositions(GraphBuilder, GlobalShaderMap, FluidMath); // + box walls + all colliders
     }
 }
@@ -500,6 +582,16 @@ void FParticleBuffers::DispatchFluidRender(FRDGBuilder& GraphBuilder, FGlobalSha
     FluidParams.DispatchMin = PixelRect.Min;
     FluidParams.DispatchMax = PixelRect.Max;
     FluidParams.View = InView.ViewUniformBuffer;
+    // B-036 material look.
+    FluidParams.ShadingModel = GPUSettings.ShadingModel;
+    FluidParams.Roughness = GPUSettings.Roughness;
+    FluidParams.ScatteringColor = GPUSettings.ScatteringColor;
+    FluidParams.EmissiveColor = GPUSettings.EmissiveColor;
+    FluidParams.EmissiveIntensity = GPUSettings.EmissiveIntensity;
+    FluidParams.CrustAmount = GPUSettings.CrustAmount;
+    FluidParams.CrustScale = GPUSettings.CrustScale;
+    FluidParams.CrustColor = GPUSettings.CrustColor;
+    FluidParams.FlowSpeed = GPUSettings.FlowSpeed;
 
     RenderDispatch::Raymarch(GraphBuilder, GlobalShaderMap, FluidParams, FluidDepthOut != nullptr);
     // Copy back only the pixels the raymarch wrote (the volume's screen rectangle, inside this view's rect): other

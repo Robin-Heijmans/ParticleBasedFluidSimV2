@@ -8,6 +8,7 @@
 #include "FluidGPUSettings.h"
 #include "FluidPreset.h"
 #include "Templates/UniquePtr.h"
+#include "Engine/TimerHandle.h"
 
 // Has to be last include in header
 #include "FluidBoundingVolume.generated.h"
@@ -18,6 +19,16 @@ enum class EAtlasVolumeState
 	RELEASE = 1,
 	GENERATE = 2,
 	SIMULATE = 3,
+};
+
+/** What scaling the actor (or the volume component) does to the fluid (B-044). */
+UENUM(BlueprintType)
+enum class EFluidScaleMode : uint8
+{
+	/** Scaling the actor scales the whole fluid like a model: box, particles, splashes. The simulation itself is identical at any scale. */
+	ScaleEverything UMETA(DisplayName = "Scale Everything"),
+	/** Scaling the actor makes the box and the spawn box bigger in the world (per axis), while particle size, smoothing radius, particle count, gravity and look stay the same in world units: the same fluid gets more room. */
+	ExtendArea UMETA(DisplayName = "Extend Area"),
 };
 
 // Details panel layout (B-012): the "Atlas" category is shown first, with the sub-categories Preset, Simulation,
@@ -43,6 +54,8 @@ protected:
 	virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
 
 	virtual void Serialize(FArchive& Ar) override;
+	// B-044: follows actor scale changes in Scale Mode = Extend Area (box size live, respawn after the change).
+	virtual void OnUpdateTransform(EUpdateTransformFlags UpdateTransformFlags, ETeleportType Teleport) override;
 	virtual void PostLoad() override;
 
 public:
@@ -77,13 +90,22 @@ public:
 	// ---------------- Simulation ----------------
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Simulation", meta = (DisplayName = "Fluid Settings",
-		ToolTip = "SPH simulation settings, shared by the GPU fluid and the CPU debug spheres. All lengths are in unscaled local units of the volume. Edits apply to the running fluid right away."))
+		ToolTip = "SPH simulation settings, shared by the GPU fluid and the CPU debug spheres. All lengths are in unscaled local units of the volume (world units in Scale Mode = Extend Area). Edits apply to the running fluid right away."))
 	FFluidSimSettings Settings;
 
 	/** Half size of the simulation box in unscaled local units (applied to Bounds). Actor scale scales the fluid visually only. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Simulation", meta = (ClampMin = "0.1", UIMin = "1", UIMax = "500",
-		ToolTip = "Half size of the simulation box in unscaled local units. Scaling the actor scales the fluid visually without changing its behaviour (unless Scale Gravity With Volume is on). Changing it respawns the fluid."))
+		ToolTip = "Half size of the simulation box in unscaled local units. Scale Mode = Scale Everything: scaling the actor scales the fluid visually without changing its behaviour (unless Scale Gravity With Volume is on). Scale Mode = Extend Area: the box in the world is Box Extents times the actor scale, the fluid keeps its size. Changing it respawns the fluid."))
 	FVector BoxExtents = FVector(32.0f);
+
+	/** B-044: what scaling the actor does. Scale Everything (default) = scaled copy; Extend Area = bigger box, same fluid. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Simulation", meta = (DisplayName = "Scale Mode",
+		ToolTip = "What scaling the actor (or this component) does.\nScale Everything (default): the whole fluid is scaled like a model: box, particles, splashes. The simulation is identical at any scale.\nExtend Area: the box and the spawn box get bigger in the world (Box Extents and Spawn Box Extents/Offset times the scale, per axis), while particle size, Smoothing Radius, Num Particles, Gravity and the look stay the same in world units: the same fluid gets more room. Scale Gravity With Volume has no effect here (the simulation already runs in world units).\nChanging the mode, or the scale in Extend Area, respawns the fluid."))
+	EFluidScaleMode ScaleMode = EFluidScaleMode::ScaleEverything;
+
+	/** B-044: per-axis scale folded into the simulation box: the component's world scale in Extend Area, else (1,1,1). */
+	UFUNCTION(BlueprintPure, Category = "Atlas/Simulation", meta = (ToolTip = "Scale that is folded into the simulation box: the component's world scale (absolute, per axis) in Extend Area, otherwise 1. The simulation box is Box Extents times this."))
+	FVector GetSimulationScale() const;
 
 	/** Most fixed 1/60 s simulation steps per frame (GPU and CPU). Keeps the fluid at real-time speed when the frame rate drops below 60 fps. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Simulation", meta = (ClampMin = "1", ClampMax = "8", UIMin = "1", UIMax = "8",
@@ -91,17 +113,17 @@ public:
 	int32 MaxSubsteps = 3;
 
 	/** B-025: apply Gravity in world units instead of the volume's local units (off = the fluid behaves the same at any scale). */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Simulation", meta = (DisplayName = "Scale Gravity With Volume",
-		ToolTip = "Off (default): the fluid behaves exactly the same at any actor scale, like a scaled copy (Gravity is in the volume's local units, so in the world it looks Scale times stronger). On: Gravity is in world units, so inside the volume it is divided by the actor scale: a volume scaled 4x falls and sloshes like a 4x bigger body of liquid (slower relative to its size, as in real life). Non-uniform scale divides each axis by its own scale."))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Simulation", meta = (DisplayName = "Scale Gravity With Volume", EditCondition = "ScaleMode == EFluidScaleMode::ScaleEverything",
+		ToolTip = "Off (default): the fluid behaves exactly the same at any actor scale, like a scaled copy (Gravity is in the volume's local units, so in the world it looks Scale times stronger). On: Gravity is in world units, so inside the volume it is divided by the actor scale: a volume scaled 4x falls and sloshes like a 4x bigger body of liquid (slower relative to its size, as in real life). Non-uniform scale divides each axis by its own scale. Only used with Scale Mode = Scale Everything (in Extend Area the simulation runs in world units already)."))
 	bool bScaleGravityWithVolume = false;
 
 	// ---------------- Spawning ----------------
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Spawning", meta = (ClampMin = "0.01", UIMin = "1", UIMax = "500",
-		ToolTip = "Half size of the box the particles spawn in (same unscaled local units as Box Extents). Particles are spread evenly over it. Changing it respawns the fluid."))
+		ToolTip = "Half size of the box the particles spawn in (same unscaled local units as Box Extents; in Extend Area also multiplied by the actor scale). Particles are spread evenly over it. Changing it respawns the fluid."))
 	FVector SpawnBoxExtents = FVector(10.f);
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Spawning", meta = (
-		ToolTip = "Offset of the spawn box from the centre of the volume, in unscaled local units. Changing it respawns the fluid."))
+		ToolTip = "Offset of the spawn box from the centre of the volume, in unscaled local units (scales with the actor in both Scale Modes). Changing it respawns the fluid."))
 	FVector SpawnBoxOffset = FVector::ZeroVector;
 
 	/** Number of particles along X of the spawn grid. Total particles = X * Y * Z, at most MaxGPUParticles. */
@@ -205,6 +227,10 @@ public:
 	TArray<FOverlapResult> GetCollisionOverlaps() const;
 	/** Overlapping box/sphere/capsule colliders, transformed into the unscaled local simulation space. */
 	TArray<FFluidCollider> GetLocalColliders(int32* OutNumUnsupported = nullptr) const;
+	/** Active UExternalForceComponents of this world whose region overlaps the volume, in the unscaled local simulation space (B-006). */
+	TArray<FFluidForceGPU> GetLocalForces() const;
+	/** A world-space acceleration in the unscaled local simulation space: rotated, and divided by the scale when bScaleGravityWithVolume (same rule as GetLocalGravity). */
+	FVector WorldToLocalAcceleration(const FVector& WorldAcceleration) const;
 	/** Settings.Gravity in the unscaled local simulation space: rotated into the volume, and divided by the scale when bScaleGravityWithVolume (B-025). */
 	UFUNCTION(BlueprintPure, Category = "Atlas/Simulation", meta = (ToolTip = "Gravity the simulation actually uses, in the volume's unscaled local units: Fluid Settings > Gravity rotated into the volume, and divided by the actor scale when Scale Gravity With Volume is on."))
 	FVector GetLocalGravity() const;
@@ -236,17 +262,22 @@ private:
 	bool ApplyPresetValues();
 	/** True if Settings/Look equal the current preset's result (always true for Custom). */
 	bool MatchesPreset() const;
-	/** Push Settings to the CPU debug solver (the GPU path reads the component every frame). */
+	/** Push Settings to the CPU debug solver (the GPU path reads the component every frame) and update the glow light. */
 	void OnFluidValuesChanged();
+	/** B-036: create / update / remove the glow point light from Look.GlowLightStrength, EmissiveIntensity and EmissiveColor. */
+	void UpdateGlowLight();
+	void DestroyGlowLight();
 	void UpdateDebugSpheres();
 	void InitializeParticles();
 	void UpdateVolumeBounds();
+	/** B-044: Bounds / SpawnParticlesBounds absolute-scale flag and (scale-folded) extents up to date with ScaleMode and the scale. True if anything changed. */
+	bool ApplyScaleModeToBoxes();
+	/** B-044: relative transform of a box child in the unscaled space of this component, as the simulation sees it (handles absolute scale). */
+	FTransform GetSimRelativeTransform(const class USceneComponent* Child) const;
 	void UpdateMaterials();
 	void UpdateInstances();
 	FTransform GetInstanceWorldTransform(const FVector& LocalPosition) const;
 	FLinearColor VelocityToColor(const float& Speed);
-	void GetExternalForce();
-	void CollisionsCheck();
 
 	#if WITH_EDITOR
 	virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;
@@ -257,6 +288,8 @@ private:
 	void OnEndPIE(const bool bIsSimulating);
 	FDelegateHandle BeginPIEHandle;
 	FDelegateHandle EndPIEHandle;
+	// B-044: editor-world respawn after an Extend Area scale change (debounced: the editor world does not tick this component).
+	FTimerHandle ScaleRespawnTimer;
 	#endif
 
 	UPROPERTY() // keep the mesh referenced for GC
@@ -272,6 +305,9 @@ public:
 private:
 	UPROPERTY() // see Bounds
 	TObjectPtr<class UInstancedStaticMeshComponent> ParticleMesh;
+	// B-036: point light that lets a glowing fluid (lava) light its surroundings. Created at runtime, never saved.
+	UPROPERTY(Transient)
+	TObjectPtr<class UPointLightComponent> GlowLight;
 
 	// Seconds not yet simulated by the CPU reference solver (FluidAdvanceFixedStepClock).
 	float TotalTime = 0.0f;
@@ -283,9 +319,11 @@ private:
 		FVector BoxExtents = FVector::ZeroVector;
 		FVector SpawnBoxExtents = FVector::ZeroVector;
 		FVector SpawnBoxOffset = FVector::ZeroVector;
+		FVector SimScale = FVector::OneVector; // B-044: GetSimulationScale()
 		bool operator==(const FSpawnParams& Other) const
 		{
-			return Counts == Other.Counts && BoxExtents == Other.BoxExtents && SpawnBoxExtents == Other.SpawnBoxExtents && SpawnBoxOffset == Other.SpawnBoxOffset;
+			return Counts == Other.Counts && BoxExtents == Other.BoxExtents && SpawnBoxExtents == Other.SpawnBoxExtents && SpawnBoxOffset == Other.SpawnBoxOffset
+				&& SimScale.Equals(Other.SimScale, 1.e-4);
 		}
 	};
 	FSpawnParams GetSpawnParams() const;

@@ -134,9 +134,9 @@ void FFluidExtention::UpdateVolume(UFluidBoundingVolumeComponent* FluidComp, UWo
 			: FString();
 		GEngine->AddOnScreenDebugMessage(static_cast<uint64>(0x41544C4100000000ull | Entry->Id), 0.5f,
 			Settings.NumUnsupportedColliders > 0 ? FColor::Orange : FColor::Cyan,
-			FString::Printf(TEXT("Atlas: %s (%s): %d particles, %d collider(s)%s"),
+			FString::Printf(TEXT("Atlas: %s (%s): %d particles, %d collider(s), %d force(s)%s"),
 				*GetVolumeName(FluidComp), World->IsGameWorld() ? TEXT("game") : TEXT("editor"),
-				Entry->NumParticles, Settings.Colliders.Num(), *Unsupported));
+				Entry->NumParticles, Settings.Colliders.Num(), Settings.Forces.Num(), *Unsupported));
 	}
 
 	ENQUEUE_RENDER_COMMAND(AtlasUpdateGPUSettings)(

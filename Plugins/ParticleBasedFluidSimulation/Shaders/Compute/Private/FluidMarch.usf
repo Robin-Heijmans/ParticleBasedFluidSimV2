@@ -98,9 +98,24 @@ static const int SurfaceRefineSteps = 6;
 
 static const float iorAir = 1.0;
 
-// Surface shading. Water is very smooth; a little roughness keeps the sun highlight from aliasing on
-// the (texel sized) surface detail.
-static const float SunRoughness = 0.07;
+// ---------
+// Material look (B-036, FFluidLookSettings)
+// ---------
+#define SHADING_TRANSPARENT 0   // water: refraction + absorption (the original Lague-style march)
+#define SHADING_SCATTERING  1   // honey: Transparent + in-scattering, rougher surface
+#define SHADING_EMISSIVE    2   // lava: opaque, rough surface, dark crust with glowing cracks
+
+uint ShadingModel;
+// Surface roughness of the sun highlight and the sky reflection. Water 0.07: very smooth; a little roughness keeps the
+// sun highlight from aliasing on the (texel sized) surface detail.
+float Roughness;
+float3 ScatteringColor;   // Scattering: albedo of the light scattered inside the body
+float3 EmissiveColor;     // Emissive: glow hue at medium heat, largest channel 1
+float EmissiveIntensity;  // Emissive: nits of the hottest glow
+float CrustAmount;        // Emissive: 0 = all molten, 1 = mostly crust
+float CrustScale;         // Emissive: crust plate size, local units
+float3 CrustColor;        // Emissive: crust albedo
+float FlowSpeed;          // Emissive: animation speed of the crust pattern
 
 // Fallback sky colour (linear, before pre-exposure) when the scene has neither a sky atmosphere nor a sky light.
 static const float3 FallbackSkyColor = float3(0.35, 0.5, 0.75);
@@ -303,8 +318,8 @@ float FresnelSchlick(float CosTheta, float F0)
     return F0 + (1 - F0) * pow(1 - saturate(CosTheta), 5);
 }
 
-// Sun highlight on the water surface (GGX, Schlick Fresnel). N and V (towards the eye) in world space.
-float3 SunSpecular(float3 N, float3 V)
+// Sun highlight on the fluid surface (GGX, Schlick Fresnel). N and V (towards the eye) in world space.
+float3 SunSpecular(float3 N, float3 V, float SurfaceRoughness, float F0)
 {
     float3 L, E;
     if (!GetSun(L, E)) return 0;
@@ -313,14 +328,39 @@ float3 SunSpecular(float3 N, float3 V)
     if (NoL <= 0 || NoV <= 0) return 0;
     const float3 H = normalize(L + V);
     const float NoH = saturate(dot(N, H));
-    const float a2 = Pow4(SunRoughness);
+    const float a2 = Pow4(SurfaceRoughness);
     const float d = (NoH * a2 - NoH) * NoH + 1;
     const float D = a2 / (PI * d * d);
-    const float F = FresnelSchlick(dot(V, H), 0.02);
+    const float F = FresnelSchlick(dot(V, H), F0);
     // Smith-GGX visibility (height correlated, approximate)
-    const float a = Pow2(SunRoughness);
+    const float a = Pow2(SurfaceRoughness);
     const float Vis = 0.5 / (NoL * (NoV * (1 - a) + a) + NoV * (NoL * (1 - a) + a));
     return D * Vis * F * NoL * E;
+}
+
+// B-036: how much of the mirror-like sky reflection a surface of this roughness keeps. 1 for water (0.07) and anything
+// below 0.1, about 0.7 for honey (0.3), nearly 0 for lava (0.8): a rough surface blurs the sky into its diffuse average.
+float MirrorReflectionScale(float SurfaceRoughness)
+{
+    return Pow2(1 - smoothstep(0.1, 0.8, SurfaceRoughness));
+}
+
+// B-036: diffuse sky light on a surface with world normal N, as outgoing radiance for albedo 1 (pre-exposed). The sky
+// light's SH when there is one, else the sky colour around the normal.
+float3 SkyDiffuse(float3 N)
+{
+    const float3 SH = SkyLightSH(N) * View.PreExposure;
+    if (dot(SH, 1) > 1e-4) return SH;
+    return SkyColor(normalize(N + float3(0, 0, 1)));
+}
+
+// B-036 Scattering: radiance scattered towards the eye by a fully scattering medium of albedo 1 (isotropic phase): the
+// average sky light from above and below plus the sun spread over the sphere. No shadowing by the fluid itself.
+float3 InScatterLight()
+{
+    float3 L, E;
+    const float3 Sun = GetSun(L, E) ? E / (4 * PI) : 0;
+    return 0.5 * (SkyDiffuse(float3(0, 0, 1)) + SkyDiffuse(float3(0, 0, -1))) + Sun;
 }
 
 // ---------
@@ -651,6 +691,169 @@ float3 Light(float3 PosLocal, float3 DirLocal, FPixelContext Ctx)
     return SkyColor(SkyDir);
 }
 
+// ---------
+// Emissive shading model (B-036, lava): opaque surface, rough and mostly matte, a dark cooled crust broken by glowing
+// cracks. Everything is evaluated once, at the first fluid surface along the primary ray (no refraction).
+// ---------
+uint HashCell3(int3 C)
+{
+    uint3 Q = asuint(C) * uint3(1597334673u, 3812015801u, 2798796415u);
+    uint N = Q.x ^ Q.y ^ Q.z;
+    N = (N ^ (N >> 16)) * 0x7feb352du;
+    N = (N ^ (N >> 15)) * 0x846ca68bu;
+    return N ^ (N >> 16);
+}
+float Hash13(int3 C) { return float(HashCell3(C) & 0x00ffffffu) * (1.0 / 16777216.0); }
+float3 Hash33(int3 C)
+{
+    const uint N = HashCell3(C);
+    return float3(N & 0x3ffu, (N >> 10) & 0x3ffu, (N >> 20) & 0x3ffu) * (1.0 / 1023.0);
+}
+
+// Smooth value noise in [0, 1].
+float ValueNoise(float3 P)
+{
+    const int3 I = int3(floor(P));
+    const float3 F = P - float3(I);
+    const float3 U = F * F * (3 - 2 * F);
+    const float N000 = Hash13(I),                 N100 = Hash13(I + int3(1, 0, 0));
+    const float N010 = Hash13(I + int3(0, 1, 0)), N110 = Hash13(I + int3(1, 1, 0));
+    const float N001 = Hash13(I + int3(0, 0, 1)), N101 = Hash13(I + int3(1, 0, 1));
+    const float N011 = Hash13(I + int3(0, 1, 1)), N111 = Hash13(I + int3(1, 1, 1));
+    return lerp(lerp(lerp(N000, N100, U.x), lerp(N010, N110, U.x), U.y),
+                lerp(lerp(N001, N101, U.x), lerp(N011, N111, U.x), U.y), U.z);
+}
+
+// Two octaves of value noise, in [0, 1].
+float Fbm2(float3 P) { return ValueNoise(P) * 0.667 + ValueNoise(P * 2.03 + 17.1) * 0.333; }
+
+// Cellular (Worley) noise: distances to the nearest and second nearest feature point. F2 - F1 is 0 on the border
+// between two cells: the cracks between crust plates.
+float2 Worley(float3 P)
+{
+    const int3 I = int3(floor(P));
+    const float3 F = P - float3(I);
+    float F1 = 8, F2 = 8;
+    for (int z = -1; z <= 1; z++)
+    for (int y = -1; y <= 1; y++)
+    for (int x = -1; x <= 1; x++)
+    {
+        const int3 O = int3(x, y, z);
+        const float3 D = float3(O) + 0.15 + 0.7 * Hash33(I + O) - F;
+        const float DSq = dot(D, D);
+        if (DSq < F1) { F2 = F1; F1 = DSq; }
+        else if (DSq < F2) { F2 = DSq; }
+    }
+    return sqrt(float2(F1, F2));
+}
+
+// Glow colour for a heat in [0, 1]: deep red when cool, EmissiveColor (orange) at medium heat, yellow-white when hottest,
+// like a glowing (blackbody) material. The red channel of EmissiveColor is ~1, so the power only removes green/blue.
+float3 HeatColor(float Heat)
+{
+    return pow(max(EmissiveColor, 1e-4), lerp(3.0, 0.25, Heat));
+}
+
+// Brightness of the glow for a heat in [0, 1] (nits, pre-exposed). Steep, like thermal radiation: the crust is all but
+// black, the cracks are bright.
+float3 Emission(float Heat)
+{
+    return HeatColor(Heat) * (EmissiveIntensity * Heat * Heat * Heat) * View.PreExposure;
+}
+
+// Local fluid thickness under a surface point, measured along -NormalLocal (inwards), in texels, up to 12.
+// Thin streams and drops measure a few texels, a pool all 12.
+float ThicknessTexels(float3 PosLocal, float3 NormalLocal)
+{
+    const float3 Texel = TexelSize();
+    const float Step = 1.5 * max(Texel.x, max(Texel.y, Texel.z));
+    float Inside = 0;
+    for (int i = 1; i <= 8; i++)
+    {
+        if (SampleDensity(PosLocal - NormalLocal * (Step * i)) <= 0) break;
+        Inside += 1.5;
+    }
+    return Inside;
+}
+
+float3 ShadeEmissive(float3 RayPos, float3 RayDir, FPixelContext Ctx, float Jitter, float SceneDst, out float FirstSurfaceDst)
+{
+    FirstSurfaceDst = BigDistance;
+    float3 PosLocal;
+    float3 NormalLocal;
+    float Thickness;
+    if (FluidContains(RayPos))
+    {
+        // Camera inside the lava: only the glow of the hot inside.
+        FirstSurfaceDst = 0;
+        return Emission(0.75);
+    }
+    uint NumSteps = 0;
+    const SurfaceInfo Surface = FindNextSurface(RayPos, RayDir, true, Jitter, SceneDst, NumSteps);
+    if (!Surface.foundSurface) return Ctx.Scene;
+    FirstSurfaceDst = length(Surface.pos - RayPos);
+    PosLocal = Surface.pos;
+    NormalLocal = CalculateNormal(PosLocal);
+    if (dot(NormalLocal, RayDir) > 0) NormalLocal = -NormalLocal;
+    Thickness = ThicknessTexels(PosLocal, NormalLocal);
+
+    // --- Crust pattern: 3D cellular noise in local space (scales and rotates with the volume), slowly churned by a
+    // time-varying domain warp and drifting, so the plates seem to move with the flow. (No velocity field is available
+    // to the renderer; real advection would need one.)
+    const float Time = View.GameTime * FlowSpeed;
+    const float3 Q = PosLocal / CrustScale;
+    const float3 WarpTime = float3(0, 0, Time * 0.06);
+    const float3 Warp = float3(Fbm2(Q * 0.8 + WarpTime), Fbm2(Q * 0.8 + float3(5.2, 1.3, 9.1) + WarpTime), Fbm2(Q * 0.8 + float3(2.1, 7.7, 3.4) - WarpTime)) - 0.5;
+    const float3 QW = Q + Warp * 0.9 + float3(Time * 0.02, Time * 0.013, 0);
+    const float2 Cells = Worley(QW);
+    const float Edge = Cells.y - Cells.x;   // 0 on a crack
+
+    // Thin streams/drops stay molten (Thickness in texels: a pool reads 12, a thin stream a few).
+    const float Thin = 1 - smoothstep(3.0, 10.0, Thickness);
+    // Faces pointing up cool fastest and crust over; the sides and underside of the flow stay hotter.
+    const float Up = saturate(NormalLocal.z * 0.5 + 0.5);
+    // Crack width shrinks as the crust grows; CrustAmount 0 = no crust at all. It also varies along the cracks, so some
+    // close up (the crust is one piece there) and others open wider.
+    const float CrackNoise = Fbm2(QW * 1.7 + 31.7);
+    const float CrackWidth = lerp(0.25, 0.02, CrustAmount) * lerp(0.1, 1.5, smoothstep(0.25, 0.75, CrackNoise));
+    const float Plate = smoothstep(CrackWidth * 0.5, CrackWidth, Edge);
+    const float CrustCover = saturate(CrustAmount * 3);
+    const float Crust = Plate * CrustCover * (1 - Thin) * lerp(0.75, 1.0, Up);
+
+    // Heat in [0, 1]: molten lava churns between orange and yellow (hotter when thin), crust is nearly cold apart from a
+    // dim red rim along its cracks.
+    const float Churn = Fbm2(QW * 2.3 + float3(0, 0, Time * 0.1));
+    const float MoltenHeat = saturate(0.45 + 0.3 * Churn + 0.25 * Thin);
+    const float Rim = 1 - smoothstep(CrackWidth, CrackWidth * 3, Edge);
+    const float CrustHeat = 0.1 * Churn + 0.3 * Rim;
+    const float Heat = lerp(MoltenHeat, CrustHeat, Crust);
+
+    // --- Surface lighting (world space): rough, nearly black dielectric. The crust gets a rocky bump from the warp.
+    const float3 BumpLocal = Warp - dot(Warp, NormalLocal) * NormalLocal;
+    const float3 N = LocalToWorldNormal(normalize(NormalLocal + BumpLocal * (1.2 * Crust)));
+    const float3 V = -Ctx.PrimaryDirWS;
+    const float SurfaceRoughness = lerp(Roughness * 0.7, Roughness, Crust);
+    const float3 Albedo = CrustColor * lerp(0.7, lerp(0.6, 1.4, Fbm2(QW * 3.1 + 7.3)), Crust);
+
+    float3 Color = Albedo * SkyDiffuse(N);
+    float3 L, E;
+    if (GetSun(L, E)) Color += Albedo * E * (saturate(dot(N, L)) / PI);
+    const float F0 = 0.04;
+    Color += SunSpecular(N, V, SurfaceRoughness, F0);
+    // Sky reflection: Fresnel limited by roughness (no bright grazing rim on a rough surface), and the mirror image of
+    // the sky replaced by its blurred (diffuse) average as the roughness grows.
+    const float NoV = saturate(dot(N, V));
+    const float F = F0 + (1 - F0) * pow(1 - NoV, 5) * Pow2(1 - SurfaceRoughness);
+    const float3 R = reflect(-V, N);
+    const float Mirror = MirrorReflectionScale(SurfaceRoughness);
+    const float3 SkyR = Mirror > 0.01 ? SkyColor(normalize(float3(R.xy, max(R.z, 0.05)))) : 0;
+    Color += F * lerp(SkyDiffuse(N), SkyR, Mirror);
+
+    // Glow, in HDR scene units so bloom picks it up.
+    Color += Emission(Heat);
+    return Color;
+}
+
 // RayPos/RayDir in local space (RayDir normalised in local space). SceneDst: local distance along the
 // primary ray to the opaque scene (fluid beyond it is hidden).
 // FirstSurfaceDst: local distance along the primary ray to the first fluid surface it meets (BigDistance if none).
@@ -658,6 +861,10 @@ float3 FluidMarch(float3 RayPos, float3 RayDir, FPixelContext Ctx, float Jitter,
 {
     bool bInsideFluid = FluidContains(RayPos);
     FirstSurfaceDst = BigDistance;
+
+    // B-036 Scattering: light that reaches the inside of the body, scattered towards the eye: the sky and sun, plus the
+    // scene behind the pixel (a cloudy liquid glows with the light shining through it from behind).
+    const float3 scatterLight = ShadingModel == SHADING_SCATTERING ? InScatterLight() + 0.5 * Ctx.Scene : 0;
 
     float3 transmittance = 1;
     float3 light = 0;
@@ -679,7 +886,11 @@ float3 FluidMarch(float3 RayPos, float3 RayDir, FPixelContext Ctx, float Jitter,
         if (!surfaceInfo.foundSurface) break;
         if (i == 0) FirstSurfaceDst = length(surfaceInfo.pos - RayPos);
 
-        transmittance *= Transmittance(surfaceInfo.densityAlongRay);
+        const float3 segmentTransmittance = Transmittance(surfaceInfo.densityAlongRay);
+        // B-036 Scattering: light scattered towards the eye inside this segment (single scattering of the uniform sky
+        // and sun light, no self-shadowing): the part of the segment that is not transparent glows in ScatteringColor.
+        if (ShadingModel == SHADING_SCATTERING) light += transmittance * (1 - segmentTransmittance) * ScatteringColor * scatterLight;
+        transmittance *= segmentTransmittance;
         // B-031: early out. Everything added from here on is scaled by the transmittance: once (almost) no light
         // gets through, further bounces cannot change the pixel.
         if (max(transmittance.r, max(transmittance.g, transmittance.b)) < MinTransmittance) return light;
@@ -712,18 +923,20 @@ float3 FluidMarch(float3 RayPos, float3 RayDir, FPixelContext Ctx, float Jitter,
         // Sun highlight where the ray enters the water from the air.
         if (!bInsideFluid)
         {
-            light += SunSpecular(LocalToWorldNormal(normal), -LocalToWorldDir(RayDir)) * transmittance;
+            light += SunSpecular(LocalToWorldNormal(normal), -LocalToWorldDir(RayDir), Roughness, 0.02) * transmittance;
         }
 
         // Calculate reflection and refraction, and choose which path to follow
         LightResponse lightResponse = CalculateReflectionAndRefraction(RayDir, normal, iorA, iorB);
+        // B-036: a rough outer surface (honey) shows less of the mirror-like sky. Water (Roughness < 0.1) keeps all of it.
+        const float reflectLightScale = bInsideFluid ? 1.0 : MirrorReflectionScale(Roughness);
         float densityAlongRefractRay = CalculateDensityAlongRay(surfaceInfo.pos, lightResponse.refractDir, densityStepSize, BigDistance, num_steps);
         float densityAlongReflectRay = CalculateDensityAlongRay(surfaceInfo.pos, lightResponse.reflectDir, densityStepSize, BigDistance, num_steps);
         bool traceRefractedRay = densityAlongRefractRay * lightResponse.refractWeight > densityAlongReflectRay * lightResponse.reflectWeight;
         bInsideFluid = traceRefractedRay != bInsideFluid;
 
         // Approximate less interesting path
-        if (traceRefractedRay) light += Light(surfaceInfo.pos, lightResponse.reflectDir, Ctx) * transmittance * Transmittance(densityAlongReflectRay) * lightResponse.reflectWeight;
+        if (traceRefractedRay) light += Light(surfaceInfo.pos, lightResponse.reflectDir, Ctx) * transmittance * Transmittance(densityAlongReflectRay) * lightResponse.reflectWeight * reflectLightScale;
         else light += Light(surfaceInfo.pos, lightResponse.refractDir, Ctx) * transmittance * Transmittance(densityAlongRefractRay) * lightResponse.refractWeight;
 
         // Set up ray for more interesting path
@@ -738,7 +951,9 @@ float3 FluidMarch(float3 RayPos, float3 RayDir, FPixelContext Ctx, float Jitter,
     float densityRemainder = CalculateDensityAlongRay(RayPos, RayDir, Environment.LightStepSize, bPrimaryRay ? primaryDstLeft : BigDistance, dummy);
     // A primary ray that never bent sees the scene straight behind the pixel.
     const float3 Background = bPrimaryRay ? Ctx.Scene : Light(RayPos, RayDir, Ctx);
-    light += Background * transmittance * Transmittance(densityRemainder);
+    const float3 remainderTransmittance = Transmittance(densityRemainder);
+    if (ShadingModel == SHADING_SCATTERING) light += transmittance * (1 - remainderTransmittance) * ScatteringColor * scatterLight;
+    light += Background * transmittance * remainderTransmittance;
 
 #ifdef STEP_VISUAL
     if(num_steps > 0)
@@ -836,7 +1051,8 @@ void Compute(
     Ctx.bSkyBehind = DeviceZ < SkyDeviceZ;
 
     float FirstSurfaceDst;
-    Target[Pixel] = FluidMarch(RayOrigin, RayDir, Ctx, PixelNoise(Pixel), SceneDst, FirstSurfaceDst);
+    if (ShadingModel == SHADING_EMISSIVE) Target[Pixel] = ShadeEmissive(RayOrigin, RayDir, Ctx, PixelNoise(Pixel), SceneDst, FirstSurfaceDst);
+    else Target[Pixel] = FluidMarch(RayOrigin, RayDir, Ctx, PixelNoise(Pixel), SceneDst, FirstSurfaceDst);
 
     // The front water surface of this volume hides the parts of later volumes behind it.
     float OutDeviceZ = DeviceZ;

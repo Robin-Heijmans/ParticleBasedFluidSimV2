@@ -12,8 +12,8 @@ enum class EFluidPresetType : uint8
 {
 	Custom UMETA(ToolTip = "Your own values. Picking Custom keeps the current values; editing a liquid value of a preset switches to Custom."),
 	Water  UMETA(ToolTip = "Clear water (the plugin defaults)."),
-	Honey  UMETA(ToolTip = "Viscous, amber honey. First guess: M5 makes high viscosity stable, M6 adds the scattering look."),
-	Lava   UMETA(ToolTip = "Very viscous, dark lava. First guess: M5 makes high viscosity stable, M6 adds the glow."),
+	Honey  UMETA(ToolTip = "Thick, sticky, amber honey: flows slowly and piles up; translucent with a soft highlight."),
+	Lava   UMETA(ToolTip = "Very thick lava: even slower than honey; opaque, a dark crust with glowing cracks, lights its surroundings."),
 };
 
 /**
@@ -50,7 +50,7 @@ public:
 
 	/**
 	 * Values of a built-in liquid. Returns false for Custom (no values).
-	 * Water = the struct defaults (the tuned plugin defaults). Honey/Lava are first guesses, tuned in M5 (sim) and M6 (look).
+	 * Water = the struct defaults (the tuned plugin defaults). Honey/Lava simulation values tuned in M5 (B-034); look values in M6.
 	 */
 	static bool GetBuiltIn(EFluidPresetType Type, FFluidSimSettings& OutSimulation, FFluidLookSettings& OutLook);
 

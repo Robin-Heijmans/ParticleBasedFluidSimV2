@@ -32,6 +32,29 @@ namespace
         return X;
     }
 
+    // Fraction of a full neighbourhood (Poly6 kernel, integrated over the half space behind a flat wall) that lies
+    // behind a wall at Distance from the particle, for a kernel of radius Radius (B-034 wall friction). 0.5 at the wall,
+    // 0 from Radius away.
+    // Mirrors WallKernelFraction in FluidMath.usf.
+    float WallKernelFraction(float Distance, float Radius)
+    {
+        const float X = FMath::Clamp(Distance / Radius, 0.f, 1.f);
+        const float X2 = X * X;
+        // Antiderivative of (1 - x^2)^4, F(1) = 128/315.
+        const float F = X * (1.f + X2 * (-4.f / 3.f + X2 * (6.f / 5.f + X2 * (-4.f / 7.f + X2 * (1.f / 9.f)))));
+        return FMath::Max(0.5f - (315.f / 256.f) * F, 0.f);
+    }
+
+    // How much a wall or collider surface with outward unit Normal grips (wall friction, B-034): only surfaces that carry
+    // the liquid's weight. 1 for a floor, cos(tilt) for a tilted floor, 0 for vertical walls and ceilings, so a sticky
+    // liquid sticks and piles up on the ground but never climbs, coats or hangs on walls. Without gravity every surface
+    // grips. Mirrors WallGrip in FluidMath.usf.
+    float WallGrip(const FVector& Normal, const FVector& Gravity)
+    {
+        const double GravityLength = Gravity.Size();
+        return GravityLength > 1e-3 ? FMath::Clamp(float(FVector::DotProduct(Normal, -Gravity / GravityLength)), 0.f, 1.f) : 1.f;
+    }
+
     // Unit direction from particle A to particle B when they sit on top of each other.
     // Same pair -> same axis; swapping A and B flips the sign. Mirrors CoincidentDirection in FluidMath.usf.
     FVector CoincidentDirection(uint32 A, uint32 B)
@@ -54,7 +77,6 @@ void FFluidSimulationSystem::InitializeParticles(TArray<FParticle>& InParticles,
     SpatialLookup.SetNum(TableSize);
     StartIndices.SetNum(TableSize);
     NearDensities.Init(0.f, TableSize);
-    ExternalForces.Init(FVector::ZeroVector, TableSize);
 
     MinBounds = MinB;
     MaxBounds = MaxB;
@@ -69,15 +91,14 @@ void FFluidSimulationSystem::SetVolumeBounds(FVector& MinB, FVector& MaxB) {
 
 void FFluidSimulationSystem::StepSimulation(float DeltaTime, const FVector& LocalGravity) {
     if (Particles.IsEmpty()) return;
-    const float LookAheadTimeStep = 1.f / 120.f;
+    const float LookAheadTimeStep = FluidLookAheadTime; // the yield (ApplyViscosity) relies on it
 
-    // Only rotate gravity into the unscaled local space: its magnitude must not depend on the volume's scale.
+    // Gravity (already in local space) + external forces (B-006, same as the ExternalForces kernel in FluidMath.usf).
     for (int i = 0; i < Particles.Num(); i++) {
-        Particles[i].Velocity += (ExternalForces[i] + LocalGravity) * DeltaTime;
+        const FVector Acceleration = LocalGravity + ExternalForceAcceleration(Particles[i].Position, Particles[i].Velocity, DeltaTime);
+        Particles[i].Velocity += Acceleration * DeltaTime;
         Particles[i].PredictedPosition = Particles[i].Position + Particles[i].Velocity * LookAheadTimeStep;
     }
-    // Reset external forces
-    ExternalForces.Init(FVector::ZeroVector, TableSize);
     UpdateSpatialLookup(SmoothingRadius);
 
     for (int i = 0; i < Particles.Num(); i++) {
@@ -89,10 +110,7 @@ void FFluidSimulationSystem::StepSimulation(float DeltaTime, const FVector& Loca
         Particles[i].Velocity += CalculatePressureForce(Particles[i].PredictedPosition, i) * DeltaTime;
     }
 
-    for (int i = 0; i < Particles.Num(); i++) {
-        FVector ViscosityForce = CalculateViscosityForce(Particles[i].PredictedPosition, i);
-        Particles[i].Velocity += ViscosityForce * DeltaTime;
-    }
+    ApplyViscosity(DeltaTime, LocalGravity);
 
     for (int i = 0; i < Particles.Num(); i++) {
         Particles[i].Position += Particles[i].Velocity * DeltaTime;
@@ -108,7 +126,14 @@ void FFluidSimulationSystem::ApplySettings(FFluidSimSettings& settings) {
     CollisionDampening = settings.CollisionDampening;
     SmoothingRadius = settings.SmoothingRadius;
     ViscosityStrength = settings.ViscosityStrength;
+    WallFriction = settings.WallFriction;
+    YieldStrength = settings.YieldStrength;
     PenetrationStrength = settings.PenetrationStrength;
+}
+
+void FFluidSimulationSystem::SetFrameInputs(const TArray<FFluidCollider>& InColliders, const TArray<FFluidForceGPU>& InForces) {
+    FrameColliders = InColliders;
+    FrameForces = InForces;
 }
 
 void FFluidSimulationSystem::ResolveCollisions(FParticle& particle, const int Index) {
@@ -258,26 +283,243 @@ FVector FFluidSimulationSystem::CalculatePressureForce(const FVector& Position, 
     return PressureForce / FMath::Max(Density, MinDensity);
 }
 
-FVector FFluidSimulationSystem::CalculateViscosityForce(const FVector& Position, const int Index) {
-    FVector ViscosityForce = FVector::ZeroVector; 
-    FIntVector CentreCoords = PositionToCellCoords(Position, SmoothingRadius);
-    for (const auto& cellOffset : Offsets3D) {
-        uint32 Key = GetKeyFromHash(HashCell(CentreCoords + cellOffset));
-        uint32 StartIndex = StartIndices[Key];
-        for (uint32 i = StartIndex; i < TableSize; i++) {
-            if (SpatialLookup[i].Key != Key) break;
-            int ParticleIndex = SpatialLookup[i].ParticleIndex;
-            if (ParticleIndex == Index) continue;
-            FVector Offset = Particles[ParticleIndex].PredictedPosition - Position;
-            float SqrDistance = FVector::DotProduct(Offset, Offset);
-            if (SqrDistance <= (SmoothingRadius * SmoothingRadius)) {
-                float Distance = FMath::Sqrt(SqrDistance);
-                float Influence = SmoothingKernelViscosity(Distance, SmoothingRadius);
-                ViscosityForce += (Particles[ParticleIndex].Velocity - Particles[Index].Velocity) * Influence;
+// Viscosity, wall friction and yield (B-034), mirrors ViscosityIteration in FluidMath.usf. With W = sum of the Poly6
+// weights of the neighbours, S = sum_j W_ij * v_j, Mu = ViscosityStrength * dt and the ghost walls (weight Wg, weighted
+// velocity G = the normal part of the particle's own velocity, see AddBoundaryGhosts):
+//  - explicit (FluidViscosityIterations == 0, e.g. water): v' = (v + Mu (S - W v + G)) / (1 + Mu Wg). Without ghosts this
+//    is exactly the pre-M5 viscosity v += dt * ViscosityStrength * sum_j W_ij * (v_j - v_i).
+//  - implicit: backward Euler v' = v + Mu sum_j W_ij (v'_j - v'_i) - (ghost drag), solved with Jacobi iterations
+//    v'_(k+1) = (v + Mu (S(v'_k) + G(v'_k))) / (1 + Mu (W + Wg)). Each iteration is a weighted average with positive weights
+//    of the velocity before the viscosity, the neighbours' velocities and the ghosts, so it cannot overshoot or blow up
+//    however high the viscosity is. It works on wall-admissible velocities (WallAdmissibleVelocity, box walls and
+//    colliders): the part of a velocity that goes into a wall or collider further than the particle can travel this step
+//    is cancelled there in the collision step anyway, and spreading it to the neighbours made thick liquids climb up the
+//    walls and corners and squashed them flat on colliders. A prepare step limits the velocities and keeps the cut-off part
+//    (Excess); every iteration but the last limits its result again; the last adds Excess back, so the collision bounces
+//    exactly as before.
+//  - yield (last implicit iteration, YieldStrength > 0): the speed is reduced by up to YieldStrength * dt * Support and
+//    set to 0 below that: the soft threshold that is the implicit step of a yield stress (Bingham), so resting liquid stays
+//    at rest until pushed harder than YieldStrength, and moving liquid stops in finite time instead of creeping forever.
+//    Support (0..1) = (|pressure acceleration this step| + |push from a wall|) / |gravity|: how firmly the particle is held
+//    up, so free-falling liquid is hardly slowed. Only applied once per step (in every iteration it would add up).
+// All particles read the velocities of the previous iteration (Jacobi, like the GPU).
+void FFluidSimulationSystem::ApplyViscosity(float DeltaTime, const FVector& LocalGravity) {
+    if (ViscosityStrength <= 0.f && YieldStrength <= 0.f) return;
+    const int32 Num = Particles.Num();
+    const uint32 Iterations = FluidViscosityIterations(ViscosityStrength, TargetDensity, DeltaTime, YieldStrength);
+    const bool bImplicit = Iterations > 0;
+    const float Mu = ViscosityStrength * DeltaTime;
+    const float GravityLength = FMath::Max(float(LocalGravity.Size()), 1.f);
+
+    ViscosityStart.SetNumUninitialized(Num);
+    ViscosityIn.SetNumUninitialized(Num);
+    ViscosityOut.SetNumUninitialized(Num);
+    ViscosityExcess.SetNumUninitialized(Num);
+    for (int32 i = 0; i < Num; i++) {
+        // Implicit: the prepare pass of the GPU (ViscosityPrepare).
+        const FVector Raw = Particles[i].Velocity;
+        const FVector Admissible = bImplicit ? WallAdmissibleVelocity(Particles[i].PredictedPosition, Raw, DeltaTime) : Raw;
+        ViscosityStart[i] = Admissible;
+        ViscosityIn[i] = Admissible;
+        ViscosityExcess[i] = Raw - Admissible;
+    }
+
+    const float SqrRadius = SmoothingRadius * SmoothingRadius;
+    const uint32 NumPasses = FMath::Max(Iterations, 1u);
+    for (uint32 Pass = 0; Pass < NumPasses; Pass++) {
+        const bool bLastPass = Pass + 1 == NumPasses;
+        const bool bApplyYield = bImplicit && YieldStrength > 0.f && bLastPass;
+        for (int32 Index = 0; Index < Num; Index++) {
+            const FVector Position = Particles[Index].PredictedPosition;
+            FVector WeightedVelocity = FVector::ZeroVector;
+            float WeightSum = 0.f;
+            FIntVector CentreCoords = PositionToCellCoords(Position, SmoothingRadius);
+            for (const auto& cellOffset : Offsets3D) {
+                uint32 Key = GetKeyFromHash(HashCell(CentreCoords + cellOffset));
+                uint32 StartIndex = StartIndices[Key];
+                for (uint32 i = StartIndex; i < TableSize; i++) {
+                    if (SpatialLookup[i].Key != Key) break;
+                    int ParticleIndex = SpatialLookup[i].ParticleIndex;
+                    if (ParticleIndex == Index) continue;
+                    FVector Offset = Particles[ParticleIndex].PredictedPosition - Position;
+                    float SqrDistance = FVector::DotProduct(Offset, Offset);
+                    if (SqrDistance <= SqrRadius) {
+                        const float Influence = SmoothingKernelViscosity(FMath::Sqrt(SqrDistance), SmoothingRadius);
+                        WeightedVelocity += ViscosityIn[ParticleIndex] * Influence; // implicit: already wall-admissible
+                        WeightSum += Influence;
+                    }
+                }
             }
+
+            const FVector V0 = ViscosityStart[Index];
+
+            float GhostWeight = 0.f;
+            FVector Ghost = FVector::ZeroVector;
+            if (WallFriction > 0.f) {
+                AddBoundaryGhosts(Position, ViscosityIn[Index], LocalGravity, GhostWeight, Ghost);
+            }
+
+            if (!bImplicit) {
+                ViscosityOut[Index] = (V0 + WeightedVelocity * Mu - V0 * (Mu * WeightSum) + Ghost * Mu) / (1.f + Mu * GhostWeight);
+                continue;
+            }
+
+            FVector V = (V0 + (WeightedVelocity + Ghost) * Mu) / (1.f + Mu * (WeightSum + GhostWeight));
+            if (!bLastPass) {
+                ViscosityOut[Index] = WallAdmissibleVelocity(Position, V, DeltaTime);
+                continue;
+            }
+
+            const FVector Excess = ViscosityExcess[Index]; // into a wall or collider, cancelled there in ResolveCollisions / ResolveColliders
+            if (bApplyYield) {
+                // Pressure acceleration of this step: velocity after the pressure step minus the velocity the predicted
+                // position was made with (StepSimulation: Predicted = Position + Velocity * FluidLookAheadTime).
+                const FVector VelocityBeforePressure = (Position - Particles[Index].Position) / FluidLookAheadTime;
+                const FVector PressureAcceleration = (V0 + Excess - VelocityBeforePressure) / DeltaTime;
+                const float Support = FMath::Clamp(float(PressureAcceleration.Size() + Excess.Size() / DeltaTime) / GravityLength, 0.f, 1.f);
+                const float Limit = YieldStrength * DeltaTime * Support;
+                const float Speed = float(V.Size());
+                V *= Speed > Limit ? 1.f - Limit / Speed : 0.f;
+            }
+
+            ViscosityOut[Index] = V + Excess;
+        }
+        Swap(ViscosityIn, ViscosityOut);
+    }
+    for (int32 i = 0; i < Num; i++) {
+        Particles[i].Velocity = ViscosityIn[i];
+    }
+}
+
+void FFluidSimulationSystem::ColliderSurface(const FFluidCollider& Collider, const FVector& Position, float& OutDistance, FVector& OutNormal) {
+    // Mirrors ColliderSurface in FluidMath.usf.
+    const FVector3f Q = FVector3f(Collider.LocalToShape.TransformPosition(FVector3f(Position)));
+    FVector3f DeltaShape = FVector3f::ZeroVector;           // outside: from the closest surface point to Q
+    FVector3f NormalShape = FVector3f(0.f, 0.f, 1.f);       // inside: outward normal
+    bool bInside;
+    if (Collider.Shape == EFluidColliderShape::Box) {
+        const FVector3f E = Collider.Extent;
+        bInside = FMath::Abs(Q.X) <= E.X && FMath::Abs(Q.Y) <= E.Y && FMath::Abs(Q.Z) <= E.Z;
+        if (bInside) {
+            // Leave through the face with the smallest penetration, measured in local units (same as ResolveCollider).
+            int BestAxis = 0;
+            float BestDepth = TNumericLimits<float>::Max();
+            for (int Axis = 0; Axis < 3; Axis++) {
+                FVector3f AxisVec = FVector3f::ZeroVector;
+                AxisVec[Axis] = 1.f;
+                const float Depth = (E[Axis] - FMath::Abs(Q[Axis])) * FVector3f(Collider.ShapeToLocal.TransformVector(AxisVec)).Size();
+                if (Depth < BestDepth) { BestDepth = Depth; BestAxis = Axis; }
+            }
+            NormalShape = FVector3f::ZeroVector;
+            NormalShape[BestAxis] = Q[BestAxis] < 0.f ? -1.f : 1.f;
+        }
+        else {
+            DeltaShape = Q - FVector3f(FMath::Clamp(Q.X, -E.X, E.X), FMath::Clamp(Q.Y, -E.Y, E.Y), FMath::Clamp(Q.Z, -E.Z, E.Z));
         }
     }
-    return ViscosityForce * ViscosityStrength;
+    else {
+        FVector3f Closest = FVector3f::ZeroVector;
+        if (Collider.Shape == EFluidColliderShape::Capsule) {
+            Closest.Z = FMath::Clamp(Q.Z, -Collider.Extent.X, Collider.Extent.X);
+        }
+        const FVector3f Offset = Q - Closest;
+        const float OffsetLength = Offset.Size();
+        bInside = OffsetLength <= 1.f;
+        if (bInside) NormalShape = OffsetLength > 1e-6f ? Offset / OffsetLength : FVector3f(0.f, 0.f, 1.f);
+        else DeltaShape = Offset * (1.f - 1.f / OffsetLength);
+    }
+    // Normals transform with the inverse transpose of ShapeToLocal (as in ResolveCollider).
+    const FMatrix44f NormalMatrix = Collider.LocalToShape.GetTransposed();
+    if (bInside) {
+        OutDistance = 0.f;
+        OutNormal = FVector(FVector3f(NormalMatrix.TransformVector(NormalShape)).GetSafeNormal());
+    }
+    else {
+        OutDistance = FVector3f(Collider.ShapeToLocal.TransformVector(DeltaShape)).Size();
+        OutNormal = FVector(FVector3f(NormalMatrix.TransformVector(DeltaShape)).GetSafeNormal());
+    }
+}
+
+FVector FFluidSimulationSystem::WallAdmissibleVelocity(const FVector& Predicted, const FVector& Velocity, float DeltaTime) const {
+    // Mirrors WallAdmissibleVelocity in FluidMath.usf: box walls, then every collider.
+    FVector Result;
+    for (int Axis = 0; Axis < 3; Axis++) {
+        const double Lo = FMath::Min(MinBounds[Axis] - Predicted[Axis], 0.0) / DeltaTime;
+        const double Hi = FMath::Max(MaxBounds[Axis] - Predicted[Axis], 0.0) / DeltaTime;
+        Result[Axis] = FMath::Clamp(Velocity[Axis], Lo, Hi);
+    }
+    for (const FFluidCollider& Collider : FrameColliders) {
+        float Distance;
+        FVector Normal;
+        ColliderSurface(Collider, Predicted, Distance, Normal);
+        const double NormalSpeed = FVector::DotProduct(Result, Normal);
+        const double MinNormalSpeed = -Distance / DeltaTime;
+        if (NormalSpeed < MinNormalSpeed) Result += Normal * (MinNormalSpeed - NormalSpeed);
+    }
+    return Result;
+}
+
+void FFluidSimulationSystem::AddBoundaryGhosts(const FVector& Position, const FVector& Velocity, const FVector& LocalGravity, float& Weight, FVector& Ghost) const {
+    // Mirrors AddBoundaryGhosts / AddWallGhost in FluidMath.usf: one ghost wall per wall or collider within the friction
+    // layer, weight of ghost particles at rest density (divided by the layer fraction) times WallGrip, moving with the
+    // particle's normal velocity so only motion along the wall is braked.
+    const float LayerRadius = FluidWallFrictionLayer * SmoothingRadius;
+    auto AddWallGhost = [&](float Distance, const FVector& Normal) {
+        const float Fraction = WallKernelFraction(Distance, LayerRadius);
+        if (Fraction <= 0.f) return;
+        const float W = TargetDensity * WallFriction * Fraction / FluidWallFrictionLayer * WallGrip(Normal, LocalGravity);
+        Weight += W;
+        Ghost += Normal * (FVector::DotProduct(Normal, Velocity) * W);
+    };
+    // Box walls of the volume.
+    for (int Axis = 0; Axis < 3; Axis++) {
+        FVector Normal = FVector::ZeroVector;
+        Normal[Axis] = 1.0;
+        AddWallGhost(float(Position[Axis] - MinBounds[Axis]), Normal);
+        AddWallGhost(float(MaxBounds[Axis] - Position[Axis]), -Normal);
+    }
+    // Colliders: distance (local units) from the surface, 0 inside (the particle is pushed out this step).
+    for (const FFluidCollider& Collider : FrameColliders) {
+        float Distance;
+        FVector Normal;
+        ColliderSurface(Collider, Position, Distance, Normal);
+        AddWallGhost(Distance, Normal);
+    }
+}
+
+FVector FFluidSimulationSystem::ExternalForceAcceleration(const FVector& Position, const FVector& Velocity, float DeltaTime) const {
+    // Mirrors ExternalForceAcceleration in FluidMath.usf (see FFluidForceGPU).
+    FVector3f Total = FVector3f::ZeroVector;
+    const FVector3f P(Position);
+    const FVector3f V(Velocity);
+    for (const FFluidForceGPU& Force : FrameForces) {
+        const FVector3f Q = Force.LocalToRegion.TransformPosition(P);
+        FVector3f Acceleration;
+        float EdgeFraction;
+        if (Force.Shape == EFluidForceShape::Radial) {
+            EdgeFraction = Q.Size();
+            if (EdgeFraction >= 1.f) continue;
+            const FVector3f Offset = P - Force.CentreLocal;
+            const float Length = Offset.Size();
+            Acceleration = (Length > 1e-6f ? Offset / Length : FVector3f(0.f, 0.f, 1.f)) * Force.Strength;
+        }
+        else {
+            EdgeFraction = Q.GetAbsMax();
+            if (EdgeFraction > 1.f) continue;
+            Acceleration = Force.AccelerationLocal;
+        }
+        Acceleration *= FMath::Lerp(1.f, 1.f - EdgeFraction, Force.Falloff);
+        if (Force.TargetSpeed > 0.f) {
+            const float Magnitude = Acceleration.Size();
+            if (Magnitude <= 1e-6f) continue;
+            const FVector3f Push = Acceleration / Magnitude;
+            const float Room = Force.TargetSpeed - FVector3f::DotProduct(V, Push);
+            if (Room <= 0.f) continue;
+            Acceleration = Push * FMath::Min(Magnitude, Room / FMath::Max(DeltaTime, 1e-6f));
+        }
+        Total += Acceleration;
+    }
+    return FVector(Total);
 }
 
 FIntVector FFluidSimulationSystem::PositionToCellCoords(const FVector& Position, const float& Radius) {
@@ -296,27 +538,6 @@ uint32 FFluidSimulationSystem::HashCell(const FIntVector& CellCoords) {
 uint32 FFluidSimulationSystem::GetKeyFromHash(const uint32& Hash) {
     return Hash % TableSize;
 }
-
-void FFluidSimulationSystem::ApplyExternalForce(const FVector& Location, const float& ForceAmplifier, const float& radius) {
-    FIntVector CentreCoords = PositionToCellCoords(Location, SmoothingRadius);
-    
-    for (const auto& cellOffset : Offsets3D) {
-        uint32 Key = GetKeyFromHash(HashCell(CentreCoords + cellOffset));
-        uint32 StartIndex = StartIndices[Key];
-        for (uint32 i = StartIndex; i < TableSize; i++) {
-            if (SpatialLookup[i].Key != Key) break;
-            int ParticleIndex = SpatialLookup[i].ParticleIndex;
-            FVector Offset = Particles[ParticleIndex].PredictedPosition - Location;
-            float SqrDistance = FVector::DotProduct(Offset, Offset);
-            if (SqrDistance <= (radius * radius)) {
-                float Distance = FMath::Sqrt(SqrDistance);
-                FVector Direction = Distance == 0 ? FVector::UpVector : Offset / Distance;
-                ExternalForces[ParticleIndex] += ForceAmplifier * Direction;
-            }
-        }
-    }
-}
-
 
 void FFluidSimulationSystem::ResolveColliders(const TArray<FFluidCollider>& Colliders) {
     for (const FFluidCollider& Collider : Colliders) {

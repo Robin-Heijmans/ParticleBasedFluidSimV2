@@ -40,7 +40,7 @@ namespace Shaders
     IMPLEMENT_GLOBAL_SHADER(FFluidScanAddBlockOffsets,                  "/Shaders/Compute/CountingSort.usf", "AddBlockOffsets", SF_Compute);
     IMPLEMENT_GLOBAL_SHADER(FFluidMathCalculateDensity,                 "/Shaders/Compute/FluidMath.usf", "CalculateDensity", SF_Compute);
     IMPLEMENT_GLOBAL_SHADER(FFluidMathCalculatePressureForce,           "/Shaders/Compute/FluidMath.usf", "CalculatePressureForce", SF_Compute);
-    IMPLEMENT_GLOBAL_SHADER(FFluidMathCalculateViscosityForce,          "/Shaders/Compute/FluidMath.usf", "CalculateViscosityForce", SF_Compute);
+    IMPLEMENT_GLOBAL_SHADER(FFluidMathViscosityIteration,               "/Shaders/Compute/FluidMath.usf", "ViscosityIteration", SF_Compute);
     IMPLEMENT_GLOBAL_SHADER(FFluidMathUpdatePositions,                  "/Shaders/Compute/FluidMath.usf", "UpdatePositions", SF_Compute);
 
     // ... add new implemenations here
@@ -243,9 +243,10 @@ namespace FluidMathDispatch
         return AddParticlePass<Shaders::FFluidMathCalculatePressureForce>(GraphBuilder, GlobalShaderMap, Params, RDG_EVENT_NAME("Atlas CalculatePressureForce"));
     }
 
-    FRDGPassRef CalculateViscosityForce(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params)
+    FRDGPassRef ViscosityIteration(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidViscosityParams& Params, uint32 Iteration, uint32 NumIterations)
     {
-        return AddParticlePass<Shaders::FFluidMathCalculateViscosityForce>(GraphBuilder, GlobalShaderMap, Params, RDG_EVENT_NAME("Atlas CalculateViscosityForce"));
+        return AddParticlePass<Shaders::FFluidMathViscosityIteration>(GraphBuilder, GlobalShaderMap, Params,
+            Params.ViscosityExplicit ? RDG_EVENT_NAME("Atlas Viscosity (explicit)") : RDG_EVENT_NAME("Atlas Viscosity (implicit %u/%u)", Iteration + 1, NumIterations));
     }
 
     FRDGPassRef UpdatePositions(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params)
