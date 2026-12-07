@@ -12,7 +12,27 @@
 #include "Runtime/Core/Public/Modules/ModuleManager.h"
 #include "Interfaces/IPluginManager.h"
 
+#include "AtlasDebug.h"
+#include "HAL/IConsoleManager.h"
+
 #define LOCTEXT_NAMESPACE "FParticleBasedFluidSimulationModule"
+
+namespace
+{
+	TAutoConsoleVariable<int32> CVarAtlasDebug(
+		TEXT("Atlas.Debug"),
+		0,
+		TEXT("Fluid plugin debug output (on-screen volume stats, unsupported collider notices).\n")
+		TEXT(" 0: OFF (default);")
+		TEXT(" 1: ON."),
+		ECVF_Default);
+}
+
+bool AtlasDebug::IsEnabled()
+{
+	// GetInt reads the shadow value: fine from any thread for a debug toggle.
+	return CVarAtlasDebug->GetInt() != 0;
+}
 
 void FParticleBasedFluidSimulationModule::StartupModule()
 {
