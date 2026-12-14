@@ -14,9 +14,12 @@
 // Space convention (scale invariant):
 // Particles and the density map live in the UNSCALED local space of the Bounds box,
 // [Bounds.MinBounds, Bounds.MaxBounds]. The camera ray is moved into that local space once (through
-// Environment.CubeWorldToLocal, incl. rotation and scale) and normalised there. Marching, step sizes,
-// optical depth (density * DensityMultiplier * local distance) and refraction are in local units, so a
-// scaled volume looks like the same fluid, just bigger.
+// Environment.CubeWorldToLocal, incl. rotation and scale) and normalised there. Marching, step sizes and
+// refraction are in local units, so a scaled volume has the same shape, just bigger.
+// Optical depth (B-035) is physical: fill fraction (density * DensityMultiplier, with DensityMultiplier =
+// 1 / TargetDensity, ~1 inside the liquid) * Absorption (per world metre, Environment.ExtinctionCoeff) * the WORLD
+// length of the path in metres (local distance * MetresPerLocal(direction)). So the same depth of liquid in the world
+// has the same tint whatever the volume's scale, Scale Mode or particle spacing.
 // Lighting (sky, sun, scene colour behind/around the water) is looked up in world space.
 // Scene depth is converted to a local distance along the ray, so fluid behind geometry is hidden.
 // ---------
@@ -112,6 +115,7 @@ float Roughness;
 float3 ScatteringColor;   // Scattering: albedo of the light scattered inside the body
 float3 EmissiveColor;     // Emissive: glow hue at medium heat, largest channel 1
 float EmissiveIntensity;  // Emissive: nits of the hottest glow
+float EmissiveExposureIndependence; // Emissive: 0 = physical nits, 1 = same on-screen brightness at any exposure
 float CrustAmount;        // Emissive: 0 = all molten, 1 = mostly crust
 float CrustScale;         // Emissive: crust plate size, local units
 float3 CrustColor;        // Emissive: crust albedo
@@ -131,6 +135,10 @@ float3 LocalToWorldDir(float3 LocalDir) { return normalize(mul(float4(LocalDir, 
 float3 LocalToWorldNormal(float3 LocalNormal) { return normalize(mul(Environment.CubeWorldToLocal, float4(LocalNormal, 0)).xyz); }
 
 float3 BoxSize() { return Bounds.MaxBounds - Bounds.MinBounds; }
+
+// B-035: world metres per local unit along a local direction (UE world units are centimetres). Direction dependent for a
+// non-uniformly scaled volume; 0.01 * scale for a uniform one; 0.01 in Extend Area (Bounds has world scale 1).
+float MetresPerLocal(float3 LocalDir) { return 0.01 * length(mul(float4(LocalDir, 0), Environment.CubeLocalToWorld).xyz); }
 
 float3 TexelSize() { return BoxSize() / float3(DensityMapSize); }
 
@@ -319,7 +327,10 @@ float FresnelSchlick(float CosTheta, float F0)
 }
 
 // Sun highlight on the fluid surface (GGX, Schlick Fresnel). N and V (towards the eye) in world space.
-float3 SunSpecular(float3 N, float3 V, float SurfaceRoughness, float F0)
+// GrazingScale scales the grazing-angle part of the Fresnel term (1 = plain Schlick). B-036: a rough surface such as
+// lava crust passes Pow2(1 - Roughness): without it the GGX lobe of a rough surface viewed against the sun at a grazing
+// angle gives a bright sheen that made the dark crust look grey-white.
+float3 SunSpecular(float3 N, float3 V, float SurfaceRoughness, float F0, float GrazingScale = 1.0)
 {
     float3 L, E;
     if (!GetSun(L, E)) return 0;
@@ -331,7 +342,7 @@ float3 SunSpecular(float3 N, float3 V, float SurfaceRoughness, float F0)
     const float a2 = Pow4(SurfaceRoughness);
     const float d = (NoH * a2 - NoH) * NoH + 1;
     const float D = a2 / (PI * d * d);
-    const float F = FresnelSchlick(dot(V, H), F0);
+    const float F = F0 + (1 - F0) * pow(1 - saturate(dot(V, H)), 5) * GrazingScale;
     // Smith-GGX visibility (height correlated, approximate)
     const float a = Pow2(SurfaceRoughness);
     const float Vis = 0.5 / (NoL * (NoV * (1 - a) + a) + NoV * (NoL * (1 - a) + a));
@@ -512,6 +523,8 @@ SurfaceInfo FindNextSurface(float3 origin, float3 RayDir, bool findNextFluidEntr
     }
 
     num_steps += localSteps;
+    // B-035: optical depth in fill fraction * world metres (Absorption is per metre).
+    info.densityAlongRay *= MetresPerLocal(RayDir);
     return info;
 }
 
@@ -550,7 +563,7 @@ float3 CalculateNormal(float3 pos)
     return normalize(volumeNormal * (1 - faceWeight) + faceNormal * (faceWeight));
 }
 
-// Optical depth along a ray (local space), limited to maxDst.
+// Optical depth along a ray (local space), limited to maxDst. Returned in fill fraction * world metres (B-035).
 float CalculateDensityAlongRay(float3 RayPos, float3 RayDir, float stepSize, float maxDst, inout uint num_steps)
 {
     // Test for non-normalize ray and return 0 in that case.
@@ -587,7 +600,7 @@ float CalculateDensityAlongRay(float3 RayPos, float3 RayDir, float stepSize, flo
 #endif
     }
 
-    return opticalDepth;
+    return opticalDepth * MetresPerLocal(RayDir); // B-035: fill fraction * world metres
 }
 
 // Calculate the proportion of light that is reflected at the boundary between two media (via the fresnel equations)
@@ -727,13 +740,21 @@ float ValueNoise(float3 P)
 // Two octaves of value noise, in [0, 1].
 float Fbm2(float3 P) { return ValueNoise(P) * 0.667 + ValueNoise(P * 2.03 + 17.1) * 0.333; }
 
-// Cellular (Worley) noise: distances to the nearest and second nearest feature point. F2 - F1 is 0 on the border
-// between two cells: the cracks between crust plates.
-float2 Worley(float3 P)
+// Cellular (Worley) noise: distances to the nearest and second nearest feature point (F1, F2) and the vectors to them
+// (D1, D2 = feature point - P). F2 - F1 is 0 on the border between two cells: the cracks between crust plates.
+struct FCells
+{
+    float F1;
+    float F2;
+    float3 D1;
+    float3 D2;
+};
+FCells Worley(float3 P)
 {
     const int3 I = int3(floor(P));
     const float3 F = P - float3(I);
-    float F1 = 8, F2 = 8;
+    FCells C;
+    C.F1 = 8; C.F2 = 8; C.D1 = 0; C.D2 = 0;
     for (int z = -1; z <= 1; z++)
     for (int y = -1; y <= 1; y++)
     for (int x = -1; x <= 1; x++)
@@ -741,10 +762,22 @@ float2 Worley(float3 P)
         const int3 O = int3(x, y, z);
         const float3 D = float3(O) + 0.15 + 0.7 * Hash33(I + O) - F;
         const float DSq = dot(D, D);
-        if (DSq < F1) { F2 = F1; F1 = DSq; }
-        else if (DSq < F2) { F2 = DSq; }
+        if (DSq < C.F1) { C.F2 = C.F1; C.D2 = C.D1; C.F1 = DSq; C.D1 = D; }
+        else if (DSq < C.F2) { C.F2 = DSq; C.D2 = D; }
     }
-    return sqrt(float2(F1, F2));
+    C.F1 = sqrt(C.F1);
+    C.F2 = sqrt(C.F2);
+    return C;
+}
+// Gradient of F2 - F1 with respect to P (d|D|/dP = -D/|D|): points from the crack into the plate.
+float3 CellEdgeGradient(FCells C) { return C.D1 / max(C.F1, 1e-4) - C.D2 / max(C.F2, 1e-4); }
+
+// Rocky grain of the crust, in [0, 1], and its gradient (forward differences).
+float Grain(float3 P) { return ValueNoise(P * 5.0) * 0.6 + ValueNoise(P * 11.3 + 3.7) * 0.4; }
+float3 GrainGradient(float3 P, float G0)
+{
+    const float E = 0.04;
+    return float3(Grain(P + float3(E, 0, 0)) - G0, Grain(P + float3(0, E, 0)) - G0, Grain(P + float3(0, 0, E)) - G0) / E;
 }
 
 // Glow colour for a heat in [0, 1]: deep red when cool, EmissiveColor (orange) at medium heat, yellow-white when hottest,
@@ -754,11 +787,21 @@ float3 HeatColor(float Heat)
     return pow(max(EmissiveColor, 1e-4), lerp(3.0, 0.25, Heat));
 }
 
-// Brightness of the glow for a heat in [0, 1] (nits, pre-exposed). Steep, like thermal radiation: the crust is all but
-// black, the cracks are bright.
+// B-036: scene-colour units per nit of glow. EmissiveExposureIndependence 0: View.PreExposure (physical, the glow follows
+// auto exposure: blinding in a dark scene, faint in sunlight). 1: a fixed reference, the pre-exposure of a dimly lit room
+// (EV100 ~1.5), so the glow looks the same on screen in any scene. Blended in log space.
+static const float GlowReferenceExposure = 0.3;
+float GlowExposure()
+{
+    const float A = saturate(EmissiveExposureIndependence);
+    return exp2(lerp(log2(max(View.PreExposure, 1e-10)), log2(GlowReferenceExposure), A));
+}
+
+// Brightness of the glow for a heat in [0, 1] (pre-exposed scene units). Steep, like thermal radiation: the crust is all
+// but black, the cracks are bright.
 float3 Emission(float Heat)
 {
-    return HeatColor(Heat) * (EmissiveIntensity * Heat * Heat * Heat) * View.PreExposure;
+    return HeatColor(Heat) * (EmissiveIntensity * Heat * Heat * Heat) * GlowExposure();
 }
 
 // Local fluid thickness under a surface point, measured along -NormalLocal (inwards), in texels, up to 12.
@@ -779,9 +822,6 @@ float ThicknessTexels(float3 PosLocal, float3 NormalLocal)
 float3 ShadeEmissive(float3 RayPos, float3 RayDir, FPixelContext Ctx, float Jitter, float SceneDst, out float FirstSurfaceDst)
 {
     FirstSurfaceDst = BigDistance;
-    float3 PosLocal;
-    float3 NormalLocal;
-    float Thickness;
     if (FluidContains(RayPos))
     {
         // Camera inside the lava: only the glow of the hot inside.
@@ -792,54 +832,71 @@ float3 ShadeEmissive(float3 RayPos, float3 RayDir, FPixelContext Ctx, float Jitt
     const SurfaceInfo Surface = FindNextSurface(RayPos, RayDir, true, Jitter, SceneDst, NumSteps);
     if (!Surface.foundSurface) return Ctx.Scene;
     FirstSurfaceDst = length(Surface.pos - RayPos);
-    PosLocal = Surface.pos;
-    NormalLocal = CalculateNormal(PosLocal);
+    const float3 PosLocal = Surface.pos;
+    float3 NormalLocal = CalculateNormal(PosLocal);
     if (dot(NormalLocal, RayDir) > 0) NormalLocal = -NormalLocal;
-    Thickness = ThicknessTexels(PosLocal, NormalLocal);
+    // 0 for thin streams and drops, 1 for a pool or a thick body (thickness in texels: a pool reads 12).
+    const float Thick = smoothstep(2.0, 11.0, ThicknessTexels(PosLocal, NormalLocal));
+    const float Thin = 1 - Thick;
+    // Faces pointing up cool fastest and crust over; the sides and underside of the flow stay hotter.
+    const float Up = saturate(NormalLocal.z * 0.5 + 0.5);
 
     // --- Crust pattern: 3D cellular noise in local space (scales and rotates with the volume), slowly churned by a
-    // time-varying domain warp and drifting, so the plates seem to move with the flow. (No velocity field is available
-    // to the renderer; real advection would need one.)
+    // time-varying domain warp and drifting, so the plates seem to move with the flow. (The renderer has no velocity
+    // field: real advection, or a brighter glow where the flow is fast, would need one.)
     const float Time = View.GameTime * FlowSpeed;
     const float3 Q = PosLocal / CrustScale;
     const float3 WarpTime = float3(0, 0, Time * 0.06);
     const float3 Warp = float3(Fbm2(Q * 0.8 + WarpTime), Fbm2(Q * 0.8 + float3(5.2, 1.3, 9.1) + WarpTime), Fbm2(Q * 0.8 + float3(2.1, 7.7, 3.4) - WarpTime)) - 0.5;
     const float3 QW = Q + Warp * 0.9 + float3(Time * 0.02, Time * 0.013, 0);
-    const float2 Cells = Worley(QW);
-    const float Edge = Cells.y - Cells.x;   // 0 on a crack
+    const FCells Cells = Worley(QW);
+    const float Edge = Cells.F2 - Cells.F1;   // 0 on a crack
 
-    // Thin streams/drops stay molten (Thickness in texels: a pool reads 12, a thin stream a few).
-    const float Thin = 1 - smoothstep(3.0, 10.0, Thickness);
-    // Faces pointing up cool fastest and crust over; the sides and underside of the flow stay hotter.
-    const float Up = saturate(NormalLocal.z * 0.5 + 0.5);
-    // Crack width shrinks as the crust grows; CrustAmount 0 = no crust at all. It also varies along the cracks, so some
-    // close up (the crust is one piece there) and others open wider.
+    // How much of the surface is crust: CrustAmount on a thick, flat-topped body; much less on thin streams and drops
+    // (the crust is torn apart there) and a little less on the sides of the flow.
+    const float Coverage = saturate(CrustAmount * lerp(0.4, 1.15, Thick) * lerp(0.85, 1.0, Up));
+    // Crack width (in cell units): narrow where the crust covers most, varying along the cracks so some close up (the
+    // crust is one piece there) and others open wider.
     const float CrackNoise = Fbm2(QW * 1.7 + 31.7);
-    const float CrackWidth = lerp(0.25, 0.02, CrustAmount) * lerp(0.1, 1.5, smoothstep(0.25, 0.75, CrackNoise));
-    const float Plate = smoothstep(CrackWidth * 0.5, CrackWidth, Edge);
-    const float CrustCover = saturate(CrustAmount * 3);
-    const float Crust = Plate * CrustCover * (1 - Thin) * lerp(0.75, 1.0, Up);
+    const float CrackWidth = lerp(0.35, 0.025, Coverage) * lerp(0.25, 1.4, smoothstep(0.2, 0.8, CrackNoise));
+    const float PlateT = saturate((Edge - CrackWidth * 0.5) / (CrackWidth * 0.5));
+    const float Plate = PlateT * PlateT * (3 - 2 * PlateT);
+    const float Crust = Plate * saturate(Coverage * 4);   // CrustAmount 0: no crust at all
 
-    // Heat in [0, 1]: molten lava churns between orange and yellow (hotter when thin), crust is nearly cold apart from a
-    // dim red rim along its cracks.
+    // Heat in [0, 1]. Molten lava (cracks, thin streams): orange to yellow-white, hottest in the middle of a narrow crack
+    // and where the flow is thin. Crust: cold, apart from a dim red glow seeping out along the crack edges.
     const float Churn = Fbm2(QW * 2.3 + float3(0, 0, Time * 0.1));
-    const float MoltenHeat = saturate(0.45 + 0.3 * Churn + 0.25 * Thin);
-    const float Rim = 1 - smoothstep(CrackWidth, CrackWidth * 3, Edge);
-    const float CrustHeat = 0.1 * Churn + 0.3 * Rim;
+    const float CrackCore = 1 - smoothstep(0, CrackWidth * 0.6, Edge);
+    const float MoltenHeat = saturate(0.55 + 0.2 * Churn + 0.2 * CrackCore * Coverage + 0.2 * Thin);
+    const float Rim = 1 - smoothstep(CrackWidth, CrackWidth * 2.5, Edge);
+    const float CrustHeat = 0.06 * Churn + 0.3 * Rim;
     const float Heat = lerp(MoltenHeat, CrustHeat, Crust);
 
-    // --- Surface lighting (world space): rough, nearly black dielectric. The crust gets a rocky bump from the warp.
-    const float3 BumpLocal = Warp - dot(Warp, NormalLocal) * NormalLocal;
-    const float3 N = LocalToWorldNormal(normalize(NormalLocal + BumpLocal * (1.2 * Crust)));
+    // --- Crust relief, for the lighting only: the plates stand above the cracks (a drop at the plate edge), are slightly
+    // domed, and have a rocky grain. Height in units of CrustScale, so its gradient with respect to Q is the slope of the
+    // surface in local units. Plate edge and dome from the Worley vectors, grain by finite differences.
+    const float3 EdgeGrad = CellEdgeGradient(Cells);
+    const float DPlate = 6 * PlateT * (1 - PlateT) / max(CrackWidth * 0.5, 1e-4);
+    const float DDome = Edge < 0.35 ? 1.0 / 0.35 : 0;
+    const float G0 = Grain(QW);
+    const float3 Slope = Crust * ((0.03 * DPlate + 0.12 * DDome) * EdgeGrad + 0.06 * GrainGradient(QW, G0))
+                       + (1 - Crust) * 0.012 * GrainGradient(QW * 0.5, Grain(QW * 0.5));
+    float3 SlopeT = Slope - dot(Slope, NormalLocal) * NormalLocal;
+    SlopeT *= rsqrt(max(1, dot(SlopeT, SlopeT) / 4.0));   // at most ~63 degrees of tilt
+    const float3 N = LocalToWorldNormal(normalize(NormalLocal - SlopeT));
+
+    // --- Surface lighting (world space): rough, nearly black dielectric.
     const float3 V = -Ctx.PrimaryDirWS;
-    const float SurfaceRoughness = lerp(Roughness * 0.7, Roughness, Crust);
-    const float3 Albedo = CrustColor * lerp(0.7, lerp(0.6, 1.4, Fbm2(QW * 3.1 + 7.3)), Crust);
+    const float SurfaceRoughness = lerp(Roughness * 0.6, Roughness, Crust);
+    const float3 Albedo = CrustColor * lerp(0.6, lerp(0.5, 1.5, G0), Crust);
 
     float3 Color = Albedo * SkyDiffuse(N);
     float3 L, E;
     if (GetSun(L, E)) Color += Albedo * E * (saturate(dot(N, L)) / PI);
     const float F0 = 0.04;
-    Color += SunSpecular(N, V, SurfaceRoughness, F0);
+    // The rough crust is mostly matte: its GGX lobe is damped (cooled basalt has a faint sheen, not the grey-white one a
+    // plain F0 = 0.04 GGX gives a dark, bumpy surface lit at a grazing angle). Molten parts keep a normal highlight.
+    Color += SunSpecular(N, V, SurfaceRoughness, F0, Pow2(1 - SurfaceRoughness)) * lerp(1.0, 0.25, Crust);
     // Sky reflection: Fresnel limited by roughness (no bright grazing rim on a rough surface), and the mirror image of
     // the sky replaced by its blurred (diffuse) average as the roughness grows.
     const float NoV = saturate(dot(N, V));

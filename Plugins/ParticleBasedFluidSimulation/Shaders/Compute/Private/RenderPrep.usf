@@ -21,11 +21,13 @@ ConstantBuffer<FFluidVolume> FluidVolume;
 ConstantBuffer<FFluidVolumeLocal> Bounds;
 
 // Particles are sorted by hash key every simulation step (B-029): the particles of key K are
-// [SpatialOffsets[K], SpatialOffsets[K + 1]) (end = NumParticles for the last key), so they are read directly,
-// without going through SpatialIndices.
+// [SpatialOffsets[K], SpatialOffsets[K + 1]), so they are read directly, without going through SpatialIndices.
+// B-039 particle pool: the key table has ParticleCapacity keys plus an end entry (= the alive count), and the key ranges
+// only cover alive particles, so slots beyond the alive count are never read.
 StructuredBuffer<float3> PredictedPositions;
 StructuredBuffer<uint> SpatialOffsets;
-uint NumParticles;
+uint ParticleCapacity;
+StructuredBuffer<uint> ParticleCount; // MarkBricks: [0] = alive particles
 float SmoothingRadius;
 
 RWTexture3D<float> DensityMap;
@@ -66,9 +68,9 @@ float CalcDensity(float3 pos)
         if (dot(d, d) > 1.0) continue;
 
         uint hash = HashCell(centreCoords + o);
-        uint key = GetKeyFromHash(hash, NumParticles);
+        uint key = GetKeyFromHash(hash, ParticleCapacity);
         const uint start = SpatialOffsets[key];
-        const uint end = key + 1u < NumParticles ? SpatialOffsets[key + 1u] : NumParticles;
+        const uint end = SpatialOffsets[key + 1u];
 
         for (uint i = start; i < end; i++) {
             float3 offset = PredictedPositions[i] - pos;
@@ -91,7 +93,7 @@ uint BrickIndex(uint3 Brick) { return (Brick.z * BrickCount.y + Brick.y) * Brick
 [numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
 void MarkBricks(uint3 DispatchThreadId : SV_DispatchThreadID)
 {
-    if (DispatchThreadId.x >= NumParticles) return;
+    if (DispatchThreadId.x >= ParticleCount[0]) return; // B-039: alive particles only
 
     const float3 P = PredictedPositions[DispatchThreadId.x];
     const float3 BoxSize = Bounds.MaxBounds - Bounds.MinBounds;

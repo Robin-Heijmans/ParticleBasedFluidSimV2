@@ -126,6 +126,31 @@ void FFluidExtention::UpdateVolume(UFluidBoundingVolumeComponent* FluidComp, UWo
 	FFluidGPUSettings Settings = FluidComp->MakeGPUSettings();
 	Settings.NumSubsteps = AdvanceClock(*Entry, World, Settings.MaxSubsteps);
 	Settings.DeltaTime = Settings.NumSubsteps > 0 ? FluidFixedTimeStep : 0.f;
+	// B-039: this frame's new particles on the GPU solver's own clock (the CPU reference solver keeps its own). More than
+	// the pool can never be spawned in one step; particles that do not fit any more are dropped on the GPU. The free room
+	// (for the fade-out before the pool is full) uses the alive count read back from the GPU a few frames ago.
+	if (Settings.NumSubsteps > 0 && Settings.Emitters.Num() > 0)
+	{
+		const int64 Alive = FMath::Max(FluidComp->GetGPUAliveParticleCount(), 0);
+		FluidScheduleEmitters(Settings.Emitters, Entry->EmitterStates, Settings.NumSubsteps, static_cast<uint32>(FMath::Clamp(Entry->Capacity, 0, 65536)),
+			int64(Entry->Capacity) - Alive, Settings.LocalExtent, Settings.SmoothingRadius * FluidWallInset, Settings.Spawns);
+	}
+	// Speed substeps: from the fastest particle read back from the GPU a few frames ago and the fastest emitter (whose
+	// particles start at their exit speed right away).
+	{
+		float MaxSpeed = FluidComp->GPUStats ? FluidComp->GPUStats->MaxSpeed.load() : 0.f;
+		for (const FFluidEmitterGPU& Emitter : Settings.Emitters)
+		{
+			MaxSpeed = FMath::Max(MaxSpeed, Emitter.ExitSpeed);
+		}
+		// Margin: the readback is a few frames old and a falling jet keeps speeding up.
+		Settings.SpeedSubsteps = FluidSpeedSubsteps(MaxSpeed * 1.15f, Settings.SmoothingRadius);
+	}
+	// B-040: rate budgets of the sinks per step, on the same clock.
+	for (FFluidSinkGPU& Sink : Settings.Sinks)
+	{
+		FluidScheduleSink(Sink, Entry->SinkStates.FindOrAdd(Sink.Id), Settings.NumSubsteps);
+	}
 
 	if (AtlasDebug::IsEnabled() && GEngine)
 	{
@@ -134,9 +159,10 @@ void FFluidExtention::UpdateVolume(UFluidBoundingVolumeComponent* FluidComp, UWo
 			: FString();
 		GEngine->AddOnScreenDebugMessage(static_cast<uint64>(0x41544C4100000000ull | Entry->Id), 0.5f,
 			Settings.NumUnsupportedColliders > 0 ? FColor::Orange : FColor::Cyan,
-			FString::Printf(TEXT("Atlas: %s (%s): %d particles, %d collider(s), %d force(s)%s"),
+			FString::Printf(TEXT("Atlas: %s (%s): %d / %d particles, %d collider(s), %d force(s), %d emitter(s), %d sink(s), open faces 0x%02x%s"),
 				*GetVolumeName(FluidComp), World->IsGameWorld() ? TEXT("game") : TEXT("editor"),
-				Entry->NumParticles, Settings.Colliders.Num(), Settings.Forces.Num(), *Unsupported));
+				FluidComp->GetGPUAliveParticleCount(), Entry->Capacity, Settings.Colliders.Num(), Settings.Forces.Num(),
+				Settings.Emitters.Num(), Settings.Sinks.Num(), Settings.OpenFaces, *Unsupported));
 	}
 
 	ENQUEUE_RENDER_COMMAND(AtlasUpdateGPUSettings)(
@@ -166,13 +192,17 @@ uint32 FFluidExtention::AdvanceClock(FVolumeEntry& Entry, const UWorld* World, u
 
 FFluidExtention::FVolumeEntry* FFluidExtention::CreateRenderVolume(UFluidBoundingVolumeComponent* FluidComp, UWorld* World)
 {
-	// The GPU buffers are filled from the particles the volume generated, so check that count.
-	const int32 NumParticles = FluidComp->Simulation ? FluidComp->Simulation->GetParticles().Num() : 0;
-	if (NumParticles > UFluidBoundingVolumeComponent::MaxGPUParticles || NumParticles <= 0)
+	// The GPU buffers are filled from the particles the volume generated (none when it starts empty) and sized to the
+	// particle pool (B-039: room for the emitters).
+	// Only the spawned ones: with the CPU reference solver on, Simulation may already hold particles its own emitters
+	// added (appended after the spawned ones); the GPU emitters make their own.
+	const int32 NumParticles = FluidComp->Simulation ? FMath::Min(FluidComp->Simulation->GetParticles().Num(), FluidComp->GetSpawnedParticleCount()) : 0;
+	const int32 Capacity = FMath::Max(FluidComp->GetParticleCapacity(), NumParticles);
+	if (Capacity > UFluidBoundingVolumeComponent::MaxGPUParticles || Capacity <= 0)
 	{
 		// Normally caught earlier by UFluidBoundingVolumeComponent::RequestGPUBuffers (with a clearer message).
-		UE_LOG(LogTemp, Warning, TEXT("Atlas: %s: cannot create GPU buffers for %d particles (allowed 1 - %d)"),
-			*GetVolumeName(FluidComp), NumParticles, UFluidBoundingVolumeComponent::MaxGPUParticles);
+		UE_LOG(LogTemp, Warning, TEXT("Atlas: %s: cannot create GPU buffers for a pool of %d particles (allowed 1 - %d)"),
+			*GetVolumeName(FluidComp), Capacity, UFluidBoundingVolumeComponent::MaxGPUParticles);
 		return nullptr;
 	}
 
@@ -180,12 +210,22 @@ FFluidExtention::FVolumeEntry* FFluidExtention::CreateRenderVolume(UFluidBoundin
 	FParticleBuffersInitData InitData;
 	InitData.Positions.Reserve(NumParticles);
 	InitData.Velocities.Reserve(NumParticles);
-	for (const FParticle& Particle : FluidComp->Simulation->GetParticles())
+	if (NumParticles > 0)
 	{
-		InitData.Positions.Add(FVector3f(Particle.Position));
-		InitData.Velocities.Add(FVector3f(Particle.Velocity));
+		const TArray<FParticle>& SourceParticles = FluidComp->Simulation->GetParticles();
+		for (int32 Index = 0; Index < NumParticles; Index++)
+		{
+			InitData.Positions.Add(FVector3f(SourceParticles[Index].Position));
+			InitData.Velocities.Add(FVector3f(SourceParticles[Index].Velocity));
+		}
 	}
 	InitData.Settings = FluidComp->MakeGPUSettings();
+	InitData.Settings.ParticleCapacity = static_cast<uint32>(Capacity);
+	// B-039: fresh stats object per GPU generation, so a late readback of old buffers never reaches the new ones.
+	FluidComp->GPUStats = MakeShared<FFluidGPUStats, ESPMode::ThreadSafe>();
+	FluidComp->GPUStats->Capacity = Capacity;
+	FluidComp->GPUStats->AliveParticles = NumParticles;
+	InitData.Stats = FluidComp->GPUStats;
 	// Render only into views of this volume's world.
 	InitData.OwnerScene = World->Scene;
 
@@ -194,6 +234,7 @@ FFluidExtention::FVolumeEntry* FFluidExtention::CreateRenderVolume(UFluidBoundin
 	Entry.Generation = FluidComp->GPUResourceGeneration;
 	Entry.World = TObjectKey<UWorld>(World);
 	Entry.NumParticles = NumParticles;
+	Entry.Capacity = Capacity;
 
 	ENQUEUE_RENDER_COMMAND(AtlasCreateVolume)(
 	[Registry = RenderRegistry, Id = Entry.Id, InitData = MoveTemp(InitData)](FRHICommandListImmediate& RHICmdList) mutable
@@ -205,7 +246,7 @@ FFluidExtention::FVolumeEntry* FFluidExtention::CreateRenderVolume(UFluidBoundin
 		}
 	});
 
-	UE_LOG(LogTemp, Log, TEXT("Atlas: %s: generated GPU buffers (volume %u, %d particles)"), *GetVolumeName(FluidComp), Entry.Id, NumParticles);
+	UE_LOG(LogTemp, Log, TEXT("Atlas: %s: generated GPU buffers (volume %u, %d particles, pool %d)"), *GetVolumeName(FluidComp), Entry.Id, NumParticles, Capacity);
 	return &Entry;
 }
 
@@ -302,6 +343,8 @@ void FFluidExtention::PreRenderView_RenderThread(FRDGBuilder& GraphBuilder, FSce
 			ParticleBuffers.DispatchFluidMath(GraphBuilder, GlobalShaderMap);
 			ParticleBuffers.OnSimulationDispatched();
 		}
+		// B-039: delayed alive-count readback (once per frame, no stall).
+		ParticleBuffers.UpdateStats(GraphBuilder);
 	}
 }
 

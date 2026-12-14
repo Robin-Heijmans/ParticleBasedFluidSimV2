@@ -16,6 +16,8 @@
 #include "SceneView.h"
 #include "Engine/World.h"
 #include "ExternalForceObject.h"
+#include "FluidEmitterComponent.h"
+#include "FluidSinkComponent.h"
 #include "Engine/OverlapResult.h"
 #include "Engine/Engine.h"
 #include "Serialization/CustomVersion.h"
@@ -204,6 +206,8 @@ UFluidBoundingVolumeComponent::FSpawnParams UFluidBoundingVolumeComponent::GetSp
     Params.SpawnBoxExtents = SpawnBoxExtents;
     Params.SpawnBoxOffset = SpawnBoxOffset;
     Params.SimScale = GetSimulationScale();
+    Params.PoolSize = MaxParticles;
+    Params.bEmpty = bStartEmpty;
     return Params;
 }
 
@@ -409,13 +413,33 @@ bool UFluidBoundingVolumeComponent::ApplyScaleModeToBoxes()
         Bounds->SetBoxExtent(SimExtent, false);
         bChanged = true;
     }
-    // The offset is a relative location, so the parent's scale applies to it in both modes.
-    if (!SpawnParticlesBounds->GetRelativeLocation().Equals(SpawnBoxOffset, 1.e-3))
+    // Spawn box. Scale Everything: SpawnBoxOffset is a relative location and the extent is unscaled; the parent's scale
+    // applies to both, like to the whole fluid.
+    // Extend Area: the spawn box keeps its world size (Spawn Box Extents in world units; the box has absolute scale) so
+    // scaling the volume only adds room, not fluid. Its position keeps the same RELATIVE place in the room it can move in
+    // along each axis (box extent minus spawn extent): a centred spawn box stays centred, one resting on the floor or
+    // against a wall stays there, one halfway between centre and floor stays halfway. At scale 1 this is Spawn Box Offset.
+    FVector SpawnLocation = SpawnBoxOffset;
+    if (bExtend && !IsTemplate())
     {
-        SpawnParticlesBounds->SetRelativeLocation(SpawnBoxOffset);
+        const FVector WorldScale = GetComponentTransform().GetScale3D();
+        for (int32 Axis = 0; Axis < 3; ++Axis)
+        {
+            const double RoomAtScale1 = BoxExtents[Axis] - SpawnBoxExtents[Axis];
+            const double Room = FMath::Max(SimExtent[Axis] - SpawnBoxExtents[Axis], 0.0);
+            // A spawn box as big as the volume (no room) keeps its offset in world units.
+            const double WorldOffset = RoomAtScale1 > UE_KINDA_SMALL_NUMBER ? SpawnBoxOffset[Axis] * Room / RoomAtScale1 : SpawnBoxOffset[Axis];
+            // The relative location is still multiplied by this component's (signed) world scale; undo that.
+            const double ParentScale = FMath::Abs(WorldScale[Axis]) > UE_KINDA_SMALL_NUMBER ? WorldScale[Axis] : 1.0;
+            SpawnLocation[Axis] = WorldOffset / ParentScale;
+        }
+    }
+    if (!SpawnParticlesBounds->GetRelativeLocation().Equals(SpawnLocation, 1.e-3))
+    {
+        SpawnParticlesBounds->SetRelativeLocation(SpawnLocation);
         bChanged = true;
     }
-    const FVector SpawnExtent = SpawnBoxExtents * SimScale;
+    const FVector SpawnExtent = SpawnBoxExtents;
     if (!SpawnParticlesBounds->GetUnscaledBoxExtent().Equals(SpawnExtent, 1.e-3))
     {
         SpawnParticlesBounds->SetBoxExtent(SpawnExtent, false);
@@ -515,7 +539,13 @@ void UFluidBoundingVolumeComponent::RequestGPUBuffers(bool bIgnorePlayingInEdito
 #endif
     if (!bGameWorld && !bEditorWorld) return;
 
-    if (!CheckParticleCount(/*bReport*/ true)) return;
+    // B-039: the spawn grid must be valid unless the volume starts empty (then it only sizes an automatic pool).
+    if (!bStartEmpty && !CheckParticleCount(/*bReport*/ true)) return;
+    if (GetParticleCapacity() <= 0)
+    {
+        UE_LOG(LogTemp, Warning, TEXT("Atlas: %s: Start Empty is on but the particle pool is empty. Set Max Particles (or a valid Num Particles X/Y/Z grid) so emitters have room."), *GetPathName());
+        return;
+    }
     State = EAtlasVolumeState::GENERATE;
 }
 
@@ -586,8 +616,11 @@ void UFluidBoundingVolumeComponent::InitializeParticles()
     UpdateTotalParticles();
     IsInitialized = true;
     SpawnedWith = GetSpawnParams();
+    CPUEmitterStates.Reset(); // B-039: the CPU emitters start over with the new particles
+    CPUSinkStates.Reset();    // B-040
     // Too many particles: spawn none (the GPU buffers are refused too, with a warning in RequestGPUBuffers).
-    const bool bValidCount = CheckParticleCount(/*bReport*/ false);
+    // B-039 Start Empty: no spawn box particles, only emitters fill the pool.
+    const bool bValidCount = !bStartEmpty && CheckParticleCount(/*bReport*/ false);
     if (bValidCount)
     {
         Particles.Reserve(TotalParticles);
@@ -632,7 +665,8 @@ void UFluidBoundingVolumeComponent::InitializeParticles()
 	    Simulation = MakeUnique<FFluidSimulationSystem>();
     }
     Simulation->ApplySettings(Settings);
-	Simulation->InitializeParticles(Particles, LocalMin, LocalMax);
+	Simulation->InitializeParticles(Particles, LocalMin, LocalMax, GetParticleCapacity());
+	NumSpawnedParticles = Particles.Num();
 
     // Target Density is absolute (particles per cubic unit). Far above what the spawned particles have, the pressure
     // never pushes back and the fluid is squeezed into a flat, clumpy layer. Warn once per spawn.
@@ -642,11 +676,9 @@ void UFluidBoundingVolumeComponent::InitializeParticles()
         const double SpawnDensity = Particles.Num() / SpawnVolume;
         if (Settings.TargetDensity > 4.0 * SpawnDensity)
         {
-            // B-044: in Extend Area the spawn box grows with the actor scale while the particle count stays, so say why.
-            const bool bExtended = ScaleMode == EFluidScaleMode::ExtendArea && !GetSimulationScale().Equals(FVector::OneVector, 1.e-3);
-            UE_LOG(LogTemp, Warning, TEXT("Atlas: %s: Target Density %.3f is %.0fx the density of the spawned particles (%.3f per cubic unit). The fluid will be squeezed into a dense, clumpy layer. Lower Target Density (about %.2f) or spawn the particles closer together.%s"),
-                *GetPathName(), Settings.TargetDensity, Settings.TargetDensity / SpawnDensity, SpawnDensity, SpawnDensity,
-                bExtended ? TEXT(" (Scale Mode is Extend Area: the spawn box grew with the actor scale; lower Spawn Box Extents or raise Num Particles to keep the spawn dense.)") : TEXT(""));
+            // (Extend Area no longer scales the spawn box, so the actor scale cannot cause this warning.)
+            UE_LOG(LogTemp, Warning, TEXT("Atlas: %s: Target Density %.3f is %.0fx the density of the spawned particles (%.3f per cubic unit). The fluid will be squeezed into a dense, clumpy layer. Lower Target Density (about %.2f) or spawn the particles closer together."),
+                *GetPathName(), Settings.TargetDensity, Settings.TargetDensity / SpawnDensity, SpawnDensity, SpawnDensity);
         }
     }
 
@@ -726,14 +758,42 @@ void UFluidBoundingVolumeComponent::TickComponent(float DeltaTime, ELevelTick Ti
         const uint32 NumSteps = FluidAdvanceFixedStepClock(TotalTime, DeltaTime, static_cast<uint32>(FMath::Clamp(MaxSubsteps, 1, 8)));
         // Colliders and external forces are gathered once per frame (world queries), like the GPU path.
         const TArray<FFluidCollider> Colliders = NumSteps > 0 ? GetLocalColliders() : TArray<FFluidCollider>();
+        // B-040: sinks (rate budgets on the CPU solver's own clock) and open faces, like the GPU path.
+        TArray<FFluidSinkGPU> Sinks = NumSteps > 0 ? GetLocalSinks() : TArray<FFluidSinkGPU>();
+        for (FFluidSinkGPU& Sink : Sinks)
+        {
+            FluidScheduleSink(Sink, CPUSinkStates.FindOrAdd(Sink.Id), NumSteps);
+        }
+        Simulation->SetOpenFaces(OpenFaces.ToMask());
         if (NumSteps > 0)
         {
-            Simulation->SetFrameInputs(Colliders, GetLocalForces());
+            Simulation->SetFrameInputs(Colliders, GetLocalForces(), Sinks);
+        }
+        // B-039: emitters, scheduled on the CPU solver's own clock (same rule as the GPU path in FFluidExtention).
+        FFluidSpawnBatch Spawns;
+        if (NumSteps > 0 && Bounds)
+        {
+            const int32 Capacity = FMath::Max(GetParticleCapacity(), 0);
+            FluidScheduleEmitters(GetLocalEmitters(), CPUEmitterStates, NumSteps, static_cast<uint32>(FMath::Min(Capacity, 65536)),
+                int64(Capacity) - Simulation->GetParticles().Num(), FVector3f(Bounds->GetUnscaledBoxExtent()),
+                FMath::Max(Settings.SmoothingRadius, UE_KINDA_SMALL_NUMBER) * FluidWallInset, Spawns);
+        }
+        // Speed substeps (FluidSpeedSubsteps), like the GPU path: from the fastest particle of the last step and the
+        // fastest emitter.
+        float EmitterSpeed = 0.f;
+        for (const FFluidSpawnParticle& Spawn : Spawns.Particles)
+        {
+            EmitterSpeed = FMath::Max(EmitterSpeed, Spawn.Velocity.Size());
         }
         for (uint32 Step = 0; Step < NumSteps; Step++)
         {
-            Simulation->StepSimulation(FluidFixedTimeStep, LocalGravity);
-            Simulation->ResolveColliders(Colliders);
+            Simulation->EmitParticles(Spawns, Step);
+            const uint32 Parts = FluidSpeedSubsteps(FMath::Max(Simulation->ComputeMaxSpeed(), EmitterSpeed) * 1.15f, Settings.SmoothingRadius);
+            for (uint32 Part = 0; Part < Parts; Part++)
+            {
+                Simulation->StepSimulation(FluidFixedTimeStep / float(Parts), LocalGravity, Step, Part == 0);
+                Simulation->ResolveColliders(Colliders);
+            }
         }
         if (NumSteps > 0)
         {
@@ -756,9 +816,10 @@ void UFluidBoundingVolumeComponent::MigrateDeprecatedProperties()
     // suffix from their names). A property still holding the marker was not in the saved data: keep the value that came
     // from the archetype (Blueprint template / class defaults), which is migrated the same way in its own PostLoad.
     // Resetting to the marker afterwards makes this idempotent (PostLoad can run on objects copied from this one).
+    // B-035: the pre-M4 absorption values go into Look's own deprecated fields (old units) and are converted below.
     if (ExtinctionCoeff_DEPRECATED.X != UnsetMarker)
     {
-        Look.ExtinctionCoeff = ExtinctionCoeff_DEPRECATED;
+        Look.ExtinctionCoeff_DEPRECATED = ExtinctionCoeff_DEPRECATED;
         ExtinctionCoeff_DEPRECATED = FVector3f(UnsetMarker);
     }
     auto MoveFloat = [](float& Deprecated, float& Target)
@@ -777,7 +838,7 @@ void UFluidBoundingVolumeComponent::MigrateDeprecatedProperties()
             Deprecated = UnsetIntMarker;
         }
     };
-    MoveFloat(DensityMultiplier_DEPRECATED, Look.DensityMultiplier);
+    MoveFloat(DensityMultiplier_DEPRECATED, Look.DensityMultiplier_DEPRECATED);
     MoveFloat(indexOfRefraction_DEPRECATED, Look.IndexOfRefraction);
     MoveFloat(SurfaceSmoothing_DEPRECATED, Look.SurfaceSmoothing);
     MoveFloat(MarchStepSize_DEPRECATED, RenderQuality.MarchStepSize);
@@ -785,6 +846,30 @@ void UFluidBoundingVolumeComponent::MigrateDeprecatedProperties()
     MoveFloat(DensityStepSize_DEPRECATED, RenderQuality.DensityStepSize);
     MoveInt(NumRefraction_DEPRECATED, RenderQuality.NumRefractions);
     MoveInt(DensityMapResolution_DEPRECATED, RenderQuality.DensityMapResolution);
+
+    // B-035 (M6): Extinction Coeff * Density Multiplier (per local unit of raw density) -> Absorption per world metre at
+    // rest density, keeping the look this volume had (the old default water becomes the new clear water). Only values
+    // this object saved itself are converted (the rest comes from the archetype, which converts its own).
+    if (Look.MigrateLegacyAbsorption(Settings.TargetDensity, GetSavedRenderScale()))
+    {
+        UE_LOG(LogTemp, Log, TEXT("Atlas: %s: converted the old Extinction Coeff / Density Multiplier into Absorption %s per metre (B-035)."), *GetPathName(), *Look.Absorption.ToString());
+    }
+}
+
+float UFluidBoundingVolumeComponent::GetSavedRenderScale() const
+{
+    // Extend Area renders in world units (Bounds has absolute scale 1).
+    if (ScaleMode == EFluidScaleMode::ExtendArea) return 1.f;
+    // Product of the relative scales from Bounds up the attachment chain (component transforms are not computed yet
+    // in PostLoad). Non-uniform scale: the mean of the axes.
+    FVector Scale = FVector::OneVector;
+    for (const USceneComponent* Component = Bounds ? static_cast<const USceneComponent*>(Bounds) : this; Component; Component = Component->GetAttachParent())
+    {
+        Scale *= Component->GetRelativeScale3D();
+        if (Component->IsUsingAbsoluteScale()) break;
+    }
+    const float Mean = static_cast<float>((FMath::Abs(Scale.X) + FMath::Abs(Scale.Y) + FMath::Abs(Scale.Z)) / 3.0);
+    return Mean > UE_KINDA_SMALL_NUMBER ? Mean : 1.f;
 }
 
 void UFluidBoundingVolumeComponent::PostLoad() {
@@ -979,7 +1064,9 @@ void UFluidBoundingVolumeComponent::PostEditChangeProperty(FPropertyChangedEvent
         MemberName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, BoxExtents) ||
         MemberName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, SpawnBoxExtents) ||
         MemberName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, SpawnBoxOffset) ||
-        MemberName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, ScaleMode))
+        MemberName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, ScaleMode) ||
+        MemberName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, MaxParticles) ||
+        MemberName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, bStartEmpty))
     {
         // B-044: the box size/transform follows Scale Mode even when the particles need no respawn (scale 1).
         UpdateVolumeBounds();
@@ -1013,6 +1100,204 @@ uint32 UFluidBoundingVolumeComponent::GetNumParticles()
     return CheckParticleCount(false) ? static_cast<uint32>(NumParticlesX * NumParticlesY * NumParticlesZ) : 0u;
 }
 
+int32 UFluidBoundingVolumeComponent::GetParticleCapacity() const
+{
+    // B-039: the pool holds the spawned particles plus room for emitters. Max Particles 0 = the spawn grid count (the
+    // old behaviour: buffers exactly as big as the spawned fluid).
+    const int32 Grid = CheckParticleCount(/*bReport*/ false) ? NumParticlesX * NumParticlesY * NumParticlesZ : 0;
+    const int32 Spawned = bStartEmpty ? 0 : Grid;
+    const int32 Capacity = MaxParticles > 0 ? FMath::Max(MaxParticles, Spawned) : Grid;
+    return FMath::Clamp(Capacity, 0, MaxGPUParticles);
+}
+
+int32 UFluidBoundingVolumeComponent::GetGPUAliveParticleCount() const
+{
+    return GPUStats.IsValid() && State == EAtlasVolumeState::SIMULATE ? GPUStats->AliveParticles.load(std::memory_order_relaxed) : -1;
+}
+
+int32 UFluidBoundingVolumeComponent::GetCPUParticleCount() const
+{
+    return Simulation ? Simulation->GetParticles().Num() : 0;
+}
+
+TArray<FFluidEmitterGPU> UFluidBoundingVolumeComponent::GetLocalEmitters() const
+{
+    TArray<FFluidEmitterGPU> Emitters;
+    UWorld* World = GetWorld();
+    if (!World || !Bounds) return Emitters;
+
+    const FTransform& BoundsTransform = Bounds->GetComponentTransform();
+    if (BoundsTransform.GetScale3D().GetAbsMin() < UE_KINDA_SMALL_NUMBER) return Emitters;
+    // World -> unscaled local simulation space (exact for non-uniform scale + rotation), as for colliders and forces.
+    // Scale Mode Extend Area: Bounds has absolute scale 1 and the bigger extent, nothing special here.
+    const FMatrix WorldToLocal = BoundsTransform.ToInverseMatrixWithScale();
+    const FVector LocalExtent = Bounds->GetUnscaledBoxExtent();
+    const float TargetDensity = FMath::Max(Settings.TargetDensity, 1e-6f);
+    // Lattice spacing of new particles: one rest spacing (TargetDensity particles per cubic local unit).
+    const float Spacing = FMath::Pow(TargetDensity, -1.f / 3.f);
+    const auto IsInside = [&LocalExtent](const FVector& P)
+    {
+        return FMath::Abs(P.X) <= LocalExtent.X && FMath::Abs(P.Y) <= LocalExtent.Y && FMath::Abs(P.Z) <= LocalExtent.Z;
+    };
+
+    for (const TWeakObjectPtr<UFluidEmitterComponent>& Ptr : UFluidEmitterComponent::GetRegisteredEmitters())
+    {
+        const UFluidEmitterComponent* EmitterComp = Ptr.Get();
+        if (!EmitterComp || EmitterComp->GetWorld() != World) continue;
+
+        const FTransform& EmitterTransform = EmitterComp->GetComponentTransform();
+        if (EmitterTransform.GetScale3D().GetAbsMin() < UE_KINDA_SMALL_NUMBER) continue;
+        const bool bFace = EmitterComp->Placement == EFluidEmitterPlacement::VolumeFace;
+
+        FFluidEmitterGPU E;
+        E.Id = EmitterComp->GetUniqueID();
+        float Rate = 0.f;
+        if (bFace)
+        {
+            // Volume Face: feeds the volume it is inside of, or the volume on its own actor.
+            const FVector ComponentLocal = WorldToLocal.TransformPosition(EmitterTransform.GetLocation());
+            if (!IsInside(ComponentLocal) && EmitterComp->GetOwner() != GetOwner()) continue;
+            // Face frame in local space: inward normal N, across-axis U, second axis V (up on side faces).
+            const int32 FaceIndex = static_cast<int32>(EmitterComp->Face);
+            const int32 NormalAxis = FaceIndex / 2;                    // 0 X, 1 Y, 2 Z
+            const float Outward = (FaceIndex % 2 == 0) ? 1.f : -1.f;   // Pos faces point along +axis
+            const int32 UAxis = NormalAxis == 0 ? 1 : 0;
+            const int32 VAxis = NormalAxis == 2 ? 1 : 2;
+            const FVector2D Size(FMath::Clamp(EmitterComp->FaceSize.X, 0.01, 1.0), FMath::Clamp(EmitterComp->FaceSize.Y, 0.01, 1.0));
+            const FVector2D Offset(FMath::Clamp(EmitterComp->FaceOffset.X, -1.0, 1.0), FMath::Clamp(EmitterComp->FaceOffset.Y, -1.0, 1.0));
+            const float HalfU = float(LocalExtent[UAxis] * Size.X);
+            const float HalfV = float(LocalExtent[VAxis] * Size.Y);
+            FVector3f Origin = FVector3f::ZeroVector;
+            Origin[NormalAxis] = Outward * float(LocalExtent[NormalAxis]);
+            Origin[UAxis] = float(Offset.X) * (float(LocalExtent[UAxis]) - HalfU);
+            Origin[VAxis] = float(Offset.Y) * (float(LocalExtent[VAxis]) - HalfV);
+            FVector3f Inward = FVector3f::ZeroVector;
+            Inward[NormalAxis] = -Outward;
+            // Start half a spacing inside, so the new particles are not clamped onto the wall.
+            Origin += Inward * FMath::Min(0.5f * Spacing, float(LocalExtent[NormalAxis]));
+            E.OriginLocal = Origin;
+            E.AxisU = FVector3f::ZeroVector;
+            E.AxisU[UAxis] = HalfU;
+            E.AxisV = FVector3f::ZeroVector;
+            E.AxisV[VAxis] = HalfV;
+            E.Direction = Inward;
+            E.Shape = NormalAxis == 2 ? EFluidEmitterShapeGPU::Rectangle : EFluidEmitterShapeGPU::FaceBottom;
+            E.GridX = static_cast<uint32>(FMath::Clamp(FMath::RoundToInt(2.f * HalfU / Spacing), 1, 1024));
+            E.GridY = static_cast<uint32>(FMath::Clamp(FMath::RoundToInt(2.f * HalfV / Spacing), 1, 1024));
+            E.PointCount = E.GridX * E.GridY;
+            // The fluid enters at rest density: one lattice layer per spacing travelled.
+            E.ExitSpeed = FMath::Max(EmitterComp->Speed, 1.f);
+            E.Period = Spacing / E.ExitSpeed;
+        }
+        else
+        {
+            const bool bDisc = EmitterComp->Shape == EFluidEmitterShape::Disc;
+            const FVector2D HalfSize = bDisc ? FVector2D(EmitterComp->Radius, EmitterComp->Radius) : EmitterComp->NozzleExtent;
+            if (HalfSize.GetMin() <= UE_KINDA_SMALL_NUMBER) continue;
+
+            // Nozzle space (X = stream, Y/Z = unit half size of the cross-section) -> local simulation space.
+            const FMatrix NozzleToLocal = FScaleMatrix(FVector(1.0, HalfSize.X, HalfSize.Y)) * EmitterTransform.ToMatrixWithScale() * WorldToLocal;
+            const FVector Origin = NozzleToLocal.GetOrigin();
+            // Only emitters whose nozzle centre is inside this volume feed it (a nozzle outside would pile particles onto the wall).
+            if (!IsInside(Origin)) continue;
+
+            E.Shape = bDisc ? EFluidEmitterShapeGPU::Disc : EFluidEmitterShapeGPU::Rectangle;
+            E.OriginLocal = FVector3f(Origin);
+            E.AxisU = FVector3f(FVector(NozzleToLocal.TransformVector(FVector(0.0, 1.0, 0.0))));
+            E.AxisV = FVector3f(FVector(NozzleToLocal.TransformVector(FVector(0.0, 0.0, 1.0))));
+            // Stream direction and speed: like the volume's gravity and the external forces, rotated into the volume and not
+            // scaled by it (unless bScaleGravityWithVolume).
+            const FVector Forward = EmitterTransform.GetUnitAxis(EAxis::X);
+            const FVector LocalVelocity = WorldToLocalAcceleration(Forward * FMath::Max(EmitterComp->Speed, 0.f));
+            FVector Direction = WorldToLocalAcceleration(Forward).GetSafeNormal();
+            if (Direction.IsNearlyZero()) Direction = FVector::ForwardVector;
+            E.Direction = FVector3f(Direction);
+            // Lattice of the cross-section (see FFluidEmitterGPU): points about one rest spacing apart.
+            const FVector3f Normal = FVector3f::CrossProduct(E.AxisU, E.AxisV);
+            const float NormalLength = Normal.Size();
+            if (bDisc)
+            {
+                const float CrossArea = UE_PI * NormalLength;
+                E.PointCount = static_cast<uint32>(FMath::Clamp(FMath::RoundToInt(CrossArea / (Spacing * Spacing)), 1, 65536));
+            }
+            else
+            {
+                E.GridX = static_cast<uint32>(FMath::Clamp(FMath::RoundToInt(2.f * E.AxisU.Size() / Spacing), 1, 256));
+                E.GridY = static_cast<uint32>(FMath::Clamp(FMath::RoundToInt(2.f * E.AxisV.Size() / Spacing), 1, 256));
+                E.PointCount = E.GridX * E.GridY;
+            }
+            // Every point emits once per Period = PointCount / Rate. Exit speed: at least fast enough that a point's
+            // particles are one spacing apart (measured across the nozzle plane), so the stream is never packed denser than
+            // the fluid at rest (garden-hose effect: a high rate through a small nozzle makes a faster jet).
+            Rate = FMath::Max(EmitterComp->Rate, 0.f);
+            const float CosAngle = FMath::Max(NormalLength > UE_KINDA_SMALL_NUMBER ? FMath::Abs(FVector3f::DotProduct(Normal / NormalLength, E.Direction)) : 1.f, 0.1f);
+            const float MinSpeed = Spacing * Rate / (float(E.PointCount) * CosAngle);
+            E.ExitSpeed = FMath::Max(static_cast<float>(LocalVelocity.Size()), MinSpeed);
+            E.Period = Rate > 0.f ? float(E.PointCount) / Rate : 0.f;
+        }
+
+        if (Emitters.Num() >= FluidMaxEmittersPerVolume)
+        {
+            UE_LOG(LogTemp, Warning, TEXT("Atlas: %s: more than %d emitters feed the volume, the rest are ignored."), *GetPathName(), FluidMaxEmittersPerVolume);
+            break;
+        }
+        E.SpreadTan = FMath::Tan(FMath::DegreesToRadians(FMath::Clamp(EmitterComp->SpreadAngle, 0.f, 60.f)));
+        E.SpeedJitter = FMath::Clamp(EmitterComp->SpeedJitter, 0.f, 1.f);
+        E.FadeInTime = FMath::Max(EmitterComp->FadeInTime, 0.f);
+        E.FadeOutTime = FMath::Max(EmitterComp->FadeOutTime, 0.f);
+        E.MaxCount = static_cast<uint64>(FMath::Max(EmitterComp->MaxParticleCount, 0));
+        E.RestartCounter = EmitterComp->GetRestartCounter();
+        E.bEmitting = EmitterComp->IsEmitting();
+        Emitters.Add(E);
+    }
+    return Emitters;
+}
+
+TArray<FFluidSinkGPU> UFluidBoundingVolumeComponent::GetLocalSinks() const
+{
+    TArray<FFluidSinkGPU> Sinks;
+    UWorld* World = GetWorld();
+    if (!World || !Bounds) return Sinks;
+
+    const FTransform& BoundsTransform = Bounds->GetComponentTransform();
+    if (BoundsTransform.GetScale3D().GetAbsMin() < UE_KINDA_SMALL_NUMBER) return Sinks;
+    // World -> unscaled local simulation space (exact for non-uniform scale + rotation), as for forces and emitters.
+    // Scale Mode Extend Area: Bounds has absolute scale 1 and the bigger extent, nothing special here.
+    const FMatrix WorldToLocal = BoundsTransform.ToInverseMatrixWithScale();
+    const FVector LocalExtent = Bounds->GetUnscaledBoxExtent();
+    const FBox LocalBox(-LocalExtent, LocalExtent);
+
+    for (const TWeakObjectPtr<UFluidSinkComponent>& Ptr : UFluidSinkComponent::GetRegisteredSinks())
+    {
+        const UFluidSinkComponent* SinkComp = Ptr.Get();
+        if (!SinkComp || SinkComp->GetWorld() != World || !SinkComp->IsDraining()) continue;
+
+        const bool bBox = SinkComp->Shape == EFluidSinkShape::Box;
+        const FTransform& SinkTransform = SinkComp->GetComponentTransform();
+        const FVector RegionSize = bBox ? SinkComp->BoxExtent : FVector(SinkComp->Radius);
+        if (RegionSize.GetMin() <= UE_KINDA_SMALL_NUMBER || SinkTransform.GetScale3D().GetAbsMin() < UE_KINDA_SMALL_NUMBER) continue;
+        // Region space (unit box / unit sphere) -> local simulation space.
+        const FMatrix RegionToLocal = FScaleMatrix(RegionSize) * SinkTransform.ToMatrixWithScale() * WorldToLocal;
+
+        // Skip sinks whose region does not reach the box (local AABB of the region's 8 corners).
+        const FBox RegionBox = FBox(FVector(-1.0), FVector(1.0)).TransformBy(RegionToLocal);
+        if (!RegionBox.Intersect(LocalBox)) continue;
+
+        if (Sinks.Num() >= FluidMaxSinksPerVolume)
+        {
+            UE_LOG(LogTemp, Warning, TEXT("Atlas: %s: more than %d sinks overlap the volume, the rest are ignored."), *GetPathName(), FluidMaxSinksPerVolume);
+            break;
+        }
+
+        FFluidSinkGPU& Sink = Sinks.AddDefaulted_GetRef();
+        Sink.Id = SinkComp->GetUniqueID();
+        Sink.Shape = bBox ? EFluidSinkShapeGPU::Box : EFluidSinkShapeGPU::Sphere;
+        Sink.LocalToRegion = FMatrix44f(RegionToLocal.Inverse());
+        Sink.Rate = FMath::Max(SinkComp->MaxRate, 0.f);
+    }
+    return Sinks;
+}
+
 TArray<FVector> UFluidBoundingVolumeComponent::GetVolumeBounds() {
     const FVector LocalMax = Bounds->GetUnscaledBoxExtent();
     TArray<FVector> bounds = {-LocalMax, LocalMax};
@@ -1039,11 +1324,13 @@ TArray<FFluidForceGPU> UFluidBoundingVolumeComponent::GetLocalForces() const
 
         const bool bRadial = ForceComp->Mode == EFluidForceMode::Radial;
         // Region shape space (unit sphere / unit box) -> world: the component transform (incl. its scale) with the
-        // sphere radius or box extent folded in.
+        // sphere radius or box extent folded in, or the fitted volume's Bounds box (Directional + Fit To Volume).
         const FTransform& ForceTransform = ForceComp->GetComponentTransform();
-        const FVector RegionSize = bRadial ? FVector(ForceComp->Radius) : ForceComp->BoxExtent;
-        if (RegionSize.GetMin() <= UE_KINDA_SMALL_NUMBER || ForceTransform.GetScale3D().GetAbsMin() < UE_KINDA_SMALL_NUMBER) continue;
-        const FMatrix RegionToLocal = FScaleMatrix(RegionSize) * ForceTransform.ToMatrixWithScale() * WorldToLocal;
+        FTransform RegionTransform;
+        FVector RegionSize;
+        ForceComp->GetRegion(RegionTransform, RegionSize);
+        if (RegionSize.GetMin() <= UE_KINDA_SMALL_NUMBER || RegionTransform.GetScale3D().GetAbsMin() < UE_KINDA_SMALL_NUMBER) continue;
+        const FMatrix RegionToLocal = FScaleMatrix(RegionSize) * RegionTransform.ToMatrixWithScale() * WorldToLocal;
 
         // Skip forces whose region does not reach the box (local AABB of the region's 8 corners).
         const FBox RegionBox = FBox(FVector(-1.0), FVector(1.0)).TransformBy(RegionToLocal);

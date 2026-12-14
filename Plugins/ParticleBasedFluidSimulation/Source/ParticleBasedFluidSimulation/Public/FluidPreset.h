@@ -14,6 +14,7 @@ enum class EFluidPresetType : uint8
 	Water  UMETA(ToolTip = "Clear water (the plugin defaults)."),
 	Honey  UMETA(ToolTip = "Thick, sticky, amber honey: flows slowly and piles up; translucent with a soft highlight."),
 	Lava   UMETA(ToolTip = "Very thick lava: even slower than honey; opaque, a dark crust with glowing cracks, lights its surroundings."),
+	BlueWater UMETA(DisplayName = "Blue Water", ToolTip = "Water with a clearly blue tint, like a pool or tropical sea: same flow as Water, about 10x the colour of real water so even a shallow pool reads blue."),
 };
 
 /**
@@ -53,6 +54,9 @@ public:
 	 * Water = the struct defaults (the tuned plugin defaults). Honey/Lava simulation values tuned in M5 (B-034); look values in M6.
 	 */
 	static bool GetBuiltIn(EFluidPresetType Type, FFluidSimSettings& OutSimulation, FFluidLookSettings& OutLook);
+
+	/** B-035: converts a pre-M6 Look (ExtinctionCoeff / DensityMultiplier) into Absorption per metre. */
+	virtual void PostLoad() override;
 
 #if WITH_EDITOR
 	/** Volumes that use this asset pick up the edit right away. */

@@ -12,6 +12,7 @@
 #include "RHIGPUReadback.h"
 #include "MeshPassUtils.h"
 #include "MaterialShader.h"
+#include "FluidGPUSettings.h"
 
 
 /// look at these comments for naming conventions pls
@@ -87,6 +88,20 @@ struct FFluidForceShaderData
 };
 static_assert(sizeof(FFluidForceShaderData) == 112, "Must match FFluidForceData in FluidMath.usf");
 
+
+// One sink as the shaders read it (struct FFluidSinkData in FluidMath.usf, 112 bytes). Built from FFluidSinkGPU
+// (FluidGPUSettings.h, B-040). The matrix is stored row by row and declared row_major in HLSL.
+struct FFluidSinkShaderData
+{
+    FMatrix44f LocalToRegion = FMatrix44f::Identity;
+    uint32 Shape = 0;            // EFluidSinkShapeGPU
+    uint32 Limited = 0;          // 1 = rate limited: at most Budgets[step] particles per fixed step
+    uint32 Pad0 = 0;
+    uint32 Pad1 = 0;
+    uint32 Budgets[8] = {};      // per fixed step of this frame (FluidMaxSubstepsLimit)
+};
+static_assert(sizeof(FFluidSinkShaderData) == 112, "Must match FFluidSinkData in FluidMath.usf");
+
 // -- .usf files --
 // FluidMath
 BEGIN_SHADER_PARAMETER_STRUCT(FFluidMathParams, )
@@ -110,7 +125,11 @@ BEGIN_SHADER_PARAMETER_STRUCT(FFluidMathParams, )
     SHADER_PARAMETER(float, ViscosityStrength)
     SHADER_PARAMETER(float, DeltaTime)
     SHADER_PARAMETER(FVector3f, Gravity)
-    SHADER_PARAMETER(uint32, NumParticles)
+    // B-039 particle pool: buffer size and hash table size. The alive count is GPU-side (ParticleCount[0]); every pass is
+    // dispatched indirectly from IndirectArgs (one thread per alive particle, rounded up to groups of 32).
+    SHADER_PARAMETER(uint32, ParticleCapacity)
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, ParticleCount)
+    RDG_BUFFER_ACCESS(IndirectArgs, ERHIAccess::IndirectArgs)
 
     // All colliders of the volume, resolved in one pass (UpdatePositions). Never empty: a dummy element is bound
     // when NumColliders is 0.
@@ -121,6 +140,19 @@ BEGIN_SHADER_PARAMETER_STRUCT(FFluidMathParams, )
     // External forces (B-006), applied in ExternalForces. Never empty: a dummy element is bound when NumForces is 0.
     SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FFluidForceShaderData>, Forces)
     SHADER_PARAMETER(uint32, NumForces)
+
+    // Sinks and open faces (B-040): CountCells gives removed particles the dead key; UpdatePositions does not bounce off
+    // open faces. Sinks is never empty (dummy element when NumSinks is 0); SinkKillCounts has one counter per sink.
+    SHADER_PARAMETER(uint32, OpenFaces)
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FFluidSinkShaderData>, Sinks)
+    SHADER_PARAMETER(uint32, NumSinks)
+    SHADER_PARAMETER(uint32, SinkStep)
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, SinkKillCounts)
+
+    // Speed substeps (FluidSpeedSubsteps): UpdatePositions caps the speed at SpeedLimit and keeps the largest squared speed
+    // of the frame in MaxSpeedSq[0] (float bits), read back for the next frames' substep count.
+    SHADER_PARAMETER(float, SpeedLimit)
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, MaxSpeedSq)
 
 END_SHADER_PARAMETER_STRUCT()
 
@@ -148,11 +180,14 @@ BEGIN_SHADER_PARAMETER_STRUCT(FFluidViscosityParams, )
     SHADER_PARAMETER(float, YieldStrength)
     SHADER_PARAMETER(FVector3f, Gravity)        // local gravity: its length (yield support) and direction (wall grip)
     SHADER_PARAMETER(float, DeltaTime)
-    SHADER_PARAMETER(uint32, NumParticles)
+    SHADER_PARAMETER(uint32, ParticleCapacity)  // B-039: pool / hash table size
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, ParticleCount)
+    RDG_BUFFER_ACCESS(IndirectArgs, ERHIAccess::IndirectArgs)
     SHADER_PARAMETER(uint32, ViscosityExplicit) // 1 = explicit pass (FluidViscosityIterations == 0), 0 = implicit iteration
     SHADER_PARAMETER(uint32, ViscosityApplyYield) // 1 in the last implicit iteration when YieldStrength > 0
     SHADER_PARAMETER(uint32, ViscosityPrepare)  // 1 = implicit prepare pass: wall-admissible velocities + ViscosityExcess
     SHADER_PARAMETER(uint32, ViscosityLastPass) // 1 in the last pass of the step (implicit: adds ViscosityExcess back)
+    SHADER_PARAMETER(uint32, OpenFaces)         // B-040: open faces are no walls (no ghosts, no wall limit)
 END_SHADER_PARAMETER_STRUCT()
 
 // FluidMath.usf ReorderParticles (B-029): particle i -> sorted slot. Inputs are SRVs: with them as UAVs the
@@ -167,7 +202,41 @@ BEGIN_SHADER_PARAMETER_STRUCT(FFluidReorderParams, )
     SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float3>, SortedPredictedPositions)
     SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float3>, SortedVelocities)
     SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint3>, SpatialIndices) //uint3(index, hash, key)
-    SHADER_PARAMETER(uint32, NumParticles)
+    SHADER_PARAMETER(uint32, ParticleCapacity)
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, ParticleCount)
+    RDG_BUFFER_ACCESS(IndirectArgs, ERHIAccess::IndirectArgs)
+END_SHADER_PARAMETER_STRUCT()
+
+// FluidMath.usf EmitParticles (B-039): one thread per new particle of this step, Spawns[SpawnOffset + j] (FFluidSpawnParticle,
+// planned on the game thread by FluidScheduleEmitters) goes to slot AliveCount + j; slots beyond ParticleCapacity are dropped
+// (the pool is full). Reads the alive count from RWParticleCount (FinalizeParticleCount updates it afterwards).
+BEGIN_SHADER_PARAMETER_STRUCT(FFluidEmitParams, )
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float3>, Positions)
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float3>, PredictedPositions)
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float3>, Velocities)
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, RWParticleCount)
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FFluidSpawnParticle>, Spawns)
+    SHADER_PARAMETER(uint32, SpawnOffset)
+    SHADER_PARAMETER(uint32, NumToEmit)
+    SHADER_PARAMETER(uint32, ParticleCapacity)
+END_SHADER_PARAMETER_STRUCT()
+
+// FluidMath.usf FinalizeParticleCount (B-039): one thread. AliveCount = min(AliveCount + NumToEmit, ParticleCapacity), and
+// the indirect dispatch arguments of the particle passes (groups of 32) from it.
+BEGIN_SHADER_PARAMETER_STRUCT(FFluidFinalizeCountParams, )
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, RWParticleCount)
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, RWIndirectArgs)
+    SHADER_PARAMETER(uint32, NumToEmit)
+    SHADER_PARAMETER(uint32, ParticleCapacity)
+END_SHADER_PARAMETER_STRUCT()
+
+// FluidMath.usf CompactParticleCount (B-040): one thread, after the reorder of a step that can remove particles.
+// AliveCount = SrcSpatialOffsets[ParticleCapacity] (start of the dead key's range), and the indirect arguments from it.
+BEGIN_SHADER_PARAMETER_STRUCT(FFluidCompactCountParams, )
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, SrcSpatialOffsets)
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, RWParticleCount)
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, RWIndirectArgs)
+    SHADER_PARAMETER(uint32, ParticleCapacity)
 END_SHADER_PARAMETER_STRUCT()
 
 // CountingSort.usf: exclusive prefix sum, in place, SCAN_BLOCK_SIZE elements per group.
@@ -189,7 +258,9 @@ static constexpr uint32 AtlasRegionBrickSize = 4;
 BEGIN_SHADER_PARAMETER_STRUCT(FRenderBrickMarkParams, )
     SHADER_PARAMETER_STRUCT_REF(FFluidVolumeLocal, FluidBounds)
     SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float3>, PredictedPositions)
-    SHADER_PARAMETER(uint32, NumParticles)
+    // B-039: only the alive particles (ParticleCount[0]), dispatched indirectly (groups of 32, same arguments as the simulation).
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, ParticleCount)
+    RDG_BUFFER_ACCESS(IndirectArgs, ERHIAccess::IndirectArgs)
     SHADER_PARAMETER(float, SmoothingRadius)
     SHADER_PARAMETER(FUintVector3, DensityMapSize)
     SHADER_PARAMETER(FUintVector3, BrickCount)
@@ -204,7 +275,7 @@ BEGIN_SHADER_PARAMETER_STRUCT(FRenderPrepParams, )
     SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float3>, PredictedPositions) // sorted by hash key
     SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, SpatialOffsets)       // start index per key
     SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, BrickOccupancy)       // from MarkBricks
-    SHADER_PARAMETER(uint32, NumParticles)
+    SHADER_PARAMETER(uint32, ParticleCapacity)                                    // B-039: hash table size (key ranges cover only alive particles)
     SHADER_PARAMETER(float, SmoothingRadius)
     SHADER_PARAMETER(FUintVector3, BrickCount)
 
@@ -267,6 +338,7 @@ BEGIN_SHADER_PARAMETER_STRUCT(FFluidMarchParams, )
     SHADER_PARAMETER(FVector3f, ScatteringColor)
     SHADER_PARAMETER(FVector3f, EmissiveColor)
     SHADER_PARAMETER(float, EmissiveIntensity)
+    SHADER_PARAMETER(float, EmissiveExposureIndependence)
     SHADER_PARAMETER(float, CrustAmount)
     SHADER_PARAMETER(float, CrustScale)
     SHADER_PARAMETER(FVector3f, CrustColor)
@@ -297,6 +369,11 @@ namespace RenderDispatch
 
 namespace FluidMathDispatch
 {
+    // B-039: append this step's new particles (one thread each), then update the alive count and the indirect arguments.
+    FRDGPassRef EmitParticles(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidEmitParams& Params);
+    FRDGPassRef FinalizeParticleCount(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidFinalizeCountParams& Params);
+    // B-040: after the reorder, the alive count = start of the dead key (removed particles) + the indirect arguments.
+    FRDGPassRef CompactParticleCount(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidCompactCountParams& Params);
     FRDGPassRef ExternalForces(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params);
     // Counting sort (B-029): count per key (SpatialOffsets must be cleared to 0 first) ...
     FRDGPassRef UpdateSpatialLookup(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params);
@@ -469,6 +546,66 @@ namespace Shaders
     	}
     };
 
+    class FFluidMathEmitParticles : public FGlobalShader
+    {
+    public:
+    	DECLARE_GLOBAL_SHADER(FFluidMathEmitParticles);
+    	SHADER_USE_PARAMETER_STRUCT(FFluidMathEmitParticles, FGlobalShader);
+
+    	using FParameters = FFluidEmitParams;
+
+        static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) {
+            return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+        }
+
+    	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+    	{
+    		OutEnvironment.SetDefine(TEXT("THREADS_X"), 32);
+    		OutEnvironment.SetDefine(TEXT("THREADS_Y"), 1);
+    		OutEnvironment.SetDefine(TEXT("THREADS_Z"), 1);
+    	}
+    };
+
+    class FFluidMathFinalizeParticleCount : public FGlobalShader
+    {
+    public:
+    	DECLARE_GLOBAL_SHADER(FFluidMathFinalizeParticleCount);
+    	SHADER_USE_PARAMETER_STRUCT(FFluidMathFinalizeParticleCount, FGlobalShader);
+
+    	using FParameters = FFluidFinalizeCountParams;
+
+        static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) {
+            return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+        }
+
+    	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+    	{
+    		OutEnvironment.SetDefine(TEXT("THREADS_X"), 32);
+    		OutEnvironment.SetDefine(TEXT("THREADS_Y"), 1);
+    		OutEnvironment.SetDefine(TEXT("THREADS_Z"), 1);
+    	}
+    };
+
+    class FFluidMathCompactParticleCount : public FGlobalShader
+    {
+    public:
+    	DECLARE_GLOBAL_SHADER(FFluidMathCompactParticleCount);
+    	SHADER_USE_PARAMETER_STRUCT(FFluidMathCompactParticleCount, FGlobalShader);
+
+    	using FParameters = FFluidCompactCountParams;
+
+        static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) {
+            return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+        }
+
+    	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+    	{
+    		OutEnvironment.SetDefine(TEXT("THREADS_X"), 32);
+    		OutEnvironment.SetDefine(TEXT("THREADS_Y"), 1);
+    		OutEnvironment.SetDefine(TEXT("THREADS_Z"), 1);
+    	}
+    };
+
     // CountingSort.usf (numthreads fixed in the shader: SCAN_THREADS = 512)
     class FFluidScanBlocks : public FGlobalShader
     {
@@ -606,7 +743,7 @@ namespace Shaders
 
     	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
     	{
-    		OutEnvironment.SetDefine(TEXT("THREADS_X"), 64);
+    		OutEnvironment.SetDefine(TEXT("THREADS_X"), 32); // B-039: same indirect arguments as the particle passes
     		OutEnvironment.SetDefine(TEXT("THREADS_Y"), 1);
     		OutEnvironment.SetDefine(TEXT("THREADS_Z"), 1);
     		OutEnvironment.SetDefine(TEXT("RENDERPREP_BRICK"), AtlasRenderPrepBrickSize);

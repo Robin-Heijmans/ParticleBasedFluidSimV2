@@ -20,6 +20,16 @@
 #define LOOK_AHEAD_TIME (1.0f / 120.0f)
 // Wall friction acts within this fraction of SmoothingRadius of a wall or collider (FluidWallFrictionLayer on the CPU).
 #define WALL_FRICTION_LAYER 0.5f
+// Impact damping (artificial viscosity of approaching neighbours, B-039 follow-up; FluidImpactDamping on the CPU).
+#define IMPACT_DAMPING 0.08f
+// B-040 open faces (bits of OpenFaces, see the sinks section below).
+#define OPEN_FACE_POS_X 1u   // EFluidOpenFace in FluidGPUSettings.h
+#define OPEN_FACE_NEG_X 2u
+#define OPEN_FACE_POS_Y 4u
+#define OPEN_FACE_NEG_Y 8u
+#define OPEN_FACE_POS_Z 16u
+#define OPEN_FACE_NEG_Z 32u
+uint OpenFaces;     // open faces of the box: no bounce, no wall friction / wall limit, crossing particles are removed
 
 struct FFluidVolumeLocal {
     // Volume Data
@@ -38,10 +48,12 @@ RWStructuredBuffer<float> Densities;
 RWStructuredBuffer<float> NearDensities;
 // Spatial lookup (B-029: counting sort, see CountingSort.usf and FParticleBuffers::BuildSpatialLookup).
 // After ReorderParticles all particle buffers are sorted by key: SpatialIndices[i] = uint3(i, hash, key) and the
-// particles of key K are i in [SpatialOffsets[K], SpatialOffsets[K + 1]) (end = NumParticles for the last key).
+// particles of key K are i in [SpatialOffsets[K], SpatialOffsets[K + 1]). B-039/B-040: SpatialOffsets has ParticleCapacity + 2
+// entries (one per hash key, the "dead" key ParticleCapacity of removed particles, and the end), so after the scan
+// SpatialOffsets[ParticleCapacity] = the alive count and K + 1 is always valid.
 // RenderPrep.usf still walks SpatialIndices from SpatialOffsets[K] until the key changes; both layouts agree.
 RWStructuredBuffer<uint3> SpatialIndices; //uint3(index, hash, key)
-RWStructuredBuffer<uint> SpatialOffsets;  // per key: particle count while building, then start index (exclusive prefix sum)
+RWStructuredBuffer<uint> SpatialOffsets;  // per key (+ 1 end entry): particle count while building, then start index (exclusive prefix sum)
 RWStructuredBuffer<uint3> ParticleCells;  // per (unsorted) particle: uint3(hash, key, rank within key). Transient.
 // ReorderParticles only (FFluidReorderParams): inputs as SRVs, so the pass stays within the 8 UAVs of SM5.
 StructuredBuffer<float3> SrcPositions;
@@ -62,7 +74,13 @@ float SmoothingRadius;
 float ViscosityStrength;
 float DeltaTime;
 float3 Gravity;
-uint NumParticles;
+
+// B-039 particle pool. Buffers (and the hash table: one key per slot) are ParticleCapacity long; the alive particles are
+// always [0, AliveCount). The alive count only exists on the GPU (ParticleCount[0], written by FinalizeParticleCount) and
+// every particle pass is dispatched indirectly from it, rounded up to whole groups, so each kernel checks it.
+uint ParticleCapacity;
+StructuredBuffer<uint> ParticleCount;
+uint AliveCount() { return ParticleCount[0]; }
 
 // Colliders, all resolved in UpdatePositions (B-029: one pass instead of one full-particle dispatch per collider).
 // Same layout as FFluidColliderShaderData in Shaders.h. UE row-vector convention: P' = mul(float4(P, 1), M).
@@ -146,12 +164,13 @@ void ResolveCollisions(uint ParticleIndex, inout float3 Pos, inout float3 Vel) {
     // particle varies a little from step to step; it only has to differ between neighbours.)
     float Inset = SmoothingRadius * WALL_INSET * (1.0f + float(FluidHash(ParticleIndex) & 1023u) / 1023.0f);
 
-    if (Pos.x < Bounds.MinBounds.x)      { Pos.x = Bounds.MinBounds.x + Inset; Vel.x =  abs(Vel.x) * CollisionDampening; }
-    else if (Pos.x > Bounds.MaxBounds.x) { Pos.x = Bounds.MaxBounds.x - Inset; Vel.x = -abs(Vel.x) * CollisionDampening; }
-    if (Pos.y < Bounds.MinBounds.y)      { Pos.y = Bounds.MinBounds.y + Inset; Vel.y =  abs(Vel.y) * CollisionDampening; }
-    else if (Pos.y > Bounds.MaxBounds.y) { Pos.y = Bounds.MaxBounds.y - Inset; Vel.y = -abs(Vel.y) * CollisionDampening; }
-    if (Pos.z < Bounds.MinBounds.z)      { Pos.z = Bounds.MinBounds.z + Inset; Vel.z =  abs(Vel.z) * CollisionDampening; }
-    else if (Pos.z > Bounds.MaxBounds.z) { Pos.z = Bounds.MaxBounds.z - Inset; Vel.z = -abs(Vel.z) * CollisionDampening; }
+    // B-040: an open face does not bounce; the particle leaves and is removed at the start of the next step (CountCells).
+    if (Pos.x < Bounds.MinBounds.x)      { if ((OpenFaces & OPEN_FACE_NEG_X) == 0u) { Pos.x = Bounds.MinBounds.x + Inset; Vel.x =  abs(Vel.x) * CollisionDampening; } }
+    else if (Pos.x > Bounds.MaxBounds.x) { if ((OpenFaces & OPEN_FACE_POS_X) == 0u) { Pos.x = Bounds.MaxBounds.x - Inset; Vel.x = -abs(Vel.x) * CollisionDampening; } }
+    if (Pos.y < Bounds.MinBounds.y)      { if ((OpenFaces & OPEN_FACE_NEG_Y) == 0u) { Pos.y = Bounds.MinBounds.y + Inset; Vel.y =  abs(Vel.y) * CollisionDampening; } }
+    else if (Pos.y > Bounds.MaxBounds.y) { if ((OpenFaces & OPEN_FACE_POS_Y) == 0u) { Pos.y = Bounds.MaxBounds.y - Inset; Vel.y = -abs(Vel.y) * CollisionDampening; } }
+    if (Pos.z < Bounds.MinBounds.z)      { if ((OpenFaces & OPEN_FACE_NEG_Z) == 0u) { Pos.z = Bounds.MinBounds.z + Inset; Vel.z =  abs(Vel.z) * CollisionDampening; } }
+    else if (Pos.z > Bounds.MaxBounds.z) { if ((OpenFaces & OPEN_FACE_POS_Z) == 0u) { Pos.z = Bounds.MaxBounds.z - Inset; Vel.z = -abs(Vel.z) * CollisionDampening; } }
 }
 
 float3 ReflectVelocity(float3 Vel, float3 Normal) {
@@ -211,10 +230,74 @@ void ResolveCollider(FFluidColliderData C, inout float3 Pos, inout float3 Vel) {
     }
 }
 
+// ---------
+// Sinks and open faces (B-040). A particle is removed when, at the start of a step (CountCells, on the positions of the last
+// step), it is beyond an open face of the box or inside a sink region. It gets the "dead" key (= ParticleCapacity) of the
+// counting sort: the reorder packs the alive particles first, and CompactParticleCount sets the alive count to the start
+// of the dead key's range. Same rules as FFluidSimulationSystem::RemoveDeadParticles (CPU reference solver).
+// ---------
+
+// Same layout as FFluidSinkShaderData in Shaders.h; see FFluidSinkGPU in FluidGPUSettings.h.
+struct FFluidSinkData {
+    row_major float4x4 LocalToRegion;  // simulation local space -> region space (unit box / unit sphere)
+    uint Shape;                        // EFluidSinkShapeGPU: 0 box, 1 sphere
+    uint Limited;                      // 1: at most Budgets[step] particles per step (SinkKillCounts counts them)
+    uint2 Pad;
+    uint4 Budgets[2];                  // per fixed step of this frame (FluidMaxSubstepsLimit = 8)
+};
+StructuredBuffer<FFluidSinkData> Sinks;
+uint NumSinks;      // 0 = no sinks (also in the render-only lookup rebuild: nothing is removed there)
+uint SinkStep;      // index of this fixed step within the frame (selects the budget)
+RWStructuredBuffer<uint> SinkKillCounts; // per sink: particles it tried to take this step (cleared before every step)
+
+bool OutsideOpenFace(float3 P) {
+    // Mirrors FluidOutsideOpenFace in FluidGPUSettings.h.
+    bool bOut = false;
+    if ((OpenFaces & OPEN_FACE_POS_X) != 0u && P.x > Bounds.MaxBounds.x) bOut = true;
+    if ((OpenFaces & OPEN_FACE_NEG_X) != 0u && P.x < Bounds.MinBounds.x) bOut = true;
+    if ((OpenFaces & OPEN_FACE_POS_Y) != 0u && P.y > Bounds.MaxBounds.y) bOut = true;
+    if ((OpenFaces & OPEN_FACE_NEG_Y) != 0u && P.y < Bounds.MinBounds.y) bOut = true;
+    if ((OpenFaces & OPEN_FACE_POS_Z) != 0u && P.z > Bounds.MaxBounds.z) bOut = true;
+    if ((OpenFaces & OPEN_FACE_NEG_Z) != 0u && P.z < Bounds.MinBounds.z) bOut = true;
+    return bOut;
+}
+
+// Mirrors FluidSinkContains in FluidGPUSettings.h.
+bool SinkContains(FFluidSinkData S, float3 P) {
+    float3 Q = mul(float4(P, 1.0f), S.LocalToRegion).xyz;
+    return S.Shape == 0u ? all(abs(Q) <= 1.0f) : dot(Q, Q) <= 1.0f;
+}
+
+// True if the particle at P is removed this step. A rate-limited sink takes the first particles (atomic order) up to its
+// budget; the others try the next sink. Written without continue/return inside the loop (B-039: with the writes inside a
+// loop with continue/return, the SM5 compiler once produced a kernel that never wrote anything).
+bool IsKilled(float3 P) {
+    bool bKilled = OutsideOpenFace(P);
+    for (uint s = 0; s < NumSinks; s++) {
+        if (!bKilled) {
+            FFluidSinkData S = Sinks[s];
+            if (SinkContains(S, P)) {
+                if (S.Limited == 0u) {
+                    bKilled = true;
+                }
+                else {
+                    uint Budget = S.Budgets[SinkStep >> 2u][SinkStep & 3u];
+                    if (Budget > 0u) {
+                        uint Previous;
+                        InterlockedAdd(SinkKillCounts[s], 1u, Previous);
+                        bKilled = Previous < Budget;
+                    }
+                }
+            }
+        }
+    }
+    return bKilled;
+}
+
 // Particles of one hash key, as an index range of the (sorted) particle buffers.
 void GetKeyRange(uint Key, out uint Start, out uint End) {
     Start = SpatialOffsets[Key];
-    End = Key + 1u < NumParticles ? SpatialOffsets[Key + 1u] : NumParticles;
+    End = SpatialOffsets[Key + 1u]; // B-039: end entry at [ParticleCapacity] = alive count
 }
 
 // Acceleration of all external forces at Pos for a particle moving with Vel (B-006).
@@ -256,9 +339,60 @@ float3 ExternalForceAcceleration(float3 Pos, float3 Vel) {
     return Total;
 }
 
+// ---------
+// Emitters (B-039). EmitParticles: one thread per new particle of this step (all emitters together). The particles are planned
+// on the game thread (FluidScheduleEmitters: continuous lattice stream, fades, face inflows), the same ones the CPU reference
+// solver spawns; particle j of this step (Spawns[SpawnOffset + j]) is appended to the pool at slot AliveCount + j, dropped
+// when that is beyond ParticleCapacity (the pool is full, the emitters stop by themselves). FinalizeParticleCount (one thread,
+// runs after it) then raises the alive count and writes the indirect dispatch arguments of the particle passes.
+// Same layout as FFluidSpawnParticle in FluidGPUSettings.h.
+// ---------
+struct FFluidSpawnData {
+    float3 Position;   // local space, already inside the box
+    float Pad0;
+    float3 Velocity;
+    float Pad1;
+};
+StructuredBuffer<FFluidSpawnData> Spawns;
+uint SpawnOffset;
+uint NumToEmit;
+RWStructuredBuffer<uint> RWParticleCount;
+RWBuffer<uint> RWIndirectArgs;
+
+[numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
+void EmitParticles (uint3 id : SV_DispatchThreadID) {
+    if (id.x >= NumToEmit) return;
+    uint Slot = RWParticleCount[0] + id.x;
+    if (Slot >= ParticleCapacity) return; // pool full
+    FFluidSpawnData S = Spawns[SpawnOffset + id.x];
+    Positions[Slot] = S.Position;
+    PredictedPositions[Slot] = S.Position;
+    Velocities[Slot] = S.Velocity;
+}
+
+[numthreads(1, 1, 1)]
+void FinalizeParticleCount (uint3 id : SV_DispatchThreadID) {
+    uint Alive = min(RWParticleCount[0] + NumToEmit, ParticleCapacity);
+    RWParticleCount[0] = Alive;
+    RWIndirectArgs[0] = (Alive + THREADS_X - 1u) / THREADS_X;
+    RWIndirectArgs[1] = 1u;
+    RWIndirectArgs[2] = 1u;
+}
+
+// B-040: after the reorder of a step that may remove particles. The alive particles are now [0, start of the dead key), so
+// that is the new alive count; the indirect dispatch arguments follow it. One thread (like FinalizeParticleCount).
+[numthreads(1, 1, 1)]
+void CompactParticleCount (uint3 id : SV_DispatchThreadID) {
+    uint Alive = min(SrcSpatialOffsets[ParticleCapacity], ParticleCapacity);
+    RWParticleCount[0] = Alive;
+    RWIndirectArgs[0] = (Alive + THREADS_X - 1u) / THREADS_X;
+    RWIndirectArgs[1] = 1u;
+    RWIndirectArgs[2] = 1u;
+}
+
 [numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
 void ExternalForces (uint3 id : SV_DispatchThreadID) {
-    if (id.x >= NumParticles) return;
+    if (id.x >= AliveCount()) return;
 
     // Gravity is already rotated into local space on the CPU (magnitude not scaled). External forces likewise (B-006).
     float3 Vel = Velocities[id.x];
@@ -274,12 +408,15 @@ void ExternalForces (uint3 id : SV_DispatchThreadID) {
 // order of equal keys in the old bitonic sort, it does not change which neighbours are found.
 [numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
 void UpdateSpatialLookup (uint3 id : SV_DispatchThreadID) {
-    if (id.x >= NumParticles) return;
+    if (id.x >= AliveCount()) return;
 
     uint index = id.x;
     int3 cell = PositionToCellCoords(PredictedPositions[index], SmoothingRadius);
     uint hash = HashCell(cell);
-    uint key = GetKeyFromHash(hash, NumParticles);
+    uint key = GetKeyFromHash(hash, ParticleCapacity);
+    // B-040: removed particles get the dead key (= ParticleCapacity, one past the hash keys), so the scan puts them behind
+    // all alive particles. Decided on the position of the last step (the predicted one only drives the neighbour search).
+    if ((OpenFaces != 0u || NumSinks != 0u) && IsKilled(Positions[index])) key = ParticleCapacity;
     uint rank;
     InterlockedAdd(SpatialOffsets[key], 1u, rank);
     ParticleCells[index] = uint3(hash, key, rank);
@@ -290,9 +427,10 @@ void UpdateSpatialLookup (uint3 id : SV_DispatchThreadID) {
 // share a key are next to each other in memory.
 [numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
 void ReorderParticles (uint3 id : SV_DispatchThreadID) {
-    if (id.x >= NumParticles) return;
+    if (id.x >= AliveCount()) return;
 
     uint3 cellData = SrcParticleCells[id.x]; // (hash, key, rank)
+    if (cellData.y >= ParticleCapacity) return; // B-040: removed (dead key), its slot is dropped
     uint dst = SrcSpatialOffsets[cellData.y] + cellData.z;
     SortedPositions[dst] = SrcPositions[id.x];
     SortedPredictedPositions[dst] = SrcPredictedPositions[id.x];
@@ -302,7 +440,7 @@ void ReorderParticles (uint3 id : SV_DispatchThreadID) {
 
 [numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
 void CalculateDensity (uint3 id : SV_DispatchThreadID) {
-    if (id.x >= NumParticles) return;
+    if (id.x >= AliveCount()) return;
 
     float3 pos = PredictedPositions[id.x];
     int3 centreCoords = PositionToCellCoords(pos, SmoothingRadius);
@@ -314,7 +452,7 @@ void CalculateDensity (uint3 id : SV_DispatchThreadID) {
 
     for (int cellOffset = 0; cellOffset < 27; cellOffset++) {
         uint hash = HashCell(centreCoords + offsets3D[cellOffset]);
-        uint key = GetKeyFromHash(hash, NumParticles);
+        uint key = GetKeyFromHash(hash, ParticleCapacity);
         uint start, end;
         GetKeyRange(key, start, end);
 
@@ -334,7 +472,7 @@ void CalculateDensity (uint3 id : SV_DispatchThreadID) {
 
 [numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
 void CalculatePressureForce (uint3 id : SV_DispatchThreadID) {
-    if (id.x >= NumParticles) return;
+    if (id.x >= AliveCount()) return;
 
     float3 pos = PredictedPositions[id.x];
     int3 centreCoords = PositionToCellCoords(pos, SmoothingRadius);
@@ -345,10 +483,15 @@ void CalculatePressureForce (uint3 id : SV_DispatchThreadID) {
     float pressure = ConvertDensityToPressure(density);
     float nearPressure = ConvertNearDensityToNearPressure(NearDensities[id.x]);
     float3 pressureForce = float3(0.0f, 0.0f, 0.0f);
+    // Impact damping: velocities before the pressure step, from the look-ahead (ExternalForces: Predicted = Position +
+    // Velocity * LOOK_AHEAD_TIME), so neighbours never read a velocity this pass writes. See the CPU CalculatePressureForce.
+    float3 velocity = (pos - Positions[id.x]) / LOOK_AHEAD_TIME;
+    float impactScale = IMPACT_DAMPING * sqrt(max(PressureAmplifier, 0.0f)) * SmoothingRadius;
+    float3 impactAcceleration = float3(0.0f, 0.0f, 0.0f);
 
     for (int cellOffset = 0; cellOffset < 27; cellOffset++) {
         uint hash = HashCell(centreCoords + offsets3D[cellOffset]);
-        uint key = GetKeyFromHash(hash, NumParticles);
+        uint key = GetKeyFromHash(hash, ParticleCapacity);
         uint start, end;
         GetKeyRange(key, start, end);
 
@@ -366,10 +509,16 @@ void CalculatePressureForce (uint3 id : SV_DispatchThreadID) {
                 float sharedNearPressure = (ConvertNearDensityToNearPressure(neighbourNearDensity) + nearPressure) * 0.5f;
                 pressureForce += direction * (SmoothingKernelDerivative(distance, SmoothingRadius) * sharedPressure / max(neighbourDensity, minDensity));
                 pressureForce += direction * (NearDensityKernelDerivative(distance, SmoothingRadius) * sharedNearPressure / max(neighbourNearDensity, MIN_DENSITY_ABSOLUTE));
+                float approach = dot((PredictedPositions[particleIndex] - Positions[particleIndex]) / LOOK_AHEAD_TIME - velocity, direction);
+                if (approach < 0.0f) {
+                    float mu = SmoothingRadius * approach * distance / (sqrDistance + 0.01f * sqrRadius);
+                    float meanDensity = max(0.5f * (density + neighbourDensity), minDensity);
+                    impactAcceleration -= direction * (impactScale * mu / meanDensity * SmoothingKernelDerivative(distance, SmoothingRadius));
+                }
             }
         }
     }
-    float3 pressureAcceleration = pressureForce / max(density, minDensity);
+    float3 pressureAcceleration = pressureForce / max(density, minDensity) + impactAcceleration;
     Velocities[id.x] += pressureAcceleration * DeltaTime;
 }
 
@@ -458,6 +607,13 @@ void AddWallGhost(float Distance, float3 Normal, float3 Vel, inout float Weight,
 void AddBoundaryGhosts(float3 Pos, float3 Vel, inout float Weight, inout float3 Ghost) {
     float3 ToMin = Pos - Bounds.MinBounds;
     float3 ToMax = Bounds.MaxBounds - Pos;
+    // B-040: an open face is not a wall (no grip). A wall beyond the friction layer adds nothing, so open = infinitely far.
+    if ((OpenFaces & OPEN_FACE_NEG_X) != 0u) ToMin.x = 1e30f;
+    if ((OpenFaces & OPEN_FACE_POS_X) != 0u) ToMax.x = 1e30f;
+    if ((OpenFaces & OPEN_FACE_NEG_Y) != 0u) ToMin.y = 1e30f;
+    if ((OpenFaces & OPEN_FACE_POS_Y) != 0u) ToMax.y = 1e30f;
+    if ((OpenFaces & OPEN_FACE_NEG_Z) != 0u) ToMin.z = 1e30f;
+    if ((OpenFaces & OPEN_FACE_POS_Z) != 0u) ToMax.z = 1e30f;
     AddWallGhost(ToMin.x, float3( 1.0f, 0.0f, 0.0f), Vel, Weight, Ghost);
     AddWallGhost(ToMax.x, float3(-1.0f, 0.0f, 0.0f), Vel, Weight, Ghost);
     AddWallGhost(ToMin.y, float3(0.0f,  1.0f, 0.0f), Vel, Weight, Ghost);
@@ -481,6 +637,13 @@ void AddBoundaryGhosts(float3 Pos, float3 Vel, inout float Weight, inout float3 
 float3 WallAdmissibleVelocity(float3 Pred, float3 Vel) {
     float3 Lo = min(Bounds.MinBounds - Pred, 0.0f) / DeltaTime;
     float3 Hi = max(Bounds.MaxBounds - Pred, 0.0f) / DeltaTime;
+    // B-040: no limit towards an open face (the fluid flows out through it).
+    if ((OpenFaces & OPEN_FACE_NEG_X) != 0u) Lo.x = -3.0e38f;
+    if ((OpenFaces & OPEN_FACE_POS_X) != 0u) Hi.x =  3.0e38f;
+    if ((OpenFaces & OPEN_FACE_NEG_Y) != 0u) Lo.y = -3.0e38f;
+    if ((OpenFaces & OPEN_FACE_POS_Y) != 0u) Hi.y =  3.0e38f;
+    if ((OpenFaces & OPEN_FACE_NEG_Z) != 0u) Lo.z = -3.0e38f;
+    if ((OpenFaces & OPEN_FACE_POS_Z) != 0u) Hi.z =  3.0e38f;
     Vel = clamp(Vel, Lo, Hi);
     for (uint c = 0; c < NumColliders; c++) {
         float Distance;
@@ -510,7 +673,7 @@ float3 WallAdmissibleVelocity(float3 Pred, float3 Vel) {
 //    held up: (|pressure acceleration| + |wall push|) / |gravity|.
 [numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
 void ViscosityIteration (uint3 id : SV_DispatchThreadID) {
-    if (id.x >= NumParticles) return;
+    if (id.x >= AliveCount()) return;
 
     float3 pos = PredictedPositions[id.x];
     if (ViscosityPrepare != 0u) {
@@ -530,7 +693,7 @@ void ViscosityIteration (uint3 id : SV_DispatchThreadID) {
 
     for (int cellOffset = 0; cellOffset < 27; cellOffset++) {
         uint hash = HashCell(centreCoords + offsets3D[cellOffset]);
-        uint key = GetKeyFromHash(hash, NumParticles);
+        uint key = GetKeyFromHash(hash, ParticleCapacity);
         uint start, end;
         GetKeyRange(key, start, end);
 
@@ -582,20 +745,40 @@ void ViscosityIteration (uint3 id : SV_DispatchThreadID) {
     ViscosityVelocitiesOut[id.x] = v + excess;
 }
 
+// Speed substeps (B-039 follow-up, see FluidSpeedSubsteps in FluidGPUSettings.h).
+float SpeedLimit;                       // safety cap on the speed (local units/s)
+RWStructuredBuffer<uint> MaxSpeedSq;    // [0] = largest squared speed of this frame (float bits; positive floats sort like uints)
+groupshared uint GroupMaxSpeedSq;
+
 // Integrate, clamp into the box, then resolve every collider in list order (same order and maths as the former
-// one-dispatch-per-collider passes; each particle is independent, so the result is the same).
+// one-dispatch-per-collider passes; each particle is independent, so the result is the same). Mirrors the end of
+// FFluidSimulationSystem::StepSimulation.
 [numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
-void UpdatePositions (uint3 id : SV_DispatchThreadID) {
-    if (id.x >= NumParticles) return;
+void UpdatePositions (uint3 id : SV_DispatchThreadID, uint GroupIndex : SV_GroupIndex) {
+    if (GroupIndex == 0u) GroupMaxSpeedSq = 0u;
+    GroupMemoryBarrierWithGroupSync();
 
-    float3 Vel = Velocities[id.x];
-    float3 Pos = Positions[id.x] + Vel * DeltaTime;
-    ResolveCollisions(id.x, Pos, Vel);
+    if (id.x < AliveCount()) {
+        float3 Vel = Velocities[id.x];
+        float SpeedSq = dot(Vel, Vel);
+        if (SpeedSq > SpeedLimit * SpeedLimit) {
+            Vel *= SpeedLimit * rsqrt(SpeedSq);
+        }
+        float3 Pos = Positions[id.x] + Vel * DeltaTime;
+        ResolveCollisions(id.x, Pos, Vel);
 
-    for (uint c = 0; c < NumColliders; c++) {
-        ResolveCollider(Colliders[c], Pos, Vel);
+        for (uint c = 0; c < NumColliders; c++) {
+            ResolveCollider(Colliders[c], Pos, Vel);
+        }
+
+        Positions[id.x] = Pos;
+        Velocities[id.x] = Vel;
+        InterlockedMax(GroupMaxSpeedSq, asuint(min(dot(Vel, Vel), 1.0e30f)));
     }
 
-    Positions[id.x] = Pos;
-    Velocities[id.x] = Vel;
+    // One atomic per group on the frame's maximum.
+    GroupMemoryBarrierWithGroupSync();
+    if (GroupIndex == 0u && GroupMaxSpeedSq > 0u) {
+        InterlockedMax(MaxSpeedSq[0], GroupMaxSpeedSq);
+    }
 }

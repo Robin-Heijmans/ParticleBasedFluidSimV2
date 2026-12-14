@@ -33,6 +33,9 @@ namespace Shaders
     IMPLEMENT_GLOBAL_SHADER(FFluidCopyDepthShader,                      "/Shaders/Compute/FluidMarch.usf", "CopyDepth", SF_Compute);
 
     // Fluid Math Kernels
+    IMPLEMENT_GLOBAL_SHADER(FFluidMathEmitParticles,                    "/Shaders/Compute/FluidMath.usf", "EmitParticles", SF_Compute);
+    IMPLEMENT_GLOBAL_SHADER(FFluidMathFinalizeParticleCount,            "/Shaders/Compute/FluidMath.usf", "FinalizeParticleCount", SF_Compute);
+    IMPLEMENT_GLOBAL_SHADER(FFluidMathCompactParticleCount,             "/Shaders/Compute/FluidMath.usf", "CompactParticleCount", SF_Compute);
     IMPLEMENT_GLOBAL_SHADER(FFluidMathExternalForces,                   "/Shaders/Compute/FluidMath.usf", "ExternalForces", SF_Compute);
     IMPLEMENT_GLOBAL_SHADER(FFluidMathUpdateSpatialLookup,              "/Shaders/Compute/FluidMath.usf", "UpdateSpatialLookup", SF_Compute);
     IMPLEMENT_GLOBAL_SHADER(FFluidMathReorderParticles,                 "/Shaders/Compute/FluidMath.usf", "ReorderParticles", SF_Compute);
@@ -60,8 +63,9 @@ namespace RenderDispatch
         ShaderType::FParameters* PassParameters = GraphBuilder.AllocParameters<ShaderType::FParameters>();
         *PassParameters = Params;
         TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap);
+        // B-039: one thread per alive particle, from the simulation's indirect arguments (groups of 32).
         return FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Atlas MarkDensityBricks"), ERDGPassFlags::Compute,
-            ComputeShader, PassParameters, FComputeShaderUtils::GetGroupCount(int32(Params.NumParticles), 64));
+            ComputeShader, PassParameters, Params.IndirectArgs.GetBuffer(), 0);
     }
 
     FRDGPassRef BuildFluidRegion(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidRegionParams& Params)
@@ -162,14 +166,13 @@ namespace FluidMathDispatch
         // SCAN_BLOCK_SIZE in CountingSort.usf (512 threads, 2 elements each).
         constexpr uint32 ScanBlockSize = 1024;
 
-        // One thread per particle.
+        // One thread per ALIVE particle (B-039): indirect dispatch, the group count (ParticleGroupSize threads each) comes
+        // from the GPU-side alive count (FinalizeParticleCount), so nothing waits for the GPU and an empty pool costs nothing.
         template <typename ShaderType>
         FRDGPassRef AddParticlePass(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const typename ShaderType::FParameters& Params, FRDGEventName&& PassName)
         {
             typename ShaderType::FParameters* PassParameters = GraphBuilder.AllocParameters<typename ShaderType::FParameters>();
             *PassParameters = Params;
-
-            const FIntVector DispatchCount(FMath::DivideAndRoundUp(FMath::Max(Params.NumParticles, 1u), ParticleGroupSize), 1, 1);
             TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap);
 
             return FComputeShaderUtils::AddPass(
@@ -178,8 +181,40 @@ namespace FluidMathDispatch
                 ERDGPassFlags::Compute,
                 ComputeShader,
                 PassParameters,
-                DispatchCount);
+                Params.IndirectArgs.GetBuffer(),
+                0);
         }
+    }
+
+    FRDGPassRef EmitParticles(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidEmitParams& Params)
+    {
+        using ShaderType = Shaders::FFluidMathEmitParticles;
+        ShaderType::FParameters* PassParameters = GraphBuilder.AllocParameters<ShaderType::FParameters>();
+        *PassParameters = Params;
+        TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap);
+        return FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Atlas EmitParticles (%u)", Params.NumToEmit),
+            ERDGPassFlags::Compute, ComputeShader, PassParameters,
+            FIntVector(FMath::DivideAndRoundUp(FMath::Max(Params.NumToEmit, 1u), ParticleGroupSize), 1, 1));
+    }
+
+    FRDGPassRef FinalizeParticleCount(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidFinalizeCountParams& Params)
+    {
+        using ShaderType = Shaders::FFluidMathFinalizeParticleCount;
+        ShaderType::FParameters* PassParameters = GraphBuilder.AllocParameters<ShaderType::FParameters>();
+        *PassParameters = Params;
+        TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap);
+        return FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Atlas FinalizeParticleCount"),
+            ERDGPassFlags::Compute, ComputeShader, PassParameters, FIntVector(1, 1, 1));
+    }
+
+    FRDGPassRef CompactParticleCount(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidCompactCountParams& Params)
+    {
+        using ShaderType = Shaders::FFluidMathCompactParticleCount;
+        ShaderType::FParameters* PassParameters = GraphBuilder.AllocParameters<ShaderType::FParameters>();
+        *PassParameters = Params;
+        TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap);
+        return FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Atlas CompactParticleCount"),
+            ERDGPassFlags::Compute, ComputeShader, PassParameters, FIntVector(1, 1, 1));
     }
 
     FRDGPassRef ExternalForces(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params)

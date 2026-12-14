@@ -13,72 +13,115 @@
 // Shows up in "stat gpu" (and CSV profiles) as AtlasSimulation: all simulation passes of all volumes, all substeps.
 DECLARE_GPU_STAT(AtlasSimulation);
 
+// One thread per particle in the FluidMath kernels (THREADS_X): the indirect args hold groups of this size.
+constexpr uint32 FluidParticleGroupSize = 32;
+
+FParticleBuffers::~FParticleBuffers() = default;
+
 bool FParticleBuffers::Initialize_RenderThread(FRHICommandListImmediate& RHICmdList, FParticleBuffersInitData&& InitData)
 {
     check(IsInRenderingThread());
-    if (InitData.Positions.IsEmpty())
-    {
-        UE_LOG(LogTemp, Warning, TEXT("Atlas: No particles to upload, GPU buffers not created"));
-        return false;
-    }
     const TArray<FVector3f>& InitialPositions = InitData.Positions;
     TArray<FVector3f>& InitialVelocities = InitData.Velocities;
     InitialVelocities.SetNumZeroed(InitialPositions.Num()); // same size as the positions in any case
 
+    // B-039: buffers are sized to the particle pool (spawned particles + room for emitters), never smaller than the
+    // particles uploaded now. The alive particles are [0, AliveCount) of it; AliveCount lives on the GPU.
+    const uint32 NumInitial = static_cast<uint32>(InitialPositions.Num());
+    const uint32 Capacity = FMath::Max(InitData.Settings.ParticleCapacity, NumInitial);
+    if (Capacity == 0)
+    {
+        UE_LOG(LogTemp, Warning, TEXT("Atlas: Empty particle pool, GPU buffers not created"));
+        return false;
+    }
+
     OwnerScene = InitData.OwnerScene;
-    // Size from the uploaded particles (not NumParticlesX*Y*Z, which can change after the particles were made).
-    NumAllocatedParticles = InitialPositions.Num();
+    Stats = InitData.Stats;
+    NumAllocatedParticles = Capacity;
     GPUSettings = MoveTemp(InitData.Settings);
-    GPUSettings.NumParticles = NumAllocatedParticles;
+    GPUSettings.ParticleCapacity = Capacity;
     GPUSettings.DeltaTime = 0.f;
     GPUSettings.NumSubsteps = 0;
+    GPUSettings.Emitters.Reset();
+    GPUSettings.Spawns.Reset();
     LookupSmoothingRadius = -1.f;
+    if (Stats)
+    {
+        Stats->Capacity = static_cast<int32>(Capacity);
+        Stats->AliveParticles = static_cast<int32>(NumInitial);
+    }
 
     FRDGBuilder GraphBuilder(RHICmdList);
 
     // Create External Particle Buffers | make them persistent :3
     // (The density map is created on first use by GetOrCreateDensityMap.)
     // Note: RDG names must be string literals (they are stored as pointers, not copied).
-    const FRDGBufferDesc Float3Desc  = FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector3f),    NumAllocatedParticles);
-    const FRDGBufferDesc FloatDesc   = FRDGBufferDesc::CreateStructuredDesc(sizeof(float),        NumAllocatedParticles);
-    const FRDGBufferDesc IndicesDesc = FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector3), NumAllocatedParticles);
-    const FRDGBufferDesc OffsetsDesc = FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32),       NumAllocatedParticles);
+    const FRDGBufferDesc Float3Desc  = FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector3f),    Capacity);
+    const FRDGBufferDesc FloatDesc   = FRDGBufferDesc::CreateStructuredDesc(sizeof(float),        Capacity);
+    const FRDGBufferDesc IndicesDesc = FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector3), Capacity);
+    // One start index per hash key (Capacity keys), the dead key of removed particles (B-040, start = alive count) and the
+    // end entry, see FluidMath.usf GetKeyRange.
+    const FRDGBufferDesc OffsetsDesc = FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32),       Capacity + 2);
 
-    PositionsRef            = GraphBuilder.CreateBuffer(Float3Desc,  TEXT("Atlas Positions"));
-    PredictedPositionsRef   = GraphBuilder.CreateBuffer(Float3Desc,  TEXT("Atlas PredictedPositions"));
-    VelocitiesRef           = GraphBuilder.CreateBuffer(Float3Desc,  TEXT("Atlas Velocities"));
+    // Particle state, double-buffered (B-039): the counting-sort reorder and the explicit viscosity write the other half
+    // and swap, instead of copying the whole pool back every step.
+    PositionsRefs[0]          = GraphBuilder.CreateBuffer(Float3Desc, TEXT("Atlas Positions A"));
+    PositionsRefs[1]          = GraphBuilder.CreateBuffer(Float3Desc, TEXT("Atlas Positions B"));
+    PredictedPositionsRefs[0] = GraphBuilder.CreateBuffer(Float3Desc, TEXT("Atlas PredictedPositions A"));
+    PredictedPositionsRefs[1] = GraphBuilder.CreateBuffer(Float3Desc, TEXT("Atlas PredictedPositions B"));
+    VelocitiesRefs[0]         = GraphBuilder.CreateBuffer(Float3Desc, TEXT("Atlas Velocities A"));
+    VelocitiesRefs[1]         = GraphBuilder.CreateBuffer(Float3Desc, TEXT("Atlas Velocities B"));
     DensitiesRef            = GraphBuilder.CreateBuffer(FloatDesc,   TEXT("Atlas Densities"));
     NearDensitiesRef        = GraphBuilder.CreateBuffer(FloatDesc,   TEXT("Atlas NearDensities"));
     SpatialIndicesRef       = GraphBuilder.CreateBuffer(IndicesDesc, TEXT("Atlas SpatialIndices"));
     SpatialOffsetsRef       = GraphBuilder.CreateBuffer(OffsetsDesc, TEXT("Atlas SpatialOffsets"));
+    ParticleCountRef        = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), 4), TEXT("Atlas ParticleCount"));
+    IndirectArgsRef         = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateIndirectDesc(4), TEXT("Atlas ParticleIndirectArgs"));
 
-    Positions             = GraphBuilder.ConvertToExternalBuffer(PositionsRef);
-    PredictedPositions    = GraphBuilder.ConvertToExternalBuffer(PredictedPositionsRef);
-    Velocities            = GraphBuilder.ConvertToExternalBuffer(VelocitiesRef);
+    for (int32 Half = 0; Half < 2; Half++)
+    {
+        PooledPositions[Half]          = GraphBuilder.ConvertToExternalBuffer(PositionsRefs[Half]);
+        PooledPredictedPositions[Half] = GraphBuilder.ConvertToExternalBuffer(PredictedPositionsRefs[Half]);
+        PooledVelocities[Half]         = GraphBuilder.ConvertToExternalBuffer(VelocitiesRefs[Half]);
+    }
+    CurrentPositions = CurrentPredictedPositions = CurrentVelocities = 0;
+    UpdateCurrentParticleRefs();
     Densities             = GraphBuilder.ConvertToExternalBuffer(DensitiesRef);
     NearDensities         = GraphBuilder.ConvertToExternalBuffer(NearDensitiesRef);
     SpatialIndices        = GraphBuilder.ConvertToExternalBuffer(SpatialIndicesRef);
     SpatialOffsets        = GraphBuilder.ConvertToExternalBuffer(SpatialOffsetsRef);
+    ParticleCount         = GraphBuilder.ConvertToExternalBuffer(ParticleCountRef);
+    IndirectArgs          = GraphBuilder.ConvertToExternalBuffer(IndirectArgsRef);
 
-    // Upload Initial Values (QueueBufferUpload copies the data by default)
+    // Upload Initial Values (QueueBufferUpload copies the data by default). Only the alive part [0, NumInitial) of the
+    // particle buffers matters; at least one element is uploaded so every buffer has defined content.
+    const uint32 NumUpload = FMath::Max(NumInitial, 1u);
+    TArray<FVector3f> UploadPositions = InitialPositions;
+    TArray<FVector3f> UploadVelocities = InitialVelocities;
+    UploadPositions.SetNumZeroed(NumUpload);
+    UploadVelocities.SetNumZeroed(NumUpload);
     TArray<float> _densities;
     TArray<FUintVector3> _spatialindicies;
     TArray<uint32> _spatialoffsets;
-    _densities.SetNumZeroed(NumAllocatedParticles);
-    _spatialindicies.Init(FUintVector3(uint32(-1)), NumAllocatedParticles);
-    _spatialoffsets.Init(uint32(-1), NumAllocatedParticles);
+    _densities.SetNumZeroed(Capacity);
+    _spatialindicies.Init(FUintVector3(uint32(-1)), Capacity);
+    _spatialoffsets.Init(0u, Capacity + 2);
+    const uint32 InitialCount[4] = { NumInitial, 0u, 0u, 0u };
+    const uint32 InitialArgs[4] = { FMath::DivideAndRoundUp(NumInitial, FluidParticleGroupSize), 1u, 1u, 0u };
 
-    GraphBuilder.QueueBufferUpload(PositionsRef, InitialPositions.GetData(), InitialPositions.NumBytes());
-    GraphBuilder.QueueBufferUpload(PredictedPositionsRef, InitialPositions.GetData(), InitialPositions.NumBytes());
-    GraphBuilder.QueueBufferUpload(VelocitiesRef, InitialVelocities.GetData(), InitialVelocities.NumBytes());
+    GraphBuilder.QueueBufferUpload(PositionsRef, UploadPositions.GetData(), UploadPositions.NumBytes());
+    GraphBuilder.QueueBufferUpload(PredictedPositionsRef, UploadPositions.GetData(), UploadPositions.NumBytes());
+    GraphBuilder.QueueBufferUpload(VelocitiesRef, UploadVelocities.GetData(), UploadVelocities.NumBytes());
     GraphBuilder.QueueBufferUpload(DensitiesRef,_densities.GetData(), _densities.NumBytes());
     GraphBuilder.QueueBufferUpload(NearDensitiesRef,_densities.GetData(), _densities.NumBytes());
     GraphBuilder.QueueBufferUpload(SpatialIndicesRef,_spatialindicies.GetData(), _spatialindicies.NumBytes());
     GraphBuilder.QueueBufferUpload(SpatialOffsetsRef,_spatialoffsets.GetData(), _spatialoffsets.NumBytes());
+    GraphBuilder.QueueBufferUpload(ParticleCountRef, InitialCount, sizeof(InitialCount));
+    GraphBuilder.QueueBufferUpload(IndirectArgsRef, InitialArgs, sizeof(InitialArgs));
 
     // Create UBs (from the settings snapshot, never from the UObject)
     UpdateUniformBuffers(EUniformBufferUsage::UniformBuffer_MultiFrame);
-    UE_LOG(LogTemp, Log, TEXT("Atlas: Volume local extent %s, %u particles"), *GPUSettings.LocalExtent.ToString(), NumAllocatedParticles);
+    UE_LOG(LogTemp, Log, TEXT("Atlas: Volume local extent %s, %u particles, pool %u"), *GPUSettings.LocalExtent.ToString(), NumInitial, Capacity);
 
     // Generate Spatial indices and offsets
     bInitialized = true;
@@ -94,6 +137,22 @@ bool FParticleBuffers::Initialize_RenderThread(FRHICommandListImmediate& RHICmdL
     return true;
 }
 
+void FParticleBuffers::UpdateCurrentParticleRefs()
+{
+    PositionsRef = PositionsRefs[CurrentPositions];
+    PredictedPositionsRef = PredictedPositionsRefs[CurrentPredictedPositions];
+    VelocitiesRef = VelocitiesRefs[CurrentVelocities];
+}
+
+void FParticleBuffers::SwapParticleBuffers(bool bPositions, bool bPredictedPositions, bool bVelocities)
+{
+    // The persistent pair and the graph refs swap together, so the next graph registers the up-to-date half as current.
+    if (bPositions) CurrentPositions ^= 1u;
+    if (bPredictedPositions) CurrentPredictedPositions ^= 1u;
+    if (bVelocities) CurrentVelocities ^= 1u;
+    UpdateCurrentParticleRefs();
+}
+
 void FParticleBuffers::Register(FRDGBuilder& GraphBuilder)
 {
     if (!bInitialized) return;
@@ -104,13 +163,19 @@ void FParticleBuffers::Register(FRDGBuilder& GraphBuilder)
     RegisteredBuilder = &GraphBuilder;
     RegisteredFrame = GFrameCounterRenderThread;
 
-    PositionsRef            = GraphBuilder.RegisterExternalBuffer(Positions, TEXT("Atlas Positions"));
-    PredictedPositionsRef   = GraphBuilder.RegisterExternalBuffer(PredictedPositions, TEXT("Atlas PredictedPositions"));
-    VelocitiesRef           = GraphBuilder.RegisterExternalBuffer(Velocities, TEXT("Atlas Velocities"));
+    PositionsRefs[0]          = GraphBuilder.RegisterExternalBuffer(PooledPositions[0], TEXT("Atlas Positions A"));
+    PositionsRefs[1]          = GraphBuilder.RegisterExternalBuffer(PooledPositions[1], TEXT("Atlas Positions B"));
+    PredictedPositionsRefs[0] = GraphBuilder.RegisterExternalBuffer(PooledPredictedPositions[0], TEXT("Atlas PredictedPositions A"));
+    PredictedPositionsRefs[1] = GraphBuilder.RegisterExternalBuffer(PooledPredictedPositions[1], TEXT("Atlas PredictedPositions B"));
+    VelocitiesRefs[0]         = GraphBuilder.RegisterExternalBuffer(PooledVelocities[0], TEXT("Atlas Velocities A"));
+    VelocitiesRefs[1]         = GraphBuilder.RegisterExternalBuffer(PooledVelocities[1], TEXT("Atlas Velocities B"));
+    UpdateCurrentParticleRefs();
     DensitiesRef            = GraphBuilder.RegisterExternalBuffer(Densities, TEXT("Atlas Densities"));
     NearDensitiesRef        = GraphBuilder.RegisterExternalBuffer(NearDensities, TEXT("Atlas NearDensities"));
     SpatialIndicesRef       = GraphBuilder.RegisterExternalBuffer(SpatialIndices, TEXT("Atlas SpatialIndices"));
     SpatialOffsetsRef       = GraphBuilder.RegisterExternalBuffer(SpatialOffsets, TEXT("Atlas SpatialOffsets"));
+    ParticleCountRef        = GraphBuilder.RegisterExternalBuffer(ParticleCount, TEXT("Atlas ParticleCount"));
+    IndirectArgsRef         = GraphBuilder.RegisterExternalBuffer(IndirectArgs, TEXT("Atlas ParticleIndirectArgs"));
 
     // This frame's uniform buffers, from the settings pushed by the game thread.
     UpdateUniformBuffers(EUniformBufferUsage::UniformBuffer_SingleFrame);
@@ -120,11 +185,11 @@ void FParticleBuffers::SetGPUSettings(FFluidGPUSettings&& InSettings)
 {
     check(IsInRenderingThread());
     GPUSettings = MoveTemp(InSettings);
-    // Buffers are sized at allocation: never dispatch more particles than were allocated.
-    // Changing the particle count needs Remove + Generate.
+    // Buffers are sized at allocation: never use a bigger pool than was allocated.
+    // Changing the pool size (Max Particles) needs Remove + Generate (the volume respawns).
     if (NumAllocatedParticles > 0)
     {
-        GPUSettings.NumParticles = NumAllocatedParticles;
+        GPUSettings.ParticleCapacity = NumAllocatedParticles;
     }
 }
 bool FParticleBuffers::NeedsSimulationDispatch() const
@@ -138,6 +203,38 @@ void FParticleBuffers::OnSimulationDispatched()
     // This frame's steps run once, even when several views render this frame. The next settings push sets them again.
     GPUSettings.DeltaTime = 0.f;
     GPUSettings.NumSubsteps = 0;
+    // The emitter schedule belongs to these steps (FFluidExtention fills it again with the next settings push).
+    GPUSettings.Emitters.Reset();
+    GPUSettings.Spawns.Reset();
+}
+
+void FParticleBuffers::UpdateStats(FRDGBuilder& GraphBuilder)
+{
+    // B-039: the alive count is read back with a delay (no stall): copy it into a staging buffer, read it once the GPU is
+    // done with it (a few frames later), then copy again. Once per frame, whatever the number of views.
+    if (!bInitialized || !Stats) return;
+    if (LastStatsFrame == GFrameCounterRenderThread) return;
+    LastStatsFrame = GFrameCounterRenderThread;
+
+    if (!CountReadback)
+    {
+        CountReadback = MakeUnique<FRHIGPUBufferReadback>(TEXT("Atlas ParticleCountReadback"));
+    }
+    if (bCountReadbackPending && CountReadback->IsReady())
+    {
+        const uint32* Data = static_cast<const uint32*>(CountReadback->Lock(sizeof(uint32)));
+        if (Data)
+        {
+            Stats->AliveParticles = static_cast<int32>(Data[0]);
+        }
+        CountReadback->Unlock();
+        bCountReadbackPending = false;
+    }
+    if (!bCountReadbackPending)
+    {
+        AddEnqueueCopyPass(GraphBuilder, CountReadback.Get(), ParticleCountRef, sizeof(uint32));
+        bCountReadbackPending = true;
+    }
 }
 
 void FParticleBuffers::UpdateUniformBuffers(EUniformBufferUsage Usage)
@@ -171,39 +268,71 @@ void FParticleBuffers::UpdateUniformBuffers(EUniformBufferUsage Usage)
     UBFluidEnvironment = TUniformBufferRef<FFluidEnvironment>::CreateUniformBufferImmediate(FluidEnvironment, Usage);
 }
 
+void FParticleBuffers::EmitParticlesForStep(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, uint32 Step, FRDGBufferSRVRef SpawnsSRV)
+{
+    // B-039: this step's new particles of every emitter (planned on the game thread by FluidScheduleEmitters, the same
+    // particles the CPU reference solver spawns), as one dispatch that appends them to the pool.
+    const uint32 Capacity = GPUSettings.ParticleCapacity;
+    const uint32 Count = FMath::Min(GPUSettings.Spawns.StepCount(Step), Capacity);
+    if (Count == 0 || !SpawnsSRV) return;
+
+    FFluidEmitParams Emit;
+    Emit.Positions = GraphBuilder.CreateUAV(PositionsRef);
+    Emit.PredictedPositions = GraphBuilder.CreateUAV(PredictedPositionsRef);
+    Emit.Velocities = GraphBuilder.CreateUAV(VelocitiesRef);
+    Emit.RWParticleCount = GraphBuilder.CreateUAV(ParticleCountRef);
+    Emit.Spawns = SpawnsSRV;
+    Emit.SpawnOffset = GPUSettings.Spawns.StepStart[Step];
+    Emit.NumToEmit = Count;
+    Emit.ParticleCapacity = Capacity;
+    FluidMathDispatch::EmitParticles(GraphBuilder, GlobalShaderMap, Emit);
+
+    FFluidFinalizeCountParams Finalize;
+    Finalize.RWParticleCount = Emit.RWParticleCount;
+    Finalize.RWIndirectArgs = GraphBuilder.CreateUAV(IndirectArgsRef, PF_R32_UINT);
+    Finalize.NumToEmit = Count;
+    Finalize.ParticleCapacity = Capacity;
+    FluidMathDispatch::FinalizeParticleCount(GraphBuilder, GlobalShaderMap, Finalize);
+}
+
 void FParticleBuffers::DispatchFluidMath(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap)
 {
     if(!bInitialized) return;
 
-    const uint32 NumParticles = GPUSettings.NumParticles;
-    if (NumParticles == 0) return;
+    // B-039: everything is sized to the pool; the particle passes only run over the alive particles (indirect dispatch).
+    const uint32 Capacity = GPUSettings.ParticleCapacity;
+    if (Capacity == 0) return;
 
     RDG_EVENT_SCOPE(GraphBuilder, "Atlas Simulation");
     RDG_GPU_STAT_SCOPE(GraphBuilder, AtlasSimulation);
 
-    // Transient buffers of the counting sort / reorder (B-029). Created once per graph, shared by all substeps.
-    const FRDGBufferDesc Float3Desc = FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector3f), NumParticles);
-    FRDGBufferRef ParticleCellsRef            = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector3), NumParticles), TEXT("Atlas ParticleCells"));
-    FRDGBufferRef SortedPositionsRef          = GraphBuilder.CreateBuffer(Float3Desc, TEXT("Atlas SortedPositions"));
-    FRDGBufferRef SortedPredictedPositionsRef = GraphBuilder.CreateBuffer(Float3Desc, TEXT("Atlas SortedPredictedPositions"));
-    FRDGBufferRef SortedVelocitiesRef         = GraphBuilder.CreateBuffer(Float3Desc, TEXT("Atlas SortedVelocities"));
+    // Transient buffer of the counting sort (B-029). Created once per graph, shared by all substeps.
+    const FRDGBufferDesc Float3Desc = FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector3f), Capacity);
+    FRDGBufferRef ParticleCellsRef = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector3), Capacity), TEXT("Atlas ParticleCells"));
 
     // Fluid Math
     FFluidMathParams FluidMath;
-    FluidMath.Positions = GraphBuilder.CreateUAV(PositionsRef);
-    FluidMath.PredictedPositions = GraphBuilder.CreateUAV(PredictedPositionsRef);
-    FluidMath.Velocities = GraphBuilder.CreateUAV(VelocitiesRef);
     FluidMath.Densities = GraphBuilder.CreateUAV(DensitiesRef);
     FluidMath.NearDensities = GraphBuilder.CreateUAV(NearDensitiesRef);
     FluidMath.SpatialIndices = GraphBuilder.CreateUAV(SpatialIndicesRef);
     FluidMath.SpatialOffsets = GraphBuilder.CreateUAV(SpatialOffsetsRef);
     FluidMath.ParticleCells = GraphBuilder.CreateUAV(ParticleCellsRef);
+    FluidMath.ParticleCapacity = Capacity;
+    FluidMath.ParticleCount = GraphBuilder.CreateSRV(ParticleCountRef);
+    FluidMath.IndirectArgs = IndirectArgsRef;
+    // The particle state is double-buffered (reorder, explicit viscosity): re-bind the current halves after every swap.
+    auto BindParticleState = [this, &GraphBuilder, &FluidMath]()
+    {
+        FluidMath.Positions = GraphBuilder.CreateUAV(PositionsRef);
+        FluidMath.PredictedPositions = GraphBuilder.CreateUAV(PredictedPositionsRef);
+        FluidMath.Velocities = GraphBuilder.CreateUAV(VelocitiesRef);
+    };
+    BindParticleState();
 
     // All values come from the volume's Settings via FFluidGPUSettings (local simulation space).
     FluidMath.CollisionDampening    = GPUSettings.CollisionDampening;
     FluidMath.DeltaTime             = GPUSettings.DeltaTime;
     FluidMath.Gravity               = GPUSettings.GravityLocal;
-    FluidMath.NumParticles          = NumParticles;
     FluidMath.PressureAmplifier     = GPUSettings.PressureAmplifier;
     FluidMath.SmoothingRadius       = GPUSettings.SmoothingRadius;
     FluidMath.TargetDensity         = GPUSettings.TargetDensity;
@@ -247,6 +376,32 @@ void FParticleBuffers::DispatchFluidMath(FRDGBuilder& GraphBuilder, FGlobalShade
     FluidMath.NumForces = static_cast<uint32>(ForceData.Num());
     FluidMath.Forces = GraphBuilder.CreateSRV(CreateStructuredBuffer(GraphBuilder, TEXT("Atlas Forces"), ForceData));
 
+    // Sinks and open faces (B-040), gathered in local space on the game thread (MakeGPUSettings -> GetLocalSinks); the rate
+    // budgets per step come from FFluidExtention's schedule. Removed particles get the dead key in CountCells.
+    TArray<FFluidSinkShaderData, TInlineAllocator<4>> SinkData;
+    bool bAnyLimitedSink = false;
+    for (const FFluidSinkGPU& Sink : GPUSettings.Sinks)
+    {
+        FFluidSinkShaderData& Data = SinkData.AddDefaulted_GetRef();
+        Data.LocalToRegion = Sink.LocalToRegion;
+        Data.Shape = static_cast<uint32>(Sink.Shape);
+        Data.Limited = Sink.IsLimited() ? 1u : 0u;
+        for (uint32 Step = 0; Step < FluidMaxSubstepsLimit; Step++)
+        {
+            Data.Budgets[Step] = Sink.StepBudgets[Step];
+        }
+        bAnyLimitedSink |= Sink.IsLimited();
+    }
+    FluidMath.OpenFaces = GPUSettings.OpenFaces;
+    FluidMath.NumSinks = static_cast<uint32>(SinkData.Num());
+    FluidMath.SinkStep = 0;
+    FluidMath.Sinks = GraphBuilder.CreateSRV(CreateStructuredBuffer(GraphBuilder, TEXT("Atlas Sinks"), SinkData));
+    // One kill counter per rate-limited sink, cleared before every step that uses them.
+    FRDGBufferRef SinkKillCountsRef = GraphBuilder.CreateBuffer(
+        FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), FMath::Max(SinkData.Num(), 1)), TEXT("Atlas SinkKillCounts"));
+    FluidMath.SinkKillCounts = GraphBuilder.CreateUAV(SinkKillCountsRef);
+    const bool bCanKill = GPUSettings.CanKillParticles();
+
     // Render-only frame (no fixed step due): keep the particle state as is. Running the passes with DeltaTime 0
     // would still bounce/damp the velocity of particles touching walls or colliders every frame.
     // The spatial lookup from the last step stays valid for RenderPrep.
@@ -258,29 +413,44 @@ void FParticleBuffers::DispatchFluidMath(FRDGBuilder& GraphBuilder, FGlobalShade
         if (LookupSmoothingRadius != GPUSettings.SmoothingRadius)
         {
             ++SimulationVersion; // particle order and lookup change: the density map has to be rebuilt (B-031)
-            BuildSpatialLookup(GraphBuilder, GlobalShaderMap, FluidMath, ParticleCellsRef, SortedPositionsRef, SortedPredictedPositionsRef, SortedVelocitiesRef);
+            // Nothing is removed outside a simulation step (B-040).
+            FFluidMathParams LookupOnly = FluidMath;
+            LookupOnly.OpenFaces = 0;
+            LookupOnly.NumSinks = 0;
+            BuildSpatialLookup(GraphBuilder, GlobalShaderMap, LookupOnly, ParticleCellsRef, false);
         }
         return;
     }
 
-    // B-034 viscosity: explicit pass (water) or implicit Jacobi iterations (thick liquids, wall friction ghosts, yield),
-    // ping-pong between the persistent velocities (= after the pressure step) and two transient buffers, then copied back.
+    // Speed substeps (B-039 follow-up, FluidSpeedSubsteps): with fast particles each fixed step runs as SpeedSubsteps equal
+    // parts, so no particle travels more than about FluidCourantNumber * SmoothingRadius per part. Emission and the sinks'
+    // budgets belong to the fixed step (first part only); open faces remove in every part.
+    const uint32 SpeedSubsteps = FMath::Clamp(GPUSettings.SpeedSubsteps, 1u, FluidMaxSpeedSubsteps);
+    const float SubstepTime = GPUSettings.DeltaTime / float(SpeedSubsteps);
+    FluidMath.DeltaTime = SubstepTime;
+    FluidMath.SpeedLimit = FluidSpeedLimit(GPUSettings.SmoothingRadius);
+    FRDGBufferRef MaxSpeedRef = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), 1), TEXT("Atlas MaxSpeedSq"));
+    FluidMath.MaxSpeedSq = GraphBuilder.CreateUAV(MaxSpeedRef);
+    AddClearUAVPass(GraphBuilder, FluidMath.MaxSpeedSq, 0u);
+    const uint32 NumSinks = FluidMath.NumSinks;
+
+    // B-034 viscosity: explicit pass (water) or implicit Jacobi iterations (thick liquids, wall friction ghosts, yield).
+    // Explicit: reads the current velocities, writes the other half of the persistent pair, then swaps (B-039: no copy).
     // Implicit: a prepare pass first limits every velocity to what the walls and colliders allow (into Start, the
-    // velocities the iterations start from) and keeps the cut-off part (Excess) for the last iteration to add back.
-    const uint32 ViscosityIterations = FluidViscosityIterations(GPUSettings.ViscosityStrength, GPUSettings.TargetDensity, GPUSettings.DeltaTime, GPUSettings.YieldStrength);
+    // velocities the iterations start from) and keeps the cut-off part (Excess) for the last iteration to add back; the
+    // iterations ping-pong between transient buffers and the last one writes the current velocities directly.
+    const uint32 ViscosityIterations = FluidViscosityIterations(GPUSettings.ViscosityStrength, GPUSettings.TargetDensity, SubstepTime, GPUSettings.YieldStrength);
     const uint32 NumViscosityPasses = (GPUSettings.ViscosityStrength > 0.f || GPUSettings.YieldStrength > 0.f) ? FMath::Max(ViscosityIterations, 1u) : 0u;
     const bool bImplicitViscosity = NumViscosityPasses > 0 && ViscosityIterations > 0;
-    FRDGBufferRef ViscosityPingRef = NumViscosityPasses > 0 ? GraphBuilder.CreateBuffer(Float3Desc, TEXT("Atlas ViscosityVelocities A")) : nullptr;
-    FRDGBufferRef ViscosityPongRef = NumViscosityPasses > 1 ? GraphBuilder.CreateBuffer(Float3Desc, TEXT("Atlas ViscosityVelocities B")) : nullptr;
+    FRDGBufferRef ViscosityPingRef = bImplicitViscosity && NumViscosityPasses > 1 ? GraphBuilder.CreateBuffer(Float3Desc, TEXT("Atlas ViscosityVelocities A")) : nullptr;
+    FRDGBufferRef ViscosityPongRef = bImplicitViscosity && NumViscosityPasses > 2 ? GraphBuilder.CreateBuffer(Float3Desc, TEXT("Atlas ViscosityVelocities B")) : nullptr;
     FRDGBufferRef ViscosityStartRef = bImplicitViscosity ? GraphBuilder.CreateBuffer(Float3Desc, TEXT("Atlas ViscosityVelocities Start")) : nullptr;
     // The explicit pass never touches Excess, but the shader declares it: bind a one-element buffer then.
     FRDGBufferRef ViscosityExcessRef = NumViscosityPasses > 0
-        ? GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector3f), bImplicitViscosity ? NumParticles : 1u), TEXT("Atlas ViscosityExcess"))
+        ? GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector3f), bImplicitViscosity ? Capacity : 1u), TEXT("Atlas ViscosityExcess"))
         : nullptr;
     FFluidViscosityParams Viscosity;
     Viscosity.FluidBounds = UBFluidBounds;
-    Viscosity.Positions = FluidMath.Positions;
-    Viscosity.PredictedPositions = FluidMath.PredictedPositions;
     Viscosity.SpatialOffsets = FluidMath.SpatialOffsets;
     Viscosity.Colliders = FluidMath.Colliders;
     Viscosity.NumColliders = FluidMath.NumColliders;
@@ -290,87 +460,161 @@ void FParticleBuffers::DispatchFluidMath(FRDGBuilder& GraphBuilder, FGlobalShade
     Viscosity.WallFriction = GPUSettings.WallFriction;
     Viscosity.YieldStrength = GPUSettings.YieldStrength;
     Viscosity.Gravity = GPUSettings.GravityLocal;
-    Viscosity.DeltaTime = GPUSettings.DeltaTime;
-    Viscosity.NumParticles = NumParticles;
+    Viscosity.DeltaTime = SubstepTime;
+    Viscosity.ParticleCapacity = Capacity;
+    Viscosity.ParticleCount = FluidMath.ParticleCount;
+    Viscosity.IndirectArgs = IndirectArgsRef;
     Viscosity.ViscosityExplicit = ViscosityIterations == 0 ? 1u : 0u;
     Viscosity.ViscosityApplyYield = 0u;
     Viscosity.ViscosityPrepare = 0u;
     Viscosity.ViscosityLastPass = 0u;
+    Viscosity.OpenFaces = GPUSettings.OpenFaces;
 
     // B-030: several fixed steps per frame when the frame took longer than one step (FFluidExtention::AdvanceClock).
     const uint32 NumSteps = FMath::Max<uint32>(GPUSettings.NumSubsteps, 1u);
     ++SimulationVersion; // the particles move: the density map has to be rebuilt (B-031)
-    for (uint32 Step = 0; Step < NumSteps; Step++)
+    // B-039: this frame's new particles of all steps, uploaded once (each step reads its own range).
+    FRDGBufferSRVRef SpawnsSRV = GPUSettings.Spawns.Particles.Num() > 0
+        ? GraphBuilder.CreateSRV(CreateStructuredBuffer(GraphBuilder, TEXT("Atlas Spawns"), GPUSettings.Spawns.Particles))
+        : nullptr;
+    const uint32 NumParts = NumSteps * SpeedSubsteps;
+    for (uint32 Part = 0; Part < NumParts; Part++)
     {
-        RDG_EVENT_SCOPE(GraphBuilder, "Atlas Step %u/%u", Step + 1, NumSteps);
+        const uint32 Step = Part / SpeedSubsteps;
+        const bool bFirstPart = Part % SpeedSubsteps == 0;
+        RDG_EVENT_SCOPE(GraphBuilder, "Atlas Step %u/%u", Part + 1, NumParts);
+        // B-039: new particles from the emitters first (appended to the pool), then the step runs over all alive ones.
+        if (bFirstPart)
+        {
+            EmitParticlesForStep(GraphBuilder, GlobalShaderMap, Step, SpawnsSRV);
+        }
         FluidMathDispatch::ExternalForces(GraphBuilder, GlobalShaderMap, FluidMath);
-        BuildSpatialLookup(GraphBuilder, GlobalShaderMap, FluidMath, ParticleCellsRef, SortedPositionsRef, SortedPredictedPositionsRef, SortedVelocitiesRef);
+        // B-040: sinks / open faces remove particles in CountCells (dead key), the reorder compacts the pool.
+        FluidMath.SinkStep = FMath::Min(Step, FluidMaxSubstepsLimit - 1);
+        FluidMath.NumSinks = bFirstPart ? NumSinks : 0u;
+        if (bAnyLimitedSink && bFirstPart)
+        {
+            AddClearUAVPass(GraphBuilder, FluidMath.SinkKillCounts, 0u);
+        }
+        BuildSpatialLookup(GraphBuilder, GlobalShaderMap, FluidMath, ParticleCellsRef, bCanKill && (bFirstPart || GPUSettings.OpenFaces != 0)); // swaps the particle state
+        BindParticleState();
         FluidMathDispatch::CalculateDensity(GraphBuilder, GlobalShaderMap, FluidMath);
         FluidMathDispatch::CalculatePressureForce(GraphBuilder, GlobalShaderMap, FluidMath);
         if (NumViscosityPasses > 0)
         {
             RDG_EVENT_SCOPE(GraphBuilder, "Atlas Viscosity");
+            Viscosity.Positions = FluidMath.Positions;
+            Viscosity.PredictedPositions = FluidMath.PredictedPositions;
             Viscosity.ViscosityExcess = GraphBuilder.CreateUAV(ViscosityExcessRef);
-            Viscosity.ViscosityVelocitiesStart = GraphBuilder.CreateSRV(VelocitiesRef);
-            FRDGBufferRef InRef = VelocitiesRef;
-            if (bImplicitViscosity)
+            if (!bImplicitViscosity)
+            {
+                // Explicit: current velocities -> the other half, then swap.
+                Viscosity.ViscosityVelocitiesStart = GraphBuilder.CreateSRV(VelocitiesRef);
+                Viscosity.ViscosityVelocitiesIn = GraphBuilder.CreateSRV(VelocitiesRef);
+                Viscosity.ViscosityVelocitiesOut = GraphBuilder.CreateUAV(VelocitiesRefs[CurrentVelocities ^ 1u]);
+                Viscosity.ViscosityLastPass = 1u;
+                FluidMathDispatch::ViscosityIteration(GraphBuilder, GlobalShaderMap, Viscosity, 0, 1);
+                SwapParticleBuffers(false, false, true);
+            }
+            else
             {
                 // Prepare pass (shown as "implicit 0/N"): Start = wall-admissible velocities, Excess = the cut-off part.
+                Viscosity.ViscosityVelocitiesStart = GraphBuilder.CreateSRV(VelocitiesRef);
                 Viscosity.ViscosityVelocitiesIn = GraphBuilder.CreateSRV(VelocitiesRef);
                 Viscosity.ViscosityVelocitiesOut = GraphBuilder.CreateUAV(ViscosityStartRef);
                 Viscosity.ViscosityPrepare = 1u;
                 FluidMathDispatch::ViscosityIteration(GraphBuilder, GlobalShaderMap, Viscosity, ~0u, NumViscosityPasses);
                 Viscosity.ViscosityPrepare = 0u;
                 Viscosity.ViscosityVelocitiesStart = GraphBuilder.CreateSRV(ViscosityStartRef);
-                InRef = ViscosityStartRef;
+                FRDGBufferRef InRef = ViscosityStartRef;
+                for (uint32 Pass = 0; Pass < NumViscosityPasses; Pass++)
+                {
+                    const bool bLast = Pass + 1 == NumViscosityPasses;
+                    // The last pass writes the current velocities (not read by it: it reads Start, In and Excess).
+                    FRDGBufferRef OutRef = bLast ? VelocitiesRef : (Pass == 0 ? ViscosityPingRef : (InRef == ViscosityPingRef ? ViscosityPongRef : ViscosityPingRef));
+                    Viscosity.ViscosityVelocitiesIn = GraphBuilder.CreateSRV(InRef);
+                    Viscosity.ViscosityVelocitiesOut = GraphBuilder.CreateUAV(OutRef);
+                    Viscosity.ViscosityLastPass = bLast ? 1u : 0u;
+                    // The yield is applied once per step, in the last iteration (applied in every iteration it would add up).
+                    Viscosity.ViscosityApplyYield = (GPUSettings.YieldStrength > 0.f && bLast) ? 1u : 0u;
+                    FluidMathDispatch::ViscosityIteration(GraphBuilder, GlobalShaderMap, Viscosity, Pass, NumViscosityPasses);
+                    InRef = OutRef;
+                }
             }
-            FRDGBufferRef OutRef = ViscosityPingRef;
-            for (uint32 Pass = 0; Pass < NumViscosityPasses; Pass++)
-            {
-                Viscosity.ViscosityVelocitiesIn = GraphBuilder.CreateSRV(InRef);
-                Viscosity.ViscosityVelocitiesOut = GraphBuilder.CreateUAV(OutRef);
-                Viscosity.ViscosityLastPass = Pass + 1 == NumViscosityPasses ? 1u : 0u;
-                // The yield is applied once per step, in the last iteration (applied in every iteration it would add up).
-                Viscosity.ViscosityApplyYield = (GPUSettings.YieldStrength > 0.f && ViscosityIterations > 0 && Pass + 1 == NumViscosityPasses) ? 1u : 0u;
-                FluidMathDispatch::ViscosityIteration(GraphBuilder, GlobalShaderMap, Viscosity, Pass, NumViscosityPasses);
-                InRef = OutRef;
-                OutRef = OutRef == ViscosityPingRef ? ViscosityPongRef : ViscosityPingRef;
-            }
-            AddCopyBufferPass(GraphBuilder, VelocitiesRef, InRef);
+            BindParticleState();
         }
         FluidMathDispatch::UpdatePositions(GraphBuilder, GlobalShaderMap, FluidMath); // + box walls + all colliders
     }
+
+    // Fastest particle of this frame, read back a few frames late (no stall) for the speed substeps of the next frames.
+    if (Stats)
+    {
+        if (!SpeedReadback)
+        {
+            SpeedReadback = MakeUnique<FRHIGPUBufferReadback>(TEXT("Atlas MaxSpeedReadback"));
+        }
+        if (bSpeedReadbackPending && SpeedReadback->IsReady())
+        {
+            if (const uint32* Data = static_cast<const uint32*>(SpeedReadback->Lock(sizeof(uint32))))
+            {
+                float SpeedSq = 0.f;
+                FMemory::Memcpy(&SpeedSq, Data, sizeof(float));
+                Stats->MaxSpeed = FMath::Sqrt(FMath::Max(SpeedSq, 0.f));
+            }
+            SpeedReadback->Unlock();
+            bSpeedReadbackPending = false;
+        }
+        if (!bSpeedReadbackPending)
+        {
+            AddEnqueueCopyPass(GraphBuilder, SpeedReadback.Get(), MaxSpeedRef, sizeof(uint32));
+            bSpeedReadbackPending = true;
+        }
+    }
 }
 
-void FParticleBuffers::BuildSpatialLookup(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidMathParams& FluidMath,
-    FRDGBufferRef ParticleCellsRef, FRDGBufferRef SortedPositionsRef, FRDGBufferRef SortedPredictedPositionsRef, FRDGBufferRef SortedVelocitiesRef)
+void FParticleBuffers::BuildSpatialLookup(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidMathParams& FluidMath, FRDGBufferRef ParticleCellsRef, bool bCompact)
 {
-    // Counting sort on the fixed-size key table (NumParticles keys, same hash + key as before). Replaces the
+    // Counting sort on the fixed-size key table (one key per pool slot, same hash + key as before). Replaces the
     // bitonic merge sort (171 dispatches at 262144 particles). See CountingSort.usf.
     RDG_EVENT_SCOPE(GraphBuilder, "Atlas SpatialLookup");
 
-    // 1. Count particles per key (SpatialOffsets doubles as the counter table).
+    // 1. Count particles per key (SpatialOffsets doubles as the counter table; its end entry stays 0). B-040: removed
+    //    particles (sink / open face) are counted under the dead key = ParticleCapacity.
     AddClearUAVPass(GraphBuilder, FluidMath.SpatialOffsets, 0u);
     FluidMathDispatch::UpdateSpatialLookup(GraphBuilder, GlobalShaderMap, FluidMath);
-    // 2. Counts -> start index of every key.
-    FluidMathDispatch::ScanExclusive(GraphBuilder, GlobalShaderMap, SpatialOffsetsRef, FluidMath.NumParticles);
-    // 3. Particles -> key order (Sorted* buffers + SpatialIndices), then copy back so every other pass and the
-    //    renderer keep using the persistent buffers. All per-particle state moves together.
+    // 2. Counts -> start index of every key. The dead key's start (entry ParticleCapacity) becomes the number of alive
+    //    particles, the end entry the number before the removal (B-039/B-040).
+    FluidMathDispatch::ScanExclusive(GraphBuilder, GlobalShaderMap, SpatialOffsetsRef, FluidMath.ParticleCapacity + 2);
+    // 3. Particles -> key order, into the other half of the double-buffered particle state (+ SpatialIndices), then swap
+    //    the halves (B-039: no copy back). All per-particle state moves together. Only alive particles are touched; the
+    //    removed ones are dropped (B-040), so the alive particles are packed into [0, new alive count).
     FFluidReorderParams Reorder;
     Reorder.SrcPositions = GraphBuilder.CreateSRV(PositionsRef);
     Reorder.SrcPredictedPositions = GraphBuilder.CreateSRV(PredictedPositionsRef);
     Reorder.SrcVelocities = GraphBuilder.CreateSRV(VelocitiesRef);
     Reorder.SrcParticleCells = GraphBuilder.CreateSRV(ParticleCellsRef);
     Reorder.SrcSpatialOffsets = GraphBuilder.CreateSRV(SpatialOffsetsRef);
-    Reorder.SortedPositions = GraphBuilder.CreateUAV(SortedPositionsRef);
-    Reorder.SortedPredictedPositions = GraphBuilder.CreateUAV(SortedPredictedPositionsRef);
-    Reorder.SortedVelocities = GraphBuilder.CreateUAV(SortedVelocitiesRef);
+    Reorder.SortedPositions = GraphBuilder.CreateUAV(PositionsRefs[CurrentPositions ^ 1u]);
+    Reorder.SortedPredictedPositions = GraphBuilder.CreateUAV(PredictedPositionsRefs[CurrentPredictedPositions ^ 1u]);
+    Reorder.SortedVelocities = GraphBuilder.CreateUAV(VelocitiesRefs[CurrentVelocities ^ 1u]);
     Reorder.SpatialIndices = FluidMath.SpatialIndices;
-    Reorder.NumParticles = FluidMath.NumParticles;
+    Reorder.ParticleCapacity = FluidMath.ParticleCapacity;
+    Reorder.ParticleCount = FluidMath.ParticleCount;
+    Reorder.IndirectArgs = FluidMath.IndirectArgs;
     FluidMathDispatch::ReorderParticles(GraphBuilder, GlobalShaderMap, Reorder);
-    AddCopyBufferPass(GraphBuilder, PositionsRef, SortedPositionsRef);
-    AddCopyBufferPass(GraphBuilder, PredictedPositionsRef, SortedPredictedPositionsRef);
-    AddCopyBufferPass(GraphBuilder, VelocitiesRef, SortedVelocitiesRef);
+    SwapParticleBuffers(true, true, true);
+
+    // 4. B-040: the alive count (and the indirect arguments of every later pass) = start of the dead key. Only when this
+    //    step can remove particles; otherwise it equals the current count anyway.
+    if (bCompact)
+    {
+        FFluidCompactCountParams Compact;
+        Compact.SrcSpatialOffsets = Reorder.SrcSpatialOffsets;
+        Compact.RWParticleCount = GraphBuilder.CreateUAV(ParticleCountRef);
+        Compact.RWIndirectArgs = GraphBuilder.CreateUAV(IndirectArgsRef, PF_R32_UINT);
+        Compact.ParticleCapacity = FluidMath.ParticleCapacity;
+        FluidMathDispatch::CompactParticleCount(GraphBuilder, GlobalShaderMap, Compact);
+    }
 }
 
 void FParticleBuffers::UpdateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FRDGTextureRef& OutDensityMap, FRDGBufferRef& OutFluidRegion)
@@ -381,7 +625,7 @@ void FParticleBuffers::UpdateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShader
     FDensityMapKey Key;
     Key.SimulationVersion = SimulationVersion;
     Key.Resolution = Resolution;
-    Key.NumParticles = GPUSettings.NumParticles;
+    Key.ParticleCapacity = GPUSettings.ParticleCapacity;
     Key.SmoothingRadius = GPUSettings.SmoothingRadius;
     Key.SurfaceSmoothing = GPUSettings.SurfaceSmoothing;
     Key.LocalExtent = GPUSettings.LocalExtent;
@@ -428,7 +672,8 @@ void FParticleBuffers::UpdateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShader
         FRenderBrickMarkParams Mark;
         Mark.FluidBounds = UBFluidBounds;
         Mark.PredictedPositions = GraphBuilder.CreateSRV(PredictedPositionsRef);
-        Mark.NumParticles = GPUSettings.NumParticles;
+        Mark.ParticleCount = GraphBuilder.CreateSRV(ParticleCountRef);
+        Mark.IndirectArgs = IndirectArgsRef;
         Mark.SmoothingRadius = GPUSettings.SmoothingRadius;
         Mark.DensityMapSize = MapSize;
         Mark.BrickCount = PrepBrickCount;
@@ -451,7 +696,7 @@ void FParticleBuffers::UpdateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShader
         RenderPrep.PredictedPositions = GraphBuilder.CreateSRV(PredictedPositionsRef);
         RenderPrep.SpatialOffsets = GraphBuilder.CreateSRV(SpatialOffsetsRef);
         RenderPrep.BrickOccupancy = GraphBuilder.CreateSRV(OccupancyRef);
-        RenderPrep.NumParticles = GPUSettings.NumParticles;
+        RenderPrep.ParticleCapacity = GPUSettings.ParticleCapacity;
         // Same radius as the simulation's spatial grid (Settings.SmoothingRadius), so the hash lookup matches.
         RenderPrep.SmoothingRadius = GPUSettings.SmoothingRadius;
         RenderPrep.BrickCount = PrepBrickCount;
@@ -548,7 +793,7 @@ void FParticleBuffers::DispatchFluidRender(FRDGBuilder& GraphBuilder, FGlobalSha
     // Normally already done by the simulation step of this graph (no-op then); uniform buffers come from it.
     Register(GraphBuilder);
 
-    RDG_EVENT_SCOPE(GraphBuilder, "Atlas Volume (%u particles)", GPUSettings.NumParticles);
+    RDG_EVENT_SCOPE(GraphBuilder, "Atlas Volume (pool %u)", GPUSettings.ParticleCapacity);
 
     // Density map + fluid region (rebuilt only when the particles moved, B-031).
     FRDGTextureRef DensityMapRef = nullptr;
@@ -588,6 +833,7 @@ void FParticleBuffers::DispatchFluidRender(FRDGBuilder& GraphBuilder, FGlobalSha
     FluidParams.ScatteringColor = GPUSettings.ScatteringColor;
     FluidParams.EmissiveColor = GPUSettings.EmissiveColor;
     FluidParams.EmissiveIntensity = GPUSettings.EmissiveIntensity;
+    FluidParams.EmissiveExposureIndependence = GPUSettings.EmissiveExposureIndependence;
     FluidParams.CrustAmount = GPUSettings.CrustAmount;
     FluidParams.CrustScale = GPUSettings.CrustScale;
     FluidParams.CrustColor = GPUSettings.CrustColor;
