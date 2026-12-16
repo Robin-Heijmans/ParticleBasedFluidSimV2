@@ -18,13 +18,13 @@ namespace
 	const FColor EmitterClampedColor(255, 140, 0);
 	const FColor EmitterNoVolumeColor(128, 128, 128);
 
-	bool IsUsableVolume(const UFluidBoundingVolumeComponent* Volume, const UWorld* World)
+	bool IsUsableEmitterTarget(const UFluidBoundingVolumeComponent* Volume, const UWorld* World)
 	{
 		return IsValid(Volume) && !Volume->IsTemplate() && Volume->IsRegistered() && Volume->GetWorld() == World && Volume->Bounds;
 	}
 
 	// World distance from Point to the volume's simulation box (0 inside).
-	double DistanceToVolume(const UFluidBoundingVolumeComponent* Volume, const FVector& Point)
+	double EmitterDistanceToVolume(const UFluidBoundingVolumeComponent* Volume, const FVector& Point)
 	{
 		const FTransform& BoundsTransform = Volume->Bounds->GetComponentTransform();
 		const FVector Extent = Volume->Bounds->GetUnscaledBoxExtent();
@@ -165,13 +165,13 @@ UFluidBoundingVolumeComponent* UFluidEmitterComponent::FindTargetVolume() const
 	// 1. The volume whose box contains the nozzle centre (keep the last one while still inside it, so overlapping volumes
 	//    do not flip).
 	UFluidBoundingVolumeComponent* Last = CachedTargetVolume.Get();
-	if (IsUsableVolume(Last, World) && DistanceToVolume(Last, Location) == 0.0) return Last;
+	if (IsUsableEmitterTarget(Last, World) && EmitterDistanceToVolume(Last, Location) == 0.0) return Last;
 	TArray<UFluidBoundingVolumeComponent*, TInlineAllocator<8>> Volumes;
 	for (TObjectIterator<UFluidBoundingVolumeComponent> It; It; ++It)
 	{
 		UFluidBoundingVolumeComponent* Volume = *It;
-		if (!IsUsableVolume(Volume, World)) continue;
-		if (DistanceToVolume(Volume, Location) == 0.0) return Volume;
+		if (!IsUsableEmitterTarget(Volume, World)) continue;
+		if (EmitterDistanceToVolume(Volume, Location) == 0.0) return Volume;
 		Volumes.Add(Volume);
 	}
 
@@ -180,13 +180,13 @@ UFluidBoundingVolumeComponent* UFluidEmitterComponent::FindTargetVolume() const
 	{
 		if (UFluidBoundingVolumeComponent* Volume = Cast<UFluidBoundingVolumeComponent>(Parent))
 		{
-			if (IsUsableVolume(Volume, World)) return Volume;
+			if (IsUsableEmitterTarget(Volume, World)) return Volume;
 		}
 	}
 	if (const AActor* Owner = GetOwner())
 	{
 		UFluidBoundingVolumeComponent* Volume = Owner->FindComponentByClass<UFluidBoundingVolumeComponent>();
-		if (IsUsableVolume(Volume, World)) return Volume;
+		if (IsUsableEmitterTarget(Volume, World)) return Volume;
 	}
 
 	// 3. The nearest volume, if the emitter is at most half that volume's size outside it (the last one wins a tie).
@@ -194,7 +194,7 @@ UFluidBoundingVolumeComponent* UFluidEmitterComponent::FindTargetVolume() const
 	double BestDistance = TNumericLimits<double>::Max();
 	for (UFluidBoundingVolumeComponent* Volume : Volumes)
 	{
-		const double Distance = DistanceToVolume(Volume, Location);
+		const double Distance = EmitterDistanceToVolume(Volume, Location);
 		if (Distance > VolumeReach(Volume)) continue;
 		if (Distance < BestDistance || (Distance == BestDistance && Volume == Last))
 		{
