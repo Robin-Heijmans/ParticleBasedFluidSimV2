@@ -46,7 +46,8 @@ UFluidSinkComponent::UFluidSinkComponent()
 void UFluidSinkComponent::FixSubobjectAttachment(USceneComponent* Child)
 {
 	// Same fix as UFluidEmitterComponent: keep the helpers attached to this instance, not a Blueprint template.
-	if (IsTemplate() || !Child || Child->GetAttachParent() == this) return;
+	// B-059: never attach a helper we do not own (e.g. the class default object's): the CDO would keep the level alive.
+	if (IsTemplate() || !Child || Child->GetOuter() != this || Child->IsTemplate() || Child->GetAttachParent() == this) return;
 	if (Child->IsRegistered())
 	{
 		Child->AttachToComponent(this, FAttachmentTransformRules::KeepRelativeTransform);
@@ -59,6 +60,9 @@ void UFluidSinkComponent::FixSubobjectAttachment(USceneComponent* Child)
 
 void UFluidSinkComponent::OnRegister()
 {
+	// B-059: a Blueprint template can pass on pointers to the CDO's helpers; use our own subobjects.
+	if (KillBoxShape && KillBoxShape->GetOuter() != this) KillBoxShape = FindObjectFast<UBoxComponent>(this, TEXT("KillBoxShape"));
+	if (KillSphereShape && KillSphereShape->GetOuter() != this) KillSphereShape = FindObjectFast<USphereComponent>(this, TEXT("KillSphereShape"));
 	FixSubobjectAttachment(KillBoxShape);
 	FixSubobjectAttachment(KillSphereShape);
 	Super::OnRegister();

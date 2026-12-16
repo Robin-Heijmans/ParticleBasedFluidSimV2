@@ -171,9 +171,15 @@ void UFluidBoundingVolumeComponent::FixSubobjectAttachment()
     // to the Blueprint template component instead of this instance. Then they ignore the actor transform (the
     // fluid does not move/rotate/scale with the actor). Re-attach them to this instance.
     if (IsTemplate()) return;
+    // B-059: a Blueprint template can pass on pointers to the class default object's helpers (subobject instancing only
+    // replaces references the template owns). Use our own subobjects, and never attach one we do not own: the CDO would
+    // keep the whole level alive ("World Memory Leaks" fatal error on map switch).
+    if (Bounds && Bounds->GetOuter() != this) Bounds = FindObjectFast<UBoxComponent>(this, TEXT("Bounds"));
+    if (SpawnParticlesBounds && SpawnParticlesBounds->GetOuter() != this) SpawnParticlesBounds = FindObjectFast<UBoxComponent>(this, TEXT("SpawnParticleBounds"));
+    if (ParticleMesh && ParticleMesh->GetOuter() != this) ParticleMesh = FindObjectFast<UInstancedStaticMeshComponent>(this, TEXT("ParticleMesh"));
     for (USceneComponent* Child : { static_cast<USceneComponent*>(Bounds), static_cast<USceneComponent*>(SpawnParticlesBounds), static_cast<USceneComponent*>(ParticleMesh) })
     {
-        if (!Child || Child->GetAttachParent() == this) continue;
+        if (!Child || Child->GetOuter() != this || Child->IsTemplate() || Child->GetAttachParent() == this) continue;
         if (Child->IsRegistered())
         {
             Child->AttachToComponent(this, FAttachmentTransformRules::KeepRelativeTransform);
