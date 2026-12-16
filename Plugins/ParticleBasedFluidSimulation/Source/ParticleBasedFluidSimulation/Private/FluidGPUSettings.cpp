@@ -23,7 +23,8 @@ FFluidGPUSettings UFluidBoundingVolumeComponent::MakeGPUSettings() const
 	Out.GravityLocal = FVector3f(GetLocalGravity());
 
 	// --- Simulation ---
-	Out.PressureAmplifier  = Settings.PressureAmplifier;
+	// B-056: capped at what the fixed step can carry at this smoothing radius (same in the CPU solver's ApplySettings).
+	Out.PressureAmplifier  = FluidStablePressureAmplifier(Settings.PressureAmplifier, FMath::Max(Settings.SmoothingRadius, UE_KINDA_SMALL_NUMBER));
 	Out.TargetDensity      = Settings.TargetDensity;
 	Out.NearPressureMultiplier = Settings.NearPressureMultiplier;
 	Out.ViscosityStrength  = Settings.ViscosityStrength;
@@ -32,14 +33,17 @@ FFluidGPUSettings UFluidBoundingVolumeComponent::MakeGPUSettings() const
 	Out.PenetrationStrength = Settings.PenetrationStrength;
 	Out.WallFriction       = FMath::Clamp(Settings.WallFriction, 0.f, 1.f);
 	Out.YieldStrength      = FMath::Max(Settings.YieldStrength, 0.f);
-	Out.NumParticles       = static_cast<uint32>(FMath::Max(0, NumParticlesX * NumParticlesY * NumParticlesZ));
+	Out.ParticleCapacity   = static_cast<uint32>(GetParticleCapacity()); // B-039 pool size
 	Out.DeltaTime          = 0.f; // filled in by FFluidExtention
 	Out.NumSubsteps        = 0;   // filled in by FFluidExtention
 	Out.MaxSubsteps        = static_cast<uint32>(FMath::Clamp(MaxSubsteps, 1, 8));
 
 	// --- Rendering --- (Look = preset part, RenderQuality = cost; B-012)
-	Out.ExtinctionCoeff   = Look.ExtinctionCoeff;
-	Out.DensityMultiplier = Look.DensityMultiplier;
+	// B-035: Absorption is per world metre at rest density. The shader multiplies the density by DensityMultiplier =
+	// 1 / TargetDensity (fill fraction ~1 inside the liquid at any particle spacing) and converts local distances to
+	// metres through the Bounds transform.
+	Out.ExtinctionCoeff   = Look.Absorption.ComponentMax(FVector3f::ZeroVector);
+	Out.DensityMultiplier = 1.f / FMath::Max(Settings.TargetDensity, 1e-6f);
 	Out.IndexOfRefraction = Look.IndexOfRefraction;
 	Out.SurfaceSmoothing  = FMath::Max(Look.SurfaceSmoothing, 0.f);
 	// B-036 material look.
@@ -53,10 +57,20 @@ FFluidGPUSettings UFluidBoundingVolumeComponent::MakeGPUSettings() const
 		Out.EmissiveColor = MaxChannel > UE_KINDA_SMALL_NUMBER ? Emissive / MaxChannel : FVector3f::ZeroVector;
 	}
 	Out.EmissiveIntensity = FMath::Max(Look.EmissiveIntensity, 0.f);
+	Out.EmissiveExposureIndependence = FMath::Clamp(Look.EmissiveExposureIndependence, 0.f, 1.f);
 	Out.CrustAmount       = FMath::Clamp(Look.CrustAmount, 0.f, 1.f);
 	Out.CrustScale        = FMath::Max(Look.CrustScale, 0.1f);
 	Out.CrustColor        = FVector3f(Look.CrustColor.R, Look.CrustColor.G, Look.CrustColor.B).ComponentMax(FVector3f::ZeroVector);
 	Out.FlowSpeed         = FMath::Max(Look.FlowSpeed, 0.f);
+	// B-038 surface waves / B-058 flow ripples.
+	Out.bWaves            = Look.Waves.bEnabled && Look.Waves.Amplitude > 0.f;
+	Out.WaveAmplitude     = FMath::Max(Look.Waves.Amplitude, 0.f);
+	Out.WaveLength        = FMath::Max(Look.Waves.Wavelength, 1.f);
+	Out.WaveSpeed         = FMath::Max(Look.Waves.Speed, 0.f);
+	Out.WaveDirection     = FMath::DegreesToRadians(Look.Waves.Direction);
+	Out.WaveChoppiness    = FMath::Clamp(Look.Waves.Choppiness, 0.f, 1.f);
+	Out.FlowRipples       = FMath::Max(Look.FlowRipples, 0.f);
+	Out.FlowRippleSize    = FMath::Max(Look.FlowRippleSize, 0.1f);
 	Out.MarchStepSize     = FMath::Max(RenderQuality.MarchStepSize, UE_KINDA_SMALL_NUMBER);
 	Out.LightStepSize     = FMath::Max(RenderQuality.LightStepSize, UE_KINDA_SMALL_NUMBER);
 	Out.DensityStepSize   = FMath::Max(RenderQuality.DensityStepSize, UE_KINDA_SMALL_NUMBER);
@@ -69,6 +83,20 @@ FFluidGPUSettings UFluidBoundingVolumeComponent::MakeGPUSettings() const
 
 	// --- External forces (B-006) --- same gather as the CPU reference solver (component tick).
 	Out.Forces = GetLocalForces();
+
+	// --- Emitters (B-039) --- the spawn schedule is filled in by FFluidExtention (GPU clock).
+	Out.Emitters = GetLocalEmitters();
+
+	// --- Sinks and open faces (B-040) --- the sink rate budgets are filled in by FFluidExtention (GPU clock).
+	Out.OpenFaces = OpenFaces.ToMask();
+	Out.Sinks = GetLocalSinks();
+
+	// --- Wave maker (B-057) --- the paddle face is always a wall. Its clock runs on the render thread (FParticleBuffers).
+	Out.WaveMaker = GetLocalWaveMaker();
+	if (Out.WaveMaker.IsActive())
+	{
+		Out.OpenFaces &= ~(1u << Out.WaveMaker.Face);
+	}
 
 	return Out;
 }

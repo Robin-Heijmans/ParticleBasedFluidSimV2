@@ -27,12 +27,16 @@ namespace Shaders
     // Implementations ... 
     IMPLEMENT_GLOBAL_SHADER(FRenderPrepShader,                          "/Shaders/Compute/RenderPrep.usf", "Compute", SF_Compute);
     IMPLEMENT_GLOBAL_SHADER(FFluidMarchShader,                          "/Shaders/Compute/FluidMarch.usf", "Compute", SF_Compute);
+    IMPLEMENT_GLOBAL_SHADER(FRenderFlowShader,                          "/Shaders/Compute/RenderPrep.usf", "ComputeFlow", SF_Compute); // B-058
     IMPLEMENT_GLOBAL_SHADER(FDensityBlurShader,                         "/Shaders/Compute/RenderPrep.usf", "Blur", SF_Compute);
     IMPLEMENT_GLOBAL_SHADER(FRenderBrickMarkShader,                     "/Shaders/Compute/RenderPrep.usf", "MarkBricks", SF_Compute);
     IMPLEMENT_GLOBAL_SHADER(FFluidRegionShader,                         "/Shaders/Compute/RenderPrep.usf", "BuildFluidRegion", SF_Compute);
     IMPLEMENT_GLOBAL_SHADER(FFluidCopyDepthShader,                      "/Shaders/Compute/FluidMarch.usf", "CopyDepth", SF_Compute);
 
     // Fluid Math Kernels
+    IMPLEMENT_GLOBAL_SHADER(FFluidMathEmitParticles,                    "/Shaders/Compute/FluidMath.usf", "EmitParticles", SF_Compute);
+    IMPLEMENT_GLOBAL_SHADER(FFluidMathFinalizeParticleCount,            "/Shaders/Compute/FluidMath.usf", "FinalizeParticleCount", SF_Compute);
+    IMPLEMENT_GLOBAL_SHADER(FFluidMathCompactParticleCount,             "/Shaders/Compute/FluidMath.usf", "CompactParticleCount", SF_Compute);
     IMPLEMENT_GLOBAL_SHADER(FFluidMathExternalForces,                   "/Shaders/Compute/FluidMath.usf", "ExternalForces", SF_Compute);
     IMPLEMENT_GLOBAL_SHADER(FFluidMathUpdateSpatialLookup,              "/Shaders/Compute/FluidMath.usf", "UpdateSpatialLookup", SF_Compute);
     IMPLEMENT_GLOBAL_SHADER(FFluidMathReorderParticles,                 "/Shaders/Compute/FluidMath.usf", "ReorderParticles", SF_Compute);
@@ -60,8 +64,19 @@ namespace RenderDispatch
         ShaderType::FParameters* PassParameters = GraphBuilder.AllocParameters<ShaderType::FParameters>();
         *PassParameters = Params;
         TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap);
+        // B-039: one thread per alive particle, from the simulation's indirect arguments (groups of 32).
         return FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Atlas MarkDensityBricks"), ERDGPassFlags::Compute,
-            ComputeShader, PassParameters, FComputeShaderUtils::GetGroupCount(int32(Params.NumParticles), 64));
+            ComputeShader, PassParameters, Params.IndirectArgs.GetBuffer(), 0);
+    }
+
+    FRDGPassRef GenerateFlowMap(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FRenderFlowParams& Params)
+    {
+        using ShaderType = Shaders::FRenderFlowShader;
+        ShaderType::FParameters* PassParameters = GraphBuilder.AllocParameters<ShaderType::FParameters>();
+        *PassParameters = Params;
+        TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap);
+        return FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Atlas FlowMap %ux%ux%u", Params.FlowMapSize.X, Params.FlowMapSize.Y, Params.FlowMapSize.Z),
+            ERDGPassFlags::Compute, ComputeShader, PassParameters, FComputeShaderUtils::GetGroupCount(FIntVector(Params.FlowMapSize), 8));
     }
 
     FRDGPassRef BuildFluidRegion(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidRegionParams& Params)
@@ -84,7 +99,7 @@ namespace RenderDispatch
             ComputeShader, PassParameters, FComputeShaderUtils::GetGroupCount(Params.DispatchMax - Params.DispatchMin, 8));
     }
 
-    FRDGPassRef GenerateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FRenderPrepParams Params)
+    FRDGPassRef GenerateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FRenderPrepParams Params, bool bHeat)
     {
         RDG_EVENT_SCOPE(GraphBuilder, "Atlas RenderPrep");
     
@@ -93,11 +108,13 @@ namespace RenderDispatch
         *PassParameters = Params;
 
         const FIntVector DispatchCount = FComputeShaderUtils::GetGroupCount(FIntVector(Params.DensityMapSize), 8);
-        TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap);
+        ShaderType::FPermutationDomain Permutation;
+        Permutation.Set<ShaderType::FHeat>(bHeat);
+        TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap, Permutation);
 
         return FComputeShaderUtils::AddPass(
             GraphBuilder,
-            RDG_EVENT_NAME("Execute Atlas RenderPrep"),
+            RDG_EVENT_NAME("Execute Atlas RenderPrep%s", bHeat ? TEXT(" + heat") : TEXT("")),
             ERDGPassFlags::Compute,
             ComputeShader,
             PassParameters,
@@ -162,14 +179,13 @@ namespace FluidMathDispatch
         // SCAN_BLOCK_SIZE in CountingSort.usf (512 threads, 2 elements each).
         constexpr uint32 ScanBlockSize = 1024;
 
-        // One thread per particle.
+        // One thread per ALIVE particle (B-039): indirect dispatch, the group count (ParticleGroupSize threads each) comes
+        // from the GPU-side alive count (FinalizeParticleCount), so nothing waits for the GPU and an empty pool costs nothing.
         template <typename ShaderType>
         FRDGPassRef AddParticlePass(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const typename ShaderType::FParameters& Params, FRDGEventName&& PassName)
         {
             typename ShaderType::FParameters* PassParameters = GraphBuilder.AllocParameters<typename ShaderType::FParameters>();
             *PassParameters = Params;
-
-            const FIntVector DispatchCount(FMath::DivideAndRoundUp(FMath::Max(Params.NumParticles, 1u), ParticleGroupSize), 1, 1);
             TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap);
 
             return FComputeShaderUtils::AddPass(
@@ -178,8 +194,40 @@ namespace FluidMathDispatch
                 ERDGPassFlags::Compute,
                 ComputeShader,
                 PassParameters,
-                DispatchCount);
+                Params.IndirectArgs.GetBuffer(),
+                0);
         }
+    }
+
+    FRDGPassRef EmitParticles(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidEmitParams& Params)
+    {
+        using ShaderType = Shaders::FFluidMathEmitParticles;
+        ShaderType::FParameters* PassParameters = GraphBuilder.AllocParameters<ShaderType::FParameters>();
+        *PassParameters = Params;
+        TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap);
+        return FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Atlas EmitParticles (%u)", Params.NumToEmit),
+            ERDGPassFlags::Compute, ComputeShader, PassParameters,
+            FIntVector(FMath::DivideAndRoundUp(FMath::Max(Params.NumToEmit, 1u), ParticleGroupSize), 1, 1));
+    }
+
+    FRDGPassRef FinalizeParticleCount(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidFinalizeCountParams& Params)
+    {
+        using ShaderType = Shaders::FFluidMathFinalizeParticleCount;
+        ShaderType::FParameters* PassParameters = GraphBuilder.AllocParameters<ShaderType::FParameters>();
+        *PassParameters = Params;
+        TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap);
+        return FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Atlas FinalizeParticleCount"),
+            ERDGPassFlags::Compute, ComputeShader, PassParameters, FIntVector(1, 1, 1));
+    }
+
+    FRDGPassRef CompactParticleCount(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidCompactCountParams& Params)
+    {
+        using ShaderType = Shaders::FFluidMathCompactParticleCount;
+        ShaderType::FParameters* PassParameters = GraphBuilder.AllocParameters<ShaderType::FParameters>();
+        *PassParameters = Params;
+        TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap);
+        return FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Atlas CompactParticleCount"),
+            ERDGPassFlags::Compute, ComputeShader, PassParameters, FIntVector(1, 1, 1));
     }
 
     FRDGPassRef ExternalForces(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params)

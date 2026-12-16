@@ -4,6 +4,7 @@
 #include "FluidParticle.h"
 #include "SpatialLookup.h"
 #include "FluidGPUSettings.h"
+#include "FluidSurfaceWaves.h" // B-038 FFluidWaveSettings
 
 #include "FluidSimulationSystem.generated.h"
 
@@ -86,27 +87,32 @@ struct PARTICLEBASEDFLUIDSIMULATION_API FFluidSimSettings
 UENUM(BlueprintType)
 enum class EFluidShadingModel : uint8
 {
-    Transparent UMETA(ToolTip="Clear liquid such as water: refraction through the body, coloured by absorption (Extinction Coeff), glossy surface."),
+    Transparent UMETA(ToolTip="Clear liquid such as water: refraction through the body, coloured by Absorption, glossy surface."),
     Scattering  UMETA(ToolTip="Translucent, cloudy liquid such as honey: like Transparent, plus light scattered inside the body (Scattering Color) and a rougher surface."),
     Emissive    UMETA(ToolTip="Opaque, glowing liquid such as lava: no refraction or see-through, a rough, mostly matte surface, a dark cooled crust (Crust Amount) with glowing cracks (Emissive Color / Intensity)."),
 };
 
+/** "Not loaded" marker of the deprecated look properties (no real value can be this). */
+static constexpr float FluidLookUnsetMarker = -1.0e30f;
+
 /**
  * How the fluid looks (B-012). Part of a liquid preset (UFluidPreset). Defaults = water.
  * B-036 (M6): Shading Model picks transparent water, scattering honey or opaque glowing lava.
+ * B-035 (M6): absorption is physical: per metre of liquid in the world, independent of the particle spacing.
  */
 USTRUCT(BlueprintType)
 struct PARTICLEBASEDFLUIDSIMULATION_API FFluidLookSettings
 {
     GENERATED_BODY()
 
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(ClampMin="0", UIMin="0", UIMax="5",
-        ToolTip="Light absorption per colour channel (R, G, B), per unit of fluid thickness. Higher values absorb that colour faster, so the fluid takes the colour of the LOWEST channels. Water absorbs red most and blue least: shallow water looks clear, deep water turns cyan to blue. Honey absorbs blue most (amber)."))
-    FVector3f ExtinctionCoeff = FVector3f(0.9f, 0.32f, 0.14f);
-
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(ClampMin="0", UIMin="0", UIMax="10",
-        ToolTip="Scales the fluid density before absorption (Extinction Coeff) is applied. Higher values make the fluid look deeper and more coloured, lower values clearer."))
-    float DensityMultiplier = 3.f;
+    // B-035: Absorption is per WORLD metre of liquid at rest density. The renderer divides the density field by the
+    // volume's Target Density (fill fraction ~1 inside the liquid, whatever the particle spacing) and converts local
+    // distances to world metres through the Bounds transform (1 local unit = scale centimetres). So the same depth of
+    // water in the world gets the same tint in both Scale Modes; a volume scaled up in Scale Everything is a deeper
+    // pool in the world and looks deeper.
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(DisplayName="Absorption (per metre)", ClampMin="0", UIMin="0", UIMax="100",
+        ToolTip="How much light the liquid absorbs per metre (in the world) of liquid it passes through, per colour channel (R, G, B). Light that passes through d metres keeps exp(-Absorption * d) of each channel, so the liquid takes the colour of its LOWEST channels. Real water: about (0.45, 0.06, 0.02): glass clear in a glass, a light cyan-blue only metres deep. Honey absorbs blue most (amber, dark when thick). Independent of the volume's scale and particle spacing: the same depth in the world looks the same."))
+    FVector3f Absorption = FVector3f(0.45f, 0.06f, 0.02f);
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(ClampMin="1.0", ClampMax="3.0", UIMin="1.0", UIMax="2.0",
         ToolTip="Index of refraction: how much the fluid bends the view through it. Water 1.33, honey about 1.49, 1 = no bending."))
@@ -134,8 +140,12 @@ struct PARTICLEBASEDFLUIDSIMULATION_API FFluidLookSettings
     FLinearColor EmissiveColor = FLinearColor(1.f, 0.32f, 0.05f);
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(EditCondition="ShadingModel == EFluidShadingModel::Emissive", EditConditionHides, ClampMin="0", UIMin="0", UIMax="200",
-        ToolTip="Emissive only. Brightness of the hottest glow, in nits (cd/m2, the same units as a material's Emissive input with 'Extend default luminance range'). Values well above the scene's brightness bloom. In bright daylight scenes a much higher value is needed than at night."))
+        ToolTip="Emissive only. Brightness of the hottest glow, in nits (cd/m2, like a material's Emissive input with 'Extend default luminance range'). Also sets the strength of the glow light. How bright it looks on screen depends on Emissive Exposure Independence: at 0 it is physical (auto exposure makes it look much brighter in a dark scene than in daylight), at 1 it looks the same in every scene, as bright as these nits look in a dimly lit room."))
     float EmissiveIntensity = 0.f;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(EditCondition="ShadingModel == EFluidShadingModel::Emissive", EditConditionHides, ClampMin="0", ClampMax="1", UIMin="0", UIMax="1",
+        ToolTip="Emissive only. How much the glow ignores the camera's exposure. 0 = physical nits: after auto exposure the glow looks blinding in a dark scene and is barely visible in sunlight. 1 = the glow looks equally bright on screen in a dark cave and in full daylight (it no longer follows the scene's brightness). In between, a dark scene still makes it glow a bit more. Lava preset 0.9. Does not change the glow light (that stays physical)."))
+    float EmissiveExposureIndependence = 0.f;
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(EditCondition="ShadingModel == EFluidShadingModel::Emissive", EditConditionHides, ClampMin="0", ClampMax="1", UIMin="0", UIMax="1",
         ToolTip="Emissive only. How much of the surface is covered by dark, cooled crust. 0 = all molten and glowing; 1 = mostly solid crust with thin glowing cracks. Thin streams and the sides of the flow stay hotter than the top."))
@@ -157,14 +167,47 @@ struct PARTICLEBASEDFLUIDSIMULATION_API FFluidLookSettings
         ToolTip="Emissive only. Strength of a point light the volume adds so the glowing fluid lights its surroundings (also through Lumen global illumination). 1 = about as much light as a pool of this glow covering the volume's floor gives off; it follows Emissive Intensity and the volume size. Coloured by Emissive Color. 0 = no light. The light sits in the lower half of the volume."))
     float GlowLightStrength = 0.f;
 
+    // ---- B-038 / B-058 (M7): surface motion detail (render only) ----
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(
+        ToolTip="Animated waves on the top surface (sea, lake, pool). Visual only: the particles do not move. Off by default; no cost when off."))
+    FFluidWaveSettings Waves;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(EditCondition="ShadingModel != EFluidShadingModel::Emissive", ClampMin="0", UIMin="0", UIMax="2",
+        ToolTip="Transparent and Scattering only. Small ripples and streaks on the surface of MOVING fluid, stretched along and carried by the local flow, so a river, a jet or a stirred pool reads as flowing instead of as still glass. Still fluid stays smooth. 0 = off (saves a little GPU time); 1 = water; lower for thick liquids."))
+    float FlowRipples = 1.f;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(EditCondition="ShadingModel != EFluidShadingModel::Emissive && FlowRipples > 0", ClampMin="0.1", UIMin="0.5", UIMax="20",
+        ToolTip="Size of the flow ripples across the flow, in the volume's local units (they are about 3 times longer along the flow). Scales with the actor, like the fluid."))
+    float FlowRippleSize = 3.f;
+
+    // ---- Deprecated (B-035) ----
+    // Before M6 the absorption was per LOCAL unit of raw density (ExtinctionCoeff * DensityMultiplier * density * local
+    // distance). Values saved under those names load here (UHT strips "_DEPRECATED"); MigrateLegacyAbsorption converts
+    // them into Absorption and resets the "not loaded" marker. Never saved again.
+    UPROPERTY()
+    FVector3f ExtinctionCoeff_DEPRECATED = FVector3f(FluidLookUnsetMarker);
+    UPROPERTY()
+    float DensityMultiplier_DEPRECATED = FluidLookUnsetMarker;
+
+    /**
+     * B-035: converts pre-M6 ExtinctionCoeff / DensityMultiplier (if any were loaded) into Absorption so the liquid
+     * keeps its look: Absorption = ExtinctionCoeff * DensityMultiplier * RestDensity * 100 / WorldScale (per metre).
+     * RestDensity = the volume's Target Density, WorldScale = world centimetres per local unit of the volume (its
+     * scale; 1 in Extend Area). A value that was not saved is the old default (0.9, 0.32, 0.14) / 3. The old default
+     * water (both at their defaults) becomes the new clear water. Idempotent. Returns true if it converted something.
+     */
+    bool MigrateLegacyAbsorption(float RestDensity, float WorldScale);
+
     bool operator==(const FFluidLookSettings& Other) const
     {
-        return ExtinctionCoeff == Other.ExtinctionCoeff && DensityMultiplier == Other.DensityMultiplier
+        return Absorption == Other.Absorption
             && IndexOfRefraction == Other.IndexOfRefraction && SurfaceSmoothing == Other.SurfaceSmoothing
             && ShadingModel == Other.ShadingModel && Roughness == Other.Roughness && ScatteringColor == Other.ScatteringColor
-            && EmissiveColor == Other.EmissiveColor && EmissiveIntensity == Other.EmissiveIntensity && CrustAmount == Other.CrustAmount
+            && EmissiveColor == Other.EmissiveColor && EmissiveIntensity == Other.EmissiveIntensity
+            && EmissiveExposureIndependence == Other.EmissiveExposureIndependence && CrustAmount == Other.CrustAmount
             && CrustScale == Other.CrustScale && CrustColor == Other.CrustColor && FlowSpeed == Other.FlowSpeed
-            && GlowLightStrength == Other.GlowLightStrength;
+            && GlowLightStrength == Other.GlowLightStrength
+            && Waves == Other.Waves && FlowRipples == Other.FlowRipples && FlowRippleSize == Other.FlowRippleSize; // B-038 / B-058
     }
     bool operator!=(const FFluidLookSettings& Other) const { return !(*this == Other); }
 };
@@ -218,6 +261,9 @@ static constexpr float FluidLookAheadTime = 1.f / 120.f;
  * layer touching it), see FluidMath.usf WALL_FRICTION_LAYER.
  */
 static constexpr float FluidWallFrictionLayer = 0.5f;
+// Impact damping (alpha of Monaghan's artificial viscosity between approaching neighbours, B-039 follow-up). IMPACT_DAMPING
+// in FluidMath.usf. Takes the bounce out of fast impacts and does nothing to fluid at rest or moving apart.
+static constexpr float FluidImpactDamping = 0.08f;
 
 // Colliders are defined in FluidGPUSettings.h (FFluidColliderGPU); the CPU solver uses the same struct.
 using FFluidCollider = FFluidColliderGPU;
@@ -226,22 +272,45 @@ class FFluidSimulationSystem
 {
 public:
     FFluidSimulationSystem();
-    void InitializeParticles(TArray<FParticle>& InParticles, FVector& MinB, FVector& MaxB);
+    /** InCapacity (B-039): size of the particle pool (spawned + emitted particles), at least InParticles.Num(). */
+    void InitializeParticles(TArray<FParticle>& InParticles, FVector& MinB, FVector& MaxB, int32 InCapacity);
+    /**
+     * B-039: appends the particles the emitters spawn in fixed step Step of this frame (planned by FluidScheduleEmitters)
+     * at the end of the pool, until it is full. Call before StepSimulation. Mirrors EmitParticles in FluidMath.usf.
+     */
+    void EmitParticles(const FFluidSpawnBatch& Spawns, uint32 Step);
+    int32 GetCapacity() const { return Capacity; }
     void SetVolumeBounds(FVector& MinB, FVector& MaxB);
-    /** Advances the simulation. LocalGravity = gravity in the unscaled local space of Bounds (UFluidBoundingVolumeComponent::GetLocalGravity). */
-    void StepSimulation(float DeltaTime, const FVector& LocalGravity);
+    /**
+     * Advances the simulation. LocalGravity = gravity in the unscaled local space of Bounds (UFluidBoundingVolumeComponent::GetLocalGravity).
+     * Step = index of this fixed step within the frame (selects the sinks' StepBudgets, B-040). DeltaTime may be a part of
+     * the fixed step (speed substeps, FluidSpeedSubsteps): bFirstPart = the first part, the only one where sinks remove
+     * particles (open faces remove in every part), like the GPU.
+     */
+    void StepSimulation(float DeltaTime, const FVector& LocalGravity, uint32 Step = 0, bool bFirstPart = true);
+    /** Speed of the fastest particle (local units/s), for the speed substeps. */
+    float ComputeMaxSpeed() const;
     void ApplySettings(FFluidSimSettings& settings);
     /**
      * Colliders and external forces of this frame (local space, gathered by the volume), used by the following
      * StepSimulation calls: forces in the external-force step, colliders for the wall friction of the viscosity (B-034).
      */
-    void SetFrameInputs(const TArray<FFluidCollider>& InColliders, const TArray<FFluidForceGPU>& InForces);
+    void SetFrameInputs(const TArray<FFluidCollider>& InColliders, const TArray<FFluidForceGPU>& InForces, const TArray<FFluidSinkGPU>& InSinks = TArray<FFluidSinkGPU>());
+    /** B-040: open faces of the box (EFluidOpenFace bits): no bounce, no wall friction / wall limit, crossing particles are removed. */
+    void SetOpenFaces(uint32 InOpenFaces) { OpenFaces = InOpenFaces; }
+    /** B-057: walls of the next step (wave maker paddle): MinBounds / MaxBounds = the volume bounds moved by Motion's shifts, and the walls' velocities for the bounce. */
+    void SetWallMotion(const FFluidWallMotion& Motion);
     /** Pushes particles out of the given colliders (local space, see FFluidCollider). Same maths as ResolveCollider in FluidMath.usf. */
     void ResolveColliders(const TArray<FFluidCollider>& Colliders);
 
     const TArray<FParticle>& GetParticles() const { return Particles; }
 private:
     void ResolveCollisions(FParticle& particle, const int Index);
+    /**
+     * B-040: removes (remove-swap) the particles inside a frame sink (within its budget of fixed step Step) or beyond an
+     * open face. Mirrors the dead key of UpdateSpatialLookup in FluidMath.usf; called at the same point of the step.
+     */
+    void RemoveDeadParticles(uint32 Step, bool bApplySinks = true);
     void UpdateSpatialLookup(const float& Radius);
     float ConvertDensityToPressure(const float& Density) const;
     float ConvertNearDensityToNearPressure(const float& NearDensity) const;
@@ -251,7 +320,7 @@ private:
     static float NearDensityKernel(const float& Distance, const float& Radius);
     static float NearDensityKernelDerivative(const float& Distance, const float& Radius);
     static float SmoothingKernelViscosity(const float& Distance, const float& Radius);
-    /** Fills Particles[Index].Density and NearDensities[Index]. */
+    /** Fills Particles[Index].Density and NearDensities[Index] (incl. the mirrored liquid behind the box walls, B-045). */
     void CalculateDensity(const FVector& Position, const int Index);
     /** Pressure + near-pressure acceleration of particle Index. */
     FVector CalculatePressureForce(const FVector& Position, const int Index);
@@ -270,6 +339,8 @@ private:
      * (FluidMath.usf ColliderSurface).
      */
     static void ColliderSurface(const FFluidCollider& Collider, const FVector& Position, float& OutDistance, FVector& OutNormal);
+    /** B-057: this frame's colliders within the smoothing radius of Position as flat mirror walls (xyz = outward normal, w = distance), for the B-045 wall boundary. */
+    void GatherColliderWalls(const FVector& Position, TArray<FVector4f, TInlineAllocator<8>>& OutWalls) const;
     /**
      * Ghost wall particles of the box walls and colliders near Position (wall friction, FluidMath.usf AddBoundaryGhosts):
      * adds their weight (scaled by how much the surface faces up against LocalGravity) to Weight and their weighted
@@ -288,6 +359,8 @@ private:
     TArray<FParticle> Particles;
     TArray<FFluidCollider> FrameColliders;
     TArray<FFluidForceGPU> FrameForces;
+    TArray<FFluidSinkGPU> FrameSinks;
+    uint32 OpenFaces = 0;
     // Viscosity scratch (B-034): velocities after the pressure step (implicit: wall-admissible), the Jacobi ping-pong
     // buffers, and the part of the velocities that walls / colliders cancel (implicit only).
     TArray<FVector> ViscosityStart;
@@ -299,6 +372,12 @@ private:
     TArray<uint32> StartIndices;
     FVector MinBounds = FVector::ZeroVector;
     FVector MaxBounds = FVector::ZeroVector;
+    // B-057: the volume bounds without the wave maker (MinBounds / MaxBounds = these moved by SetWallMotion), and the velocity
+    // of the min / max wall of each axis along it (0 = resting walls).
+    FVector BaseMinBounds = FVector::ZeroVector;
+    FVector BaseMaxBounds = FVector::ZeroVector;
+    FVector WallMinVelocity = FVector::ZeroVector;
+    FVector WallMaxVelocity = FVector::ZeroVector;
 
     // Simulation Settings
     FVector Gravity = FVector(0.0f, 0.0f, -98.1f);
@@ -313,6 +392,7 @@ private:
     float PenetrationStrength = 10.f;
 
     uint32 TableSize = 0;
+    int32 Capacity = 0; // B-039: particle pool size (Particles never grows beyond it)
     const uint32 HashKey1 = 467;
     const uint32 HashKey2 = 1997;
     const uint32 HashKey3 = 57847;

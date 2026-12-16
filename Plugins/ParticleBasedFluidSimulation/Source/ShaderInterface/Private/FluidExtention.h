@@ -52,6 +52,9 @@ private:
 		uint32 Generation = 0;             // UFluidBoundingVolumeComponent::GPUResourceGeneration at creation
 		TObjectKey<UWorld> World;          // world the buffers were made for
 		int32 NumParticles = 0;            // particles uploaded at creation (Atlas.Debug only)
+		int32 Capacity = 0;                // particle pool size of the buffers (B-039)
+		TMap<uint32, FFluidEmitterState> EmitterStates; // B-039: GPU-solver schedule state per emitter (key: emitter id)
+		TMap<uint32, FFluidSinkState> SinkStates;       // B-040: GPU-solver rate-limit state per sink (key: sink id)
 		float Accumulator = 0.f;           // own fixed-step clock (seconds not yet simulated)
 		uint64 LastUpdateFrame = MAX_uint64; // GFrameCounter of the last clock advance / settings push
 	};
