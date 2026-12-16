@@ -8,6 +8,7 @@
 #include "RenderGraphResources.h"
 #include "RenderTargetPool.h"
 #include "SceneRendering.h" // FViewInfo (Renderer/Private include path is set in the Build.cs)
+#include "SystemTextures.h"
 #include "ProfilingDebugging/RealtimeGPUProfiler.h"
 
 // Shows up in "stat gpu" (and CSV profiles) as AtlasSimulation: all simulation passes of all volumes, all substeps.
@@ -15,6 +16,53 @@ DECLARE_GPU_STAT(AtlasSimulation);
 
 // One thread per particle in the FluidMath kernels (THREADS_X): the indirect args hold groups of this size.
 constexpr uint32 FluidParticleGroupSize = 32;
+
+namespace AtlasRenderLook
+{
+    // B-049: the fluid surface (iso level of the density map) is at this fraction of the target (rest) density. It used to
+    // be a fixed raw density of 0.01 (5% of the default Target Density 0.2, and a different fraction for every particle
+    // spacing): together with a smoothing-radius kernel that put the surface about one smoothing radius outside the
+    // particles, so a thin jet or inflow rendered as a fat, soft tube with a shallow density slope (blurry normals).
+    // 8% with the smaller render kernel (RenderRadiusSpacings) puts it about half a particle spacing outside the outer
+    // particles; much higher (30%+) and thin jets and shallow pools break up. Relative to the target density it is the same
+    // for every Scale Mode / spacing.
+    constexpr float SurfaceFill = 0.08f;
+    // B-049: radius of the density map's kernel in rest particle spacings (TargetDensity^-1/3), at most the smoothing radius.
+    constexpr float RenderRadiusSpacings = 1.4f;
+
+    // B-048 lava heat: speed (local units per second, in smoothing radii) at which the lava starts to look molten / is fully
+    // molten, and how fast the heat follows: it rises within ~HeatRiseTime once the lava moves and the crust re-forms
+    // within ~HeatCoolTime once it rests.
+    constexpr float HeatSlowSpeed = 0.25f; // x SmoothingRadius per second
+    constexpr float HeatFastSpeed = 2.5f;  // x SmoothingRadius per second
+    constexpr float HeatRiseTime = 0.15f;
+    constexpr float HeatCoolTime = 1.5f;
+    // Longest time step of one heat update (the volume was off screen, a hitch): the heat moves at most this far at once.
+    constexpr double HeatMaxDeltaTime = 0.25;
+}
+
+// B-049: kernel radius of the density map (RenderPrep.usf RenderRadius): RenderRadiusSpacings rest particle spacings, but at
+// least one texel (the density is only evaluated at the texel centres: a smaller kernel would drop particles between them)
+// and at most the smoothing radius (the hash grid's cell size).
+static float AtlasRenderRadius(const FFluidGPUSettings& Settings, float TexelSize)
+{
+    const float Spacing = FMath::Pow(FMath::Max(Settings.DensityMultiplier, 1e-6f), 1.f / 3.f); // DensityMultiplier = 1 / TargetDensity
+    return FMath::Min(FMath::Max(AtlasRenderLook::RenderRadiusSpacings * Spacing, TexelSize), Settings.SmoothingRadius);
+}
+
+// B-049: size of the density map. The volume's Density Map Resolution is the texel count along each axis of a cube-shaped
+// box; any box gets the same total number of texels (same memory and cost), spread so the texels are cubes. Before, every
+// axis had Resolution texels, so a long river or a tall jet box had texels of several units along its long axis (a 540 unit
+// long river at 128: 4.2 units, ~2.5 particle spacings), and thin streams were smeared into blurry blobs along it.
+static FIntVector AtlasDensityMapDims(uint32 Resolution, const FVector3f& LocalExtent)
+{
+    const FVector3f Box = (LocalExtent * 2.f).ComponentMax(FVector3f(1e-3f));
+    const double Budget = double(Resolution) * Resolution * Resolution;
+    const double Texel = FMath::Pow(double(Box.X) * Box.Y * Box.Z / Budget, 1.0 / 3.0);
+    // At least 8 texels (one RenderPrep brick) per axis, at most 1024 (3D textures allow 2048).
+    auto Axis = [Texel](float Size) { return FMath::Clamp(int32(FMath::RoundToDouble(Size / Texel)), 8, 1024); };
+    return FIntVector(Axis(Box.X), Axis(Box.Y), Axis(Box.Z));
+}
 
 FParticleBuffers::~FParticleBuffers() = default;
 
@@ -617,10 +665,15 @@ void FParticleBuffers::BuildSpatialLookup(FRDGBuilder& GraphBuilder, FGlobalShad
     }
 }
 
-void FParticleBuffers::UpdateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FRDGTextureRef& OutDensityMap, FRDGBufferRef& OutFluidRegion)
+void FParticleBuffers::UpdateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, double WorldTimeSeconds, FRDGTextureRef& OutDensityMap,
+    FRDGBufferRef& OutFluidRegion, FRDGTextureRef& OutHeatMap)
 {
     const uint32 Resolution = FMath::Clamp<uint32>(GPUSettings.DensityMapResolution, 16, 256);
-    const uint32 NumRegionBricks = FMath::DivideAndRoundUp(Resolution, AtlasRegionBrickSize);
+    const FIntVector Dims = AtlasDensityMapDims(Resolution, GPUSettings.LocalExtent);
+    const FUintVector3 MapSize(Dims.X, Dims.Y, Dims.Z);
+    // Local units per texel (the largest axis; the texels are (nearly) cubes).
+    const FVector3f BoxSize = GPUSettings.LocalExtent * 2.f;
+    const float TexelSize = FMath::Max3(BoxSize.X / Dims.X, BoxSize.Y / Dims.Y, BoxSize.Z / Dims.Z);
 
     FDensityMapKey Key;
     Key.SimulationVersion = SimulationVersion;
@@ -629,14 +682,18 @@ void FParticleBuffers::UpdateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShader
     Key.SmoothingRadius = GPUSettings.SmoothingRadius;
     Key.SurfaceSmoothing = GPUSettings.SurfaceSmoothing;
     Key.LocalExtent = GPUSettings.LocalExtent;
+    // B-048: only the Emissive shading model (lava) uses the heat map.
+    Key.bHeat = GPUSettings.ShadingModel == 2u;
+    Key.SurfaceThreshold = AtlasRenderLook::SurfaceFill / FMath::Max(GPUSettings.DensityMultiplier, 1e-6f);
+    Key.RenderRadius = AtlasRenderRadius(GPUSettings, TexelSize);
 
     bool bRebuild = !(Key == DensityMapKey);
-    if (!DensityMap.IsValid() || !FluidRegion.IsValid() || DensityMapResolution != Resolution)
+    if (!DensityMap.IsValid() || !FluidRegion.IsValid() || DensityMapDims != Dims)
     {
         // Half float: the SPH density is unbounded and small (often < 0.1), an 8-bit UNORM texture
         // quantises it into visible terraces and clamps it at 1.
         const FRDGTextureDesc Desc = FRDGTextureDesc::Create3D(
-            FIntVector(Resolution), PF_R16F, FClearValueBinding::Black,
+            Dims, PF_R16F, FClearValueBinding::Black,
             TexCreate_ShaderResource | TexCreate_UAV);
         OutDensityMap = GraphBuilder.CreateTexture(Desc, TEXT("Atlas DensityMap"));
         DensityMap = GraphBuilder.ConvertToExternalTexture(OutDensityMap);
@@ -644,7 +701,7 @@ void FParticleBuffers::UpdateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShader
         OutFluidRegion = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), 6), TEXT("Atlas FluidRegion"));
         FluidRegion = GraphBuilder.ConvertToExternalBuffer(OutFluidRegion);
 
-        DensityMapResolution = Resolution;
+        DensityMapDims = Dims;
         bRebuild = true;
     }
     else
@@ -654,18 +711,58 @@ void FParticleBuffers::UpdateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShader
         OutFluidRegion = GraphBuilder.RegisterExternalBuffer(FluidRegion);
     }
 
+    // B-048 heat map: same size as the density map, persistent, starts cold (crust). Released when not Emissive.
+    bool bClearHeat = false;
+    if (!Key.bHeat)
+    {
+        HeatMap.SafeRelease();
+        LastHeatTime = -1.0;
+        OutHeatMap = GSystemTextures.GetVolumetricBlackDummy(GraphBuilder);
+    }
+    else if (!HeatMap.IsValid() || HeatMap->GetDesc().GetSize() != Dims)
+    {
+        // R32F: read-modify-write in one pass (typed UAV loads of R32_FLOAT are supported everywhere).
+        const FRDGTextureDesc Desc = FRDGTextureDesc::Create3D(Dims, PF_R32_FLOAT, FClearValueBinding::Black,
+            TexCreate_ShaderResource | TexCreate_UAV);
+        OutHeatMap = GraphBuilder.CreateTexture(Desc, TEXT("Atlas HeatMap"));
+        HeatMap = GraphBuilder.ConvertToExternalTexture(OutHeatMap);
+        LastHeatTime = -1.0;
+        bClearHeat = true;
+        bRebuild = true;
+    }
+    else
+    {
+        OutHeatMap = GraphBuilder.RegisterExternalTexture(HeatMap);
+    }
+    if (bClearHeat)
+    {
+        AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(FRDGTextureUAVDesc(OutHeatMap)), 0.f);
+    }
+
     // B-031: the particles have not moved since the last build (no simulation step, or another view of this frame).
     if (!bRebuild) return;
     DensityMapKey = Key;
 
-    RDG_EVENT_SCOPE(GraphBuilder, "Atlas DensityMap %u^3", Resolution);
-    const FUintVector3 MapSize(Resolution, Resolution, Resolution);
-    const uint32 NumPrepBricks = FMath::DivideAndRoundUp(Resolution, AtlasRenderPrepBrickSize);
-    const FUintVector3 PrepBrickCount(NumPrepBricks, NumPrepBricks, NumPrepBricks);
+    // B-048: time since the last heat update. The heat only changes when the particles moved (a rebuild), so a paused
+    // simulation keeps its crust as it is.
+    float HeatDeltaTime = 0.f;
+    if (Key.bHeat)
+    {
+        HeatDeltaTime = LastHeatTime >= 0.0 ? float(FMath::Clamp(WorldTimeSeconds - LastHeatTime, 0.0, AtlasRenderLook::HeatMaxDeltaTime)) : 0.f;
+        LastHeatTime = WorldTimeSeconds;
+    }
+
+    RDG_EVENT_SCOPE(GraphBuilder, "Atlas DensityMap %dx%dx%d", Dims.X, Dims.Y, Dims.Z);
+    const FUintVector3 PrepBrickCount(FMath::DivideAndRoundUp(MapSize.X, AtlasRenderPrepBrickSize), FMath::DivideAndRoundUp(MapSize.Y, AtlasRenderPrepBrickSize),
+        FMath::DivideAndRoundUp(MapSize.Z, AtlasRenderPrepBrickSize));
+    const FUintVector3 RegionBrickCount(FMath::DivideAndRoundUp(MapSize.X, AtlasRegionBrickSize), FMath::DivideAndRoundUp(MapSize.Y, AtlasRegionBrickSize),
+        FMath::DivideAndRoundUp(MapSize.Z, AtlasRegionBrickSize));
+
+    const float RenderRadius = Key.RenderRadius;
 
     // 1. Flag the RenderPrep bricks some particle reaches.
     FRDGBufferRef OccupancyRef = GraphBuilder.CreateBuffer(
-        FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), NumPrepBricks * NumPrepBricks * NumPrepBricks), TEXT("Atlas DensityBrickOccupancy"));
+        FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), PrepBrickCount.X * PrepBrickCount.Y * PrepBrickCount.Z), TEXT("Atlas DensityBrickOccupancy"));
     FRDGBufferUAVRef OccupancyUAV = GraphBuilder.CreateUAV(OccupancyRef);
     AddClearUAVPass(GraphBuilder, OccupancyUAV, 0u);
     {
@@ -674,7 +771,7 @@ void FParticleBuffers::UpdateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShader
         Mark.PredictedPositions = GraphBuilder.CreateSRV(PredictedPositionsRef);
         Mark.ParticleCount = GraphBuilder.CreateSRV(ParticleCountRef);
         Mark.IndirectArgs = IndirectArgsRef;
-        Mark.SmoothingRadius = GPUSettings.SmoothingRadius;
+        Mark.SmoothingRadius = RenderRadius; // reach of one particle into the density map
         Mark.DensityMapSize = MapSize;
         Mark.BrickCount = PrepBrickCount;
         Mark.RWBrickOccupancy = OccupancyUAV;
@@ -682,9 +779,7 @@ void FParticleBuffers::UpdateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShader
     }
 
     // Gaussian blur of the density field (separable, X -> Y -> Z). SurfaceSmoothing is in local units.
-    const FVector3f BoxSize = GPUSettings.LocalExtent * 2.f;
-    const float TexelSize = FMath::Max(BoxSize.GetMax() / float(Resolution), UE_KINDA_SMALL_NUMBER);
-    const float SigmaTexels = GPUSettings.SurfaceSmoothing / TexelSize;
+    const float SigmaTexels = GPUSettings.SurfaceSmoothing / FMath::Max(TexelSize, UE_KINDA_SMALL_NUMBER);
     const int32 BlurRadius = FMath::Min(FMath::CeilToInt(SigmaTexels * 2.f), 12);
     const bool bBlur = SigmaTexels > 0.25f && BlurRadius > 0;
 
@@ -699,12 +794,24 @@ void FParticleBuffers::UpdateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShader
         RenderPrep.ParticleCapacity = GPUSettings.ParticleCapacity;
         // Same radius as the simulation's spatial grid (Settings.SmoothingRadius), so the hash lookup matches.
         RenderPrep.SmoothingRadius = GPUSettings.SmoothingRadius;
+        RenderPrep.RenderRadius = RenderRadius;
         RenderPrep.BrickCount = PrepBrickCount;
         RenderPrep.FluidBounds = UBFluidBounds;
         RenderPrep.FluidVolume = UBFluidVolume;
         RenderPrep.DensityMap = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(Raw));
         RenderPrep.DensityMapSize = MapSize;
-        RenderDispatch::GenerateDensityMap(GraphBuilder, GlobalShaderMap, RenderPrep);
+        if (Key.bHeat)
+        {
+            // B-048: the current velocity half is in the same (sorted) order as PredictedPositions.
+            RenderPrep.Velocities = GraphBuilder.CreateSRV(VelocitiesRef);
+            RenderPrep.HeatMap = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(OutHeatMap));
+            const float H = GPUSettings.SmoothingRadius;
+            RenderPrep.HeatSpeedRange = FVector2f(AtlasRenderLook::HeatSlowSpeed * H, AtlasRenderLook::HeatFastSpeed * H);
+            RenderPrep.HeatDeltaTime = HeatDeltaTime;
+            RenderPrep.HeatRiseTime = AtlasRenderLook::HeatRiseTime;
+            RenderPrep.HeatCoolTime = AtlasRenderLook::HeatCoolTime;
+        }
+        RenderDispatch::GenerateDensityMap(GraphBuilder, GlobalShaderMap, RenderPrep, Key.bHeat);
     }
 
     // 3. Smooth: Raw -> DensityMap -> Raw -> DensityMap.
@@ -736,7 +843,8 @@ void FParticleBuffers::UpdateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShader
         Region.SourceDensity = GraphBuilder.CreateSRV(FRDGTextureSRVDesc(OutDensityMap));
         Region.RWFluidRegion = RegionUAV;
         Region.DensityMapSize = MapSize;
-        Region.RegionBrickCount = FUintVector3(NumRegionBricks, NumRegionBricks, NumRegionBricks);
+        Region.RegionBrickCount = RegionBrickCount;
+        Region.SurfaceThreshold = Key.SurfaceThreshold;
         RenderDispatch::BuildFluidRegion(GraphBuilder, GlobalShaderMap, Region);
     }
 }
@@ -798,7 +906,9 @@ void FParticleBuffers::DispatchFluidRender(FRDGBuilder& GraphBuilder, FGlobalSha
     // Density map + fluid region (rebuilt only when the particles moved, B-031).
     FRDGTextureRef DensityMapRef = nullptr;
     FRDGBufferRef FluidRegionRef = nullptr;
-    UpdateDensityMap(GraphBuilder, GlobalShaderMap, DensityMapRef, FluidRegionRef);
+    FRDGTextureRef HeatMapRef = nullptr;
+    const double WorldTime = InView.Family ? double(InView.Family->Time.GetWorldTimeSeconds()) : 0.0;
+    UpdateDensityMap(GraphBuilder, GlobalShaderMap, WorldTime, DensityMapRef, FluidRegionRef, HeatMapRef);
 
     // Render
     FFluidMarchParams FluidParams;
@@ -814,9 +924,11 @@ void FParticleBuffers::DispatchFluidRender(FRDGBuilder& GraphBuilder, FGlobalSha
 
     FluidParams.DensityMap = GraphBuilder.CreateSRV(FRDGTextureSRVDesc(DensityMapRef));
     FluidParams.DensityMapSize = FUintVector3(DensityMapRef->Desc.GetSize());
-    const uint32 NumRegionBricks = FMath::DivideAndRoundUp(uint32(DensityMapRef->Desc.GetSize().X), AtlasRegionBrickSize);
     FluidParams.FluidRegion = GraphBuilder.CreateSRV(FluidRegionRef);
-    FluidParams.RegionBrickCount = FUintVector3(NumRegionBricks, NumRegionBricks, NumRegionBricks);
+    FluidParams.RegionBrickCount = FUintVector3(FMath::DivideAndRoundUp(FluidParams.DensityMapSize.X, AtlasRegionBrickSize),
+        FMath::DivideAndRoundUp(FluidParams.DensityMapSize.Y, AtlasRegionBrickSize), FMath::DivideAndRoundUp(FluidParams.DensityMapSize.Z, AtlasRegionBrickSize));
+    FluidParams.SurfaceThreshold = AtlasRenderLook::SurfaceFill / FMath::Max(GPUSettings.DensityMultiplier, 1e-6f);
+    FluidParams.HeatMap = GraphBuilder.CreateSRV(FRDGTextureSRVDesc(HeatMapRef));
     FluidParams.FluidVolume = UBFluidVolume;
     FluidParams.FluidBounds = UBFluidBounds;
     FluidParams.Enviroment = UBFluidEnvironment;

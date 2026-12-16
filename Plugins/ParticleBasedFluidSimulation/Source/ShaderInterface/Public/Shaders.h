@@ -276,12 +276,23 @@ BEGIN_SHADER_PARAMETER_STRUCT(FRenderPrepParams, )
     SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, SpatialOffsets)       // start index per key
     SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, BrickOccupancy)       // from MarkBricks
     SHADER_PARAMETER(uint32, ParticleCapacity)                                    // B-039: hash table size (key ranges cover only alive particles)
-    SHADER_PARAMETER(float, SmoothingRadius)
+    SHADER_PARAMETER(float, SmoothingRadius)                                      // hash grid cell size (= the simulation's)
+    SHADER_PARAMETER(float, RenderRadius)                                         // B-049: kernel radius of the density map, <= SmoothingRadius
     SHADER_PARAMETER(FUintVector3, BrickCount)
 
     SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<float>, DensityMap)
     SHADER_PARAMETER(FUintVector3, DensityMapSize)
 
+    // B-048 (ATLAS_RENDERPREP_HEAT permutation, Emissive shading only): persistent "heat" per texel (R32F, read-modify-write):
+    // rises towards the density-weighted mean particle speed (mapped to [0, 1] by HeatSpeedRange, local units/s) within
+    // HeatRiseTime and falls back within HeatCoolTime (seconds) once the fluid rests. HeatDeltaTime = time since the last
+    // update (0: unchanged). Velocities: the current half, same order as PredictedPositions.
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float3>, Velocities)
+    SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<float>, HeatMap)
+    SHADER_PARAMETER(FVector2f, HeatSpeedRange)
+    SHADER_PARAMETER(float, HeatDeltaTime)
+    SHADER_PARAMETER(float, HeatRiseTime)
+    SHADER_PARAMETER(float, HeatCoolTime)
 END_SHADER_PARAMETER_STRUCT()
 
 // RenderPrep.usf "BuildFluidRegion" (B-031): one thread per AtlasRegionBrickSize^3 texels of the final (blurred)
@@ -293,6 +304,7 @@ BEGIN_SHADER_PARAMETER_STRUCT(FFluidRegionParams, )
     SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, RWFluidRegion)
     SHADER_PARAMETER(FUintVector3, DensityMapSize)
     SHADER_PARAMETER(FUintVector3, RegionBrickCount)
+    SHADER_PARAMETER(float, SurfaceThreshold) // raw density at the surface, = FFluidMarchParams::SurfaceThreshold (B-049)
 END_SHADER_PARAMETER_STRUCT()
 
 // RenderPrep.usf "Blur": one axis of a separable Gaussian blur of the density map (render only, smooths
@@ -331,6 +343,10 @@ BEGIN_SHADER_PARAMETER_STRUCT(FFluidMarchParams, )
     // B-031: bricks that hold fluid (RenderPrep.usf BuildFluidRegion). Rays are clipped to them.
     SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, FluidRegion)
     SHADER_PARAMETER(FUintVector3, RegionBrickCount)
+    // B-049: raw density at the fluid surface (iso level), a fraction of the target density.
+    SHADER_PARAMETER(float, SurfaceThreshold)
+    // B-048: per-texel heat in [0, 1] (RenderPrep.usf, Emissive only; a black dummy otherwise): 1 = the lava moves, molten.
+    SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture3D<float>, HeatMap)
 
     // B-036 material look (FFluidLookSettings via FFluidGPUSettings). ShadingModel: 0 Transparent, 1 Scattering, 2 Emissive.
     SHADER_PARAMETER(uint32, ShadingModel)
@@ -359,7 +375,8 @@ END_SHADER_PARAMETER_STRUCT()
 namespace RenderDispatch
 {
     FRDGPassRef MarkDensityBricks(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FRenderBrickMarkParams& Params);
-    FRDGPassRef GenerateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FRenderPrepParams Params);
+    // bHeat: ATLAS_RENDERPREP_HEAT (B-048); Velocities and HeatMap must be bound.
+    FRDGPassRef GenerateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FRenderPrepParams Params, bool bHeat = false);
     FRDGPassRef BlurDensityMap(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FDensityBlurParams Params);
     FRDGPassRef BuildFluidRegion(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidRegionParams& Params);
     // bWriteFluidDepth: write FluidDepthOut (another volume is drawn after this one).
@@ -644,6 +661,10 @@ namespace Shaders
     	SHADER_USE_PARAMETER_STRUCT(FRenderPrepShader, FGlobalShader);
 
     	using FParameters = FRenderPrepParams;
+
+    	// B-048: also gather the particle speed and update the heat map (Emissive shading only).
+    	class FHeat : SHADER_PERMUTATION_BOOL("ATLAS_RENDERPREP_HEAT");
+    	using FPermutationDomain = TShaderPermutationDomain<FHeat>;
 
         // Basic shader initialization
         static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) {

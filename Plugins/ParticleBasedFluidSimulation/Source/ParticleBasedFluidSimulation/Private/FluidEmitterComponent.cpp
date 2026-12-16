@@ -1,9 +1,12 @@
 #include "FluidEmitterComponent.h"
 #include "FluidGPUSettings.h"
+#include "FluidBoundingVolume.h"
 
 #include "Components/BoxComponent.h"
 #include "Components/ArrowComponent.h"
 #include "Engine/World.h"
+#include "GameFramework/Actor.h"
+#include "UObject/UObjectIterator.h"
 
 namespace
 {
@@ -11,6 +14,31 @@ namespace
 	TArray<TWeakObjectPtr<UFluidEmitterComponent>> GRegisteredEmitters;
 
 	const FColor EmitterHelperColor(40, 220, 120);
+	// B-051: helper colour while Clamp To Volume moves the nozzle, and when there is no volume to feed.
+	const FColor EmitterClampedColor(255, 140, 0);
+	const FColor EmitterNoVolumeColor(128, 128, 128);
+
+	bool IsUsableVolume(const UFluidBoundingVolumeComponent* Volume, const UWorld* World)
+	{
+		return IsValid(Volume) && !Volume->IsTemplate() && Volume->IsRegistered() && Volume->GetWorld() == World && Volume->Bounds;
+	}
+
+	// World distance from Point to the volume's simulation box (0 inside).
+	double DistanceToVolume(const UFluidBoundingVolumeComponent* Volume, const FVector& Point)
+	{
+		const FTransform& BoundsTransform = Volume->Bounds->GetComponentTransform();
+		const FVector Extent = Volume->Bounds->GetUnscaledBoxExtent();
+		const FVector Local = BoundsTransform.InverseTransformPosition(Point);
+		const FVector Clamped = Local.BoundToBox(-Extent, Extent);
+		if (Clamped.Equals(Local, 1.e-4)) return 0.0;
+		return FVector::Dist(BoundsTransform.TransformPosition(Clamped), Point);
+	}
+
+	// Half the size of the volume's box in the world (largest axis): how far outside an emitter may be and still feed it.
+	double VolumeReach(const UFluidBoundingVolumeComponent* Volume)
+	{
+		return (Volume->Bounds->GetUnscaledBoxExtent() * Volume->Bounds->GetComponentTransform().GetScale3D().GetAbs()).GetMax();
+	}
 }
 
 const TArray<TWeakObjectPtr<UFluidEmitterComponent>>& UFluidEmitterComponent::GetRegisteredEmitters()
@@ -23,6 +51,8 @@ UFluidEmitterComponent::UFluidEmitterComponent()
 {
 	// Only ticks to keep the editor helper shapes in sync with Blueprint changes (cheap compare).
 	PrimaryComponentTick.bCanEverTick = true;
+	// B-051: also in the editor, so the clamped-nozzle helper follows while the emitter or its volume is dragged.
+	bTickInEditor = true;
 	bAutoActivate = true;
 
 	NozzleShape = CreateDefaultSubobject<UBoxComponent>(TEXT("NozzleShape"));
@@ -110,39 +140,157 @@ bool UFluidEmitterComponent::IsEmitting() const
 	return true;
 }
 
+UFluidBoundingVolumeComponent* UFluidEmitterComponent::GetTargetVolume() const
+{
+	if (!bClampToVolume || Placement != EFluidEmitterPlacement::Nozzle || IsTemplate()) return nullptr;
+	// Once per frame: every volume asks (GPU and CPU gathers), and they must all get the same answer.
+	if (CachedTargetFrame != GFrameCounter)
+	{
+		CachedTargetVolume = FindTargetVolume();
+		CachedTargetFrame = GFrameCounter;
+	}
+	return CachedTargetVolume.Get();
+}
+
+UFluidBoundingVolumeComponent* UFluidEmitterComponent::FindTargetVolume() const
+{
+	const UWorld* World = GetWorld();
+	if (!World || !IsRegistered()) return nullptr;
+	const FVector Location = GetComponentLocation();
+
+	// 1. The volume whose box contains the nozzle centre (keep the last one while still inside it, so overlapping volumes
+	//    do not flip).
+	UFluidBoundingVolumeComponent* Last = CachedTargetVolume.Get();
+	if (IsUsableVolume(Last, World) && DistanceToVolume(Last, Location) == 0.0) return Last;
+	TArray<UFluidBoundingVolumeComponent*, TInlineAllocator<8>> Volumes;
+	for (TObjectIterator<UFluidBoundingVolumeComponent> It; It; ++It)
+	{
+		UFluidBoundingVolumeComponent* Volume = *It;
+		if (!IsUsableVolume(Volume, World)) continue;
+		if (DistanceToVolume(Volume, Location) == 0.0) return Volume;
+		Volumes.Add(Volume);
+	}
+
+	// 2. The volume this emitter belongs to: an attach parent, or a volume on the same actor (any distance).
+	for (USceneComponent* Parent = GetAttachParent(); Parent; Parent = Parent->GetAttachParent())
+	{
+		if (UFluidBoundingVolumeComponent* Volume = Cast<UFluidBoundingVolumeComponent>(Parent))
+		{
+			if (IsUsableVolume(Volume, World)) return Volume;
+		}
+	}
+	if (const AActor* Owner = GetOwner())
+	{
+		UFluidBoundingVolumeComponent* Volume = Owner->FindComponentByClass<UFluidBoundingVolumeComponent>();
+		if (IsUsableVolume(Volume, World)) return Volume;
+	}
+
+	// 3. The nearest volume, if the emitter is at most half that volume's size outside it (the last one wins a tie).
+	UFluidBoundingVolumeComponent* Best = nullptr;
+	double BestDistance = TNumericLimits<double>::Max();
+	for (UFluidBoundingVolumeComponent* Volume : Volumes)
+	{
+		const double Distance = DistanceToVolume(Volume, Location);
+		if (Distance > VolumeReach(Volume)) continue;
+		if (Distance < BestDistance || (Distance == BestDistance && Volume == Last))
+		{
+			BestDistance = Distance;
+			Best = Volume;
+		}
+	}
+	return Best;
+}
+
+bool UFluidEmitterComponent::IsNozzleClamped() const
+{
+	const UFluidBoundingVolumeComponent* Volume = GetTargetVolume();
+	FFluidLocalNozzle Nozzle;
+	return Volume && Volume->GetLocalNozzle(this, Nozzle) && Nozzle.bClamped;
+}
+
 void UFluidEmitterComponent::UpdateVisualization()
 {
 	const FVector2D HalfSize = Shape == EFluidEmitterShape::Disc ? FVector2D(Radius, Radius) : NozzleExtent;
 	// Volume Face: the nozzle helpers mean nothing (the volume's face is the nozzle).
 	const bool bNozzle = Placement == EFluidEmitterPlacement::Nozzle;
+
+	// B-051: draw the nozzle where it really emits. Clamped: moved (and shrunk / turned) into the volume, orange. No volume
+	// to feed: grey. Otherwise at the component, green.
+	FVector HelperLocation = FVector::ZeroVector;
+	FRotator ArrowRotation = FRotator::ZeroRotator;
+	double Shrink = 1.0;
+	FColor Color = EmitterHelperColor;
+	if (bNozzle && bClampToVolume && !IsTemplate() && IsRegistered())
+	{
+		CachedTargetFrame = MAX_uint64; // fresh answer (the transform may have changed this frame)
+		const UFluidBoundingVolumeComponent* Volume = GetTargetVolume();
+		FFluidLocalNozzle Nozzle;
+		if (!Volume)
+		{
+			Color = EmitterNoVolumeColor;
+		}
+		else if (Volume->GetLocalNozzle(this, Nozzle) && Nozzle.bClamped)
+		{
+			Color = EmitterClampedColor;
+			const FTransform& BoundsTransform = Volume->Bounds->GetComponentTransform();
+			const FTransform& Transform = GetComponentTransform();
+			HelperLocation = Transform.InverseTransformPosition(BoundsTransform.TransformPosition(Nozzle.Origin));
+			const FVector WorldDirection = BoundsTransform.TransformVectorNoScale(Nozzle.Direction);
+			ArrowRotation = Transform.InverseTransformVectorNoScale(WorldDirection).Rotation();
+			Shrink = Nozzle.Shrink;
+		}
+	}
+
 	if (NozzleShape)
 	{
 		// Thin box across the arrow (a disc is drawn as the square around it).
-		NozzleShape->SetBoxExtent(FVector(0.5, FMath::Max(HalfSize.X, 0.01), FMath::Max(HalfSize.Y, 0.01)), false);
-		NozzleShape->SetVisibility(bNozzle);
+		const FVector Extent(0.5, FMath::Max(HalfSize.X * Shrink, 0.01), FMath::Max(HalfSize.Y * Shrink, 0.01));
+		if (!NozzleShape->GetUnscaledBoxExtent().Equals(Extent, 1.e-3))
+		{
+			NozzleShape->SetBoxExtent(Extent, false);
+		}
+		if (NozzleShape->IsVisible() != bNozzle)
+		{
+			NozzleShape->SetVisibility(bNozzle);
+		}
+		// Only moved: the nozzle plane is not turned by the clamp (only the stream direction may be mirrored, see the arrow).
+		if (!NozzleShape->GetRelativeLocation().Equals(HelperLocation, 1.e-3))
+		{
+			NozzleShape->SetRelativeLocation(HelperLocation);
+		}
+		if (NozzleShape->ShapeColor != Color)
+		{
+			NozzleShape->ShapeColor = Color;
+			NozzleShape->MarkRenderStateDirty();
+		}
 	}
 	if (DirectionArrow)
 	{
-		DirectionArrow->SetVisibility(bNozzle);
-		DirectionArrow->ArrowLength = FMath::Clamp(Speed * 0.5f, 20.f, 200.f);
-		DirectionArrow->MarkRenderStateDirty();
+		const float Length = FMath::Clamp(Speed * 0.5f, 20.f, 200.f);
+		bool bDirty = false;
+		if (DirectionArrow->IsVisible() != bNozzle)
+		{
+			DirectionArrow->SetVisibility(bNozzle);
+		}
+		if (!DirectionArrow->GetRelativeLocation().Equals(HelperLocation, 1.e-3) || !DirectionArrow->GetRelativeRotation().Equals(ArrowRotation, 1.e-3))
+		{
+			DirectionArrow->SetRelativeLocationAndRotation(HelperLocation, ArrowRotation);
+		}
+		if (DirectionArrow->ArrowLength != Length) { DirectionArrow->ArrowLength = Length; bDirty = true; }
+		if (DirectionArrow->ArrowColor != Color) { DirectionArrow->ArrowColor = Color; bDirty = true; }
+		if (bDirty) DirectionArrow->MarkRenderStateDirty();
 	}
 }
 
 void UFluidEmitterComponent::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
 {
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
-#if WITH_EDITOR
-	if (NozzleShape)
+	// Helper shapes in step with Blueprint changes and (B-051) with the clamped nozzle while the emitter or its volume
+	// moves. Only changed values touch the components.
+	if (NozzleShape || DirectionArrow)
 	{
-		const FVector2D HalfSize = Shape == EFluidEmitterShape::Disc ? FVector2D(Radius, Radius) : NozzleExtent;
-		const FVector Expected(0.5, FMath::Max(HalfSize.X, 0.01), FMath::Max(HalfSize.Y, 0.01));
-		if (!NozzleShape->GetUnscaledBoxExtent().Equals(Expected, 1e-3) || NozzleShape->IsVisible() != (Placement == EFluidEmitterPlacement::Nozzle))
-		{
-			UpdateVisualization();
-		}
+		UpdateVisualization();
 	}
-#endif
 }
 
 #if WITH_EDITOR

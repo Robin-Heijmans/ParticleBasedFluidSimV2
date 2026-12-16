@@ -55,6 +55,72 @@ namespace
         return GravityLength > 1e-3 ? FMath::Clamp(float(FVector::DotProduct(Normal, -Gravity / GravityLength)), 0.f, 1.f) : 1.f;
     }
 
+    // Box wall boundary (B-045), mirrors FBoxWallBoundary / BoxWallBoundary / BoxWallPressureForce in FluidMath.usf (see the
+    // comment there): every closed wall of the box is a mirror; the liquid behind it continues the liquid in front of it,
+    // integrated analytically over the kernels.
+    // Largest factor between the pressure gradient force of the mirrored and of the real neighbours (WALL_GRADIENT_RATIO_MAX).
+    constexpr float FluidWallGradientRatioMax = 3.f;
+    // Strength of the pressure gradient part of the mirrored liquid for the density pressure (WALL_GRADIENT_SUPPORT).
+    constexpr float FluidWallGradientSupport = 1.3f;
+
+    struct FBoxWallBoundary
+    {
+        float InsideDensity = 1.f;                         // fraction of the density kernel inside the box
+        float InsideNear = 1.f;                            // same for the near-density kernel
+        FVector3f PushDensity = FVector3f::ZeroVector;     // gradient of InsideDensity (points away from the walls)
+        FVector3f PushNear = FVector3f::ZeroVector;
+        FVector3f MomentDensity = FVector3f::ZeroVector;   // per axis: sum over that axis' walls of Distance * slope / keep
+        FVector3f MomentNear = FVector3f::ZeroVector;
+    };
+
+    FBoxWallBoundary BoxWallBoundary(const FVector& Position, const FVector& MinBounds, const FVector& MaxBounds, uint32 OpenFaces, float SmoothingRadius)
+    {
+        static constexpr uint32 PosFace[3] = { FluidOpenFace_PosX, FluidOpenFace_PosY, FluidOpenFace_PosZ };
+        static constexpr uint32 NegFace[3] = { FluidOpenFace_NegX, FluidOpenFace_NegY, FluidOpenFace_NegZ };
+        FBoxWallBoundary W;
+        // One wall at Distance (Sign = +1: the wall is at the min side, its normal points along +Axis into the box). Kernel
+        // fraction behind a flat wall (x = Distance / h, s = 1 - x): density 1.25 s^4 - 0.75 s^5, near 1.5 s^5 - s^6; slopes =
+        // minus d/dDistance. Same order of operations as AddBoxWall in FluidMath.usf.
+        auto AddBoxWall = [&](float Distance, int32 Axis, float Sign) {
+            const float D = FMath::Max(Distance, 0.f);
+            const float S = FMath::Clamp(1.f - D / SmoothingRadius, 0.f, 1.f);
+            const float S2 = S * S;
+            const float S4 = S2 * S2;
+            const float KeepDensity = 1.f - S4 * (1.25f - 0.75f * S); // >= 0.5
+            const float KeepNear = 1.f - S4 * S * (1.5f - S);
+            const float SlopeDensity = S2 * S * (5.f - 3.75f * S) / SmoothingRadius;
+            const float SlopeNear = S4 * (7.5f - 6.f * S) / SmoothingRadius;
+            W.InsideDensity *= KeepDensity;
+            W.InsideNear *= KeepNear;
+            W.PushDensity[Axis] += Sign * (SlopeDensity / KeepDensity);
+            W.PushNear[Axis] += Sign * (SlopeNear / KeepNear);
+            W.MomentDensity[Axis] += D * SlopeDensity / KeepDensity;
+            W.MomentNear[Axis] += D * SlopeNear / KeepNear;
+        };
+        const FVector3f P(Position);
+        const FVector3f Min(MinBounds), Max(MaxBounds);
+        for (int32 Axis = 0; Axis < 3; Axis++) {
+            if (!(OpenFaces & NegFace[Axis])) AddBoxWall(P[Axis] - Min[Axis], Axis, 1.f);
+            if (!(OpenFaces & PosFace[Axis])) AddBoxWall(Max[Axis] - P[Axis], Axis, -1.f);
+        }
+        W.PushDensity *= W.InsideDensity;
+        W.PushNear *= W.InsideNear;
+        return W;
+    }
+
+    // Force (before the division by the particle's density) of the mirrored liquid behind the walls on a particle with (near)
+    // pressure Pressure; GradientSum = sum_j Dir * W'(r) * (P_j - P_i) / rho_j. Mirrors BoxWallPressureForce in FluidMath.usf.
+    FVector3f BoxWallPressureForce(float Pressure, const FVector3f& GradientSum, float Inside, const FVector3f& Push, const FVector3f& Moment, float GradientScale)
+    {
+        FVector3f Result = Push * Pressure;
+        for (int32 Axis = 0; Axis < 3; Axis++) {
+            const float QBehind = (1.f - Inside) + Inside * Moment[Axis];
+            const float QInside = Inside * FMath::Max(1.f - Moment[Axis], 0.25f);
+            Result[Axis] += 0.5f * GradientScale * FMath::Min(QBehind / QInside, FluidWallGradientRatioMax) * GradientSum[Axis];
+        }
+        return Result;
+    }
+
     // Unit direction from particle A to particle B when they sit on top of each other.
     // Same pair -> same axis; swapping A and B flips the sign. Mirrors CoincidentDirection in FluidMath.usf.
     FVector CoincidentDirection(uint32 A, uint32 B)
@@ -119,7 +185,10 @@ void FFluidSimulationSystem::StepSimulation(float DeltaTime, const FVector& Loca
     const float SpeedLimit = FluidSpeedLimit(SmoothingRadius);
     for (int i = 0; i < Particles.Num(); i++) {
         const double SpeedSq = Particles[i].Velocity.SizeSquared();
-        if (SpeedSq > double(SpeedLimit) * SpeedLimit) {
+        if (!(SpeedSq < 1.0e30)) {
+            Particles[i].Velocity = FVector::ZeroVector; // overflowed (inf / NaN) in an unstable setup (same as the GPU)
+        }
+        else if (SpeedSq > double(SpeedLimit) * SpeedLimit) {
             Particles[i].Velocity *= SpeedLimit / FMath::Sqrt(SpeedSq);
         }
         Particles[i].Position += Particles[i].Velocity * DeltaTime;
@@ -311,8 +380,10 @@ void FFluidSimulationSystem::CalculateDensity(const FVector& Position, const int
             }
         }
     }
-    Particles[Index].Density = Density;
-    NearDensities[Index] = NearDensity;
+    // B-045: mirrored liquid behind the closed walls (BoxWallBoundary).
+    const FBoxWallBoundary Wall = BoxWallBoundary(Position, MinBounds, MaxBounds, OpenFaces, SmoothingRadius);
+    Particles[Index].Density = Density / Wall.InsideDensity;
+    NearDensities[Index] = NearDensity / Wall.InsideNear;
 }
 
 FVector FFluidSimulationSystem::CalculatePressureForce(const FVector& Position, const int Index) {
@@ -332,6 +403,9 @@ FVector FFluidSimulationSystem::CalculatePressureForce(const FVector& Position, 
     const FVector Velocity = (Position - Particles[Index].Position) / FluidLookAheadTime;
     const float ImpactScale = FluidImpactDamping * FMath::Sqrt(FMath::Max(PressureAmplifier, 0.f)) * SmoothingRadius;
     FVector ImpactAcceleration = FVector::ZeroVector;
+    // B-045: pressure gradient sums for the mirrored liquid behind the walls (BoxWallPressureForce).
+    FVector3f PressureGradientSum = FVector3f::ZeroVector;
+    FVector3f NearPressureGradientSum = FVector3f::ZeroVector;
     FIntVector CentreCoords = PositionToCellCoords(Position, SmoothingRadius);
     for (const auto& cellOffset : Offsets3D) {
         uint32 Key = GetKeyFromHash(HashCell(CentreCoords + cellOffset));
@@ -355,6 +429,8 @@ FVector FFluidSimulationSystem::CalculatePressureForce(const FVector& Position, 
                 float Mass = Particles[ParticleIndex].Mass;
                 PressureForce += Direction * (SmoothingKernelDerivative(Distance, SmoothingRadius) * SharedPressure * Mass / FMath::Max(NeighbourDensity, MinDensity));
                 PressureForce += Direction * (NearDensityKernelDerivative(Distance, SmoothingRadius) * SharedNearPressure * Mass / FMath::Max(NeighbourNearDensity, FluidMinDensityAbsolute));
+                PressureGradientSum += FVector3f(Direction) * (SmoothingKernelDerivative(Distance, SmoothingRadius) * (ConvertDensityToPressure(NeighbourDensity) - Pressure) * Mass / FMath::Max(NeighbourDensity, MinDensity));
+                NearPressureGradientSum += FVector3f(Direction) * (NearDensityKernelDerivative(Distance, SmoothingRadius) * (ConvertNearDensityToNearPressure(NeighbourNearDensity) - NearPressure) * Mass / FMath::Max(NeighbourNearDensity, FluidMinDensityAbsolute));
                 const FVector NeighbourVelocity = (Particles[ParticleIndex].PredictedPosition - Particles[ParticleIndex].Position) / FluidLookAheadTime;
                 const float Approach = float(FVector::DotProduct(NeighbourVelocity - Velocity, Direction));
                 if (Approach < 0.f) {
@@ -365,6 +441,11 @@ FVector FFluidSimulationSystem::CalculatePressureForce(const FVector& Position, 
             }
         }
     }
+
+    // B-045: the mirrored liquid behind the closed walls pushes back (BoxWallPressureForce).
+    const FBoxWallBoundary Wall = BoxWallBoundary(Position, MinBounds, MaxBounds, OpenFaces, SmoothingRadius);
+    PressureForce += FVector(BoxWallPressureForce(Pressure, PressureGradientSum, Wall.InsideDensity, Wall.PushDensity, Wall.MomentDensity, FluidWallGradientSupport));
+    PressureForce += FVector(BoxWallPressureForce(NearPressure, NearPressureGradientSum, Wall.InsideNear, Wall.PushNear, Wall.MomentNear, 1.f));
 
     // Acceleration (force per unit density) + impact damping.
     return PressureForce / FMath::Max(Density, MinDensity) + ImpactAcceleration;

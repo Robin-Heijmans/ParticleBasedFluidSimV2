@@ -294,6 +294,99 @@ bool IsKilled(float3 P) {
     return bKilled;
 }
 
+// ---------
+// Box wall boundary (B-045). Without it, a particle near a wall misses the neighbours the wall cuts off (half of them at a
+// wall, 3/4 at an edge, 7/8 in a corner), so its density and near density come out too low: the fluid at the walls has too
+// little pressure, the bulk pushes fluid towards the walls and it piles up there, most of all in the corners (a rim along
+// the walls and "ears" in the corners). Now every closed wall acts as a mirror: the space behind it counts as liquid that
+// continues the liquid in front of it (density and pressure extended across the wall), integrated analytically over the
+// smoothing kernels instead of with ghost particles:
+//  - density / near density are divided by the fraction of the kernel that lies inside the box (the mirrored liquid has
+//    the particle's own density);
+//  - pressure: the wall liquid pushes with the particle's own (near) pressure times the gradient of that fraction (as the
+//    sum over neighbours would, integrated over the wall), plus the part of the pressure gradient that the missing
+//    neighbours would carry (BoxWallPressureForce). Without that second part a particle at a side wall only gets half of
+//    the upward push that holds it up, sinks, and drives a slow circulation (down the walls, up in the middle).
+// Edges and corners: the fraction INSIDE the box is the product of the fractions inside each wall (exact in a corner for
+// any radial kernel, and where only one wall is near), so two or three walls are never counted twice. Open faces (B-040)
+// are not walls. The hard clamp in UpdatePositions stays as the safety net for fast impacts.
+// Mirrors FFluidSimulationSystem::BoxWallBoundary / BoxWallPressureForce.
+// ---------
+
+// Largest factor between the pressure gradient force of the missing (mirrored) neighbours and that of the real ones (1 at a
+// flat wall, up to 7 exactly in a corner): limits how much the noise of a nearly empty neighbourhood is amplified.
+#define WALL_GRADIENT_RATIO_MAX 3.0f
+// Strength of the pressure gradient part of the mirrored liquid for the density pressure (the near pressure uses 1). The
+// analytic mirror assumes a continuum; the particles near the free surface at a wall measure a weaker gradient than that, so
+// with 1 the surface still sagged 0.3-0.7 units at the walls and corners. Measured: 1.3 brings walls and corners within
+// ~0.3 of the middle for water/honey/lava; 1.5 overshoots next to the corners and makes the pool restless.
+#define WALL_GRADIENT_SUPPORT 1.3f
+
+struct FBoxWallBoundary {
+    float InsideDensity;   // fraction of the density kernel inside the box (1 far from the walls, 0.5 on a wall)
+    float InsideNear;      // same for the near-density kernel
+    float3 PushDensity;    // gradient of InsideDensity (1 / local units, points away from the walls)
+    float3 PushNear;
+    float3 MomentDensity;  // per axis: sum over that axis' walls of Distance * slope / (1 - fraction behind) (no units)
+    float3 MomentNear;
+};
+
+// Kernel fraction behind a flat wall at Distance (x = Distance / h, s = 1 - x; 0.5 at the wall, 0 from h away) for the
+// density kernel (spiky (h-r)^2: 1.25 s^4 - 0.75 s^5) and the near-density kernel (spiky (h-r)^3: 1.5 s^5 - s^6), and
+// their slopes (minus d/dDistance = the kernel integrated over the wall plane). A particle beyond the wall counts as on it.
+// One wall with unit normal Normal (from the wall into the box): multiplies the inside fractions, adds d(ln inside)/dPos to
+// the Push fields (scaled by the inside fraction at the end) and the wall's moment.
+void AddBoxWall(float Distance, float3 Normal, bool bOpen, inout FBoxWallBoundary W) {
+    if (bOpen) return;
+    float d = max(Distance, 0.0f);
+    float s = saturate(1.0f - d / SmoothingRadius);
+    float s2 = s * s;
+    float s4 = s2 * s2;
+    float KeepDensity = 1.0f - s4 * (1.25f - 0.75f * s); // >= 0.5
+    float KeepNear = 1.0f - s4 * s * (1.5f - s);
+    float SlopeDensity = s2 * s * (5.0f - 3.75f * s) / SmoothingRadius;
+    float SlopeNear = s4 * (7.5f - 6.0f * s) / SmoothingRadius;
+    W.InsideDensity *= KeepDensity;
+    W.InsideNear *= KeepNear;
+    W.PushDensity += Normal * (SlopeDensity / KeepDensity);
+    W.PushNear += Normal * (SlopeNear / KeepNear);
+    W.MomentDensity += abs(Normal) * (d * SlopeDensity / KeepDensity);
+    W.MomentNear += abs(Normal) * (d * SlopeNear / KeepNear);
+}
+
+FBoxWallBoundary BoxWallBoundary(float3 Pos) {
+    FBoxWallBoundary W;
+    W.InsideDensity = 1.0f;
+    W.InsideNear = 1.0f;
+    W.PushDensity = float3(0.0f, 0.0f, 0.0f);
+    W.PushNear = float3(0.0f, 0.0f, 0.0f);
+    W.MomentDensity = float3(0.0f, 0.0f, 0.0f);
+    W.MomentNear = float3(0.0f, 0.0f, 0.0f);
+    float3 ToMin = Pos - Bounds.MinBounds;
+    float3 ToMax = Bounds.MaxBounds - Pos;
+    AddBoxWall(ToMin.x, float3( 1.0f, 0.0f, 0.0f), (OpenFaces & OPEN_FACE_NEG_X) != 0u, W);
+    AddBoxWall(ToMax.x, float3(-1.0f, 0.0f, 0.0f), (OpenFaces & OPEN_FACE_POS_X) != 0u, W);
+    AddBoxWall(ToMin.y, float3(0.0f,  1.0f, 0.0f), (OpenFaces & OPEN_FACE_NEG_Y) != 0u, W);
+    AddBoxWall(ToMax.y, float3(0.0f, -1.0f, 0.0f), (OpenFaces & OPEN_FACE_POS_Y) != 0u, W);
+    AddBoxWall(ToMin.z, float3(0.0f, 0.0f,  1.0f), (OpenFaces & OPEN_FACE_NEG_Z) != 0u, W);
+    AddBoxWall(ToMax.z, float3(0.0f, 0.0f, -1.0f), (OpenFaces & OPEN_FACE_POS_Z) != 0u, W);
+    W.PushDensity *= W.InsideDensity;
+    W.PushNear *= W.InsideNear;
+    return W;
+}
+
+// Force (before the division by the particle's density, like the neighbour sum) of the mirrored liquid behind the walls
+// on a particle with (near) pressure Pressure. GradientSum = sum over the neighbours of direction * W'(r) * (P_j - P_i) /
+// rho_j, which is Q_inside * grad P with Q_inside = integral over the inside of (grad W) r^T = -diag(Inside * (1 - Moment)).
+// The mirrored liquid gives Pressure * Push + 1/2 Q_behind grad P, Q_behind = -diag(1 - Inside + Inside * Moment) (both
+// diagonal in the box axes, so grad P is found per axis).
+float3 BoxWallPressureForce(float Pressure, float3 GradientSum, float Inside, float3 Push, float3 Moment, float GradientScale) {
+    float3 QBehind = (1.0f - Inside) + Inside * Moment;
+    float3 QInside = Inside * max(1.0f - Moment, 0.25f);
+    float3 Ratio = min(QBehind / QInside, WALL_GRADIENT_RATIO_MAX);
+    return Push * Pressure + 0.5f * GradientScale * Ratio * GradientSum;
+}
+
 // Particles of one hash key, as an index range of the (sorted) particle buffers.
 void GetKeyRange(uint Key, out uint Start, out uint End) {
     Start = SpatialOffsets[Key];
@@ -466,8 +559,10 @@ void CalculateDensity (uint3 id : SV_DispatchThreadID) {
             }
         }
     }
-    Densities[id.x] = density;
-    NearDensities[id.x] = nearDensity;
+    // B-045: mirrored liquid behind the closed walls (BoxWallBoundary).
+    FBoxWallBoundary wall = BoxWallBoundary(pos);
+    Densities[id.x] = density / wall.InsideDensity;
+    NearDensities[id.x] = nearDensity / wall.InsideNear;
 }
 
 [numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
@@ -488,6 +583,9 @@ void CalculatePressureForce (uint3 id : SV_DispatchThreadID) {
     float3 velocity = (pos - Positions[id.x]) / LOOK_AHEAD_TIME;
     float impactScale = IMPACT_DAMPING * sqrt(max(PressureAmplifier, 0.0f)) * SmoothingRadius;
     float3 impactAcceleration = float3(0.0f, 0.0f, 0.0f);
+    // B-045: pressure gradient sums for the mirrored liquid behind the walls (BoxWallPressureForce).
+    float3 pressureGradientSum = float3(0.0f, 0.0f, 0.0f);
+    float3 nearPressureGradientSum = float3(0.0f, 0.0f, 0.0f);
 
     for (int cellOffset = 0; cellOffset < 27; cellOffset++) {
         uint hash = HashCell(centreCoords + offsets3D[cellOffset]);
@@ -509,6 +607,8 @@ void CalculatePressureForce (uint3 id : SV_DispatchThreadID) {
                 float sharedNearPressure = (ConvertNearDensityToNearPressure(neighbourNearDensity) + nearPressure) * 0.5f;
                 pressureForce += direction * (SmoothingKernelDerivative(distance, SmoothingRadius) * sharedPressure / max(neighbourDensity, minDensity));
                 pressureForce += direction * (NearDensityKernelDerivative(distance, SmoothingRadius) * sharedNearPressure / max(neighbourNearDensity, MIN_DENSITY_ABSOLUTE));
+                pressureGradientSum += direction * (SmoothingKernelDerivative(distance, SmoothingRadius) * (ConvertDensityToPressure(neighbourDensity) - pressure) / max(neighbourDensity, minDensity));
+                nearPressureGradientSum += direction * (NearDensityKernelDerivative(distance, SmoothingRadius) * (ConvertNearDensityToNearPressure(neighbourNearDensity) - nearPressure) / max(neighbourNearDensity, MIN_DENSITY_ABSOLUTE));
                 float approach = dot((PredictedPositions[particleIndex] - Positions[particleIndex]) / LOOK_AHEAD_TIME - velocity, direction);
                 if (approach < 0.0f) {
                     float mu = SmoothingRadius * approach * distance / (sqrDistance + 0.01f * sqrRadius);
@@ -518,6 +618,11 @@ void CalculatePressureForce (uint3 id : SV_DispatchThreadID) {
             }
         }
     }
+    // B-045: the mirrored liquid behind the closed walls pushes back (BoxWallPressureForce).
+    FBoxWallBoundary wall = BoxWallBoundary(pos);
+    pressureForce += BoxWallPressureForce(pressure, pressureGradientSum, wall.InsideDensity, wall.PushDensity, wall.MomentDensity, WALL_GRADIENT_SUPPORT);
+    pressureForce += BoxWallPressureForce(nearPressure, nearPressureGradientSum, wall.InsideNear, wall.PushNear, wall.MomentNear, 1.0f);
+
     float3 pressureAcceleration = pressureForce / max(density, minDensity) + impactAcceleration;
     Velocities[id.x] += pressureAcceleration * DeltaTime;
 }
@@ -761,7 +866,10 @@ void UpdatePositions (uint3 id : SV_DispatchThreadID, uint GroupIndex : SV_Group
     if (id.x < AliveCount()) {
         float3 Vel = Velocities[id.x];
         float SpeedSq = dot(Vel, Vel);
-        if (SpeedSq > SpeedLimit * SpeedLimit) {
+        if (!(SpeedSq < 1.0e30f)) {
+            Vel = float3(0.0f, 0.0f, 0.0f); // overflowed (inf / NaN) in an unstable setup: stop it instead of spreading NaN
+        }
+        else if (SpeedSq > SpeedLimit * SpeedLimit) {
             Vel *= SpeedLimit * rsqrt(SpeedSq);
         }
         float3 Pos = Positions[id.x] + Vel * DeltaTime;

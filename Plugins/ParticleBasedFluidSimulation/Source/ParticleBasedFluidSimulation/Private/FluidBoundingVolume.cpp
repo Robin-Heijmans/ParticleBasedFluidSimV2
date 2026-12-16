@@ -40,6 +40,8 @@ struct FFluidVolumeCustomVersion
 		BeforeCustomVersion = 0,
 		// M4 (B-012/B-033): FFluidLookSettings / FFluidRenderQualitySettings, Preset + PresetAsset.
 		LookSettingsAndPresets = 1,
+		// B-050: Spawn Box Sizing. Volumes saved before it keep Manual (the new class default Auto Size is for new volumes).
+		SpawnBoxSizingOption = 2,
 
 		VersionPlusOne,
 		LatestVersion = VersionPlusOne - 1
@@ -133,6 +135,9 @@ void UFluidBoundingVolumeComponent::OnRegister()
     // Before Super: our subobjects register after us and attach to whatever AttachParent says.
     FixSubobjectAttachment();
     Super::OnRegister();
+    // B-047: a volume added at runtime registers its own child components (the actor only does that for components it
+    // registers itself, at load / spawn / construction).
+    RegisterOwnedChildren();
     UpdateVolumeBounds();
     UpdateTotalParticles();
 
@@ -177,6 +182,25 @@ void UFluidBoundingVolumeComponent::FixSubobjectAttachment()
         {
             Child->SetupAttachment(this);
         }
+    }
+}
+
+void UFluidBoundingVolumeComponent::RegisterOwnedChildren()
+{
+    if (IsTemplate()) return;
+    UWorld* World = GetWorld();
+    if (!World) return;
+    // While the actor registers all its components (level load, spawn, construction script) it registers these as well,
+    // right after us. Only a volume added later (Blueprint "Add Component" during play, NewObject + RegisterComponent)
+    // is registered on its own: then Bounds would stay unregistered, keep an identity world transform (the world origin)
+    // and every emitter / sink / force / collider would be matched against the wrong box.
+    const AActor* Owner = GetOwner();
+    if (Owner && !Owner->HasActorRegisteredAllComponents()) return;
+    for (USceneComponent* Child : { static_cast<USceneComponent*>(Bounds), static_cast<USceneComponent*>(SpawnParticlesBounds), static_cast<USceneComponent*>(ParticleMesh) })
+    {
+        if (!IsValid(Child) || Child->IsRegistered() || !Child->bAutoRegister || Child->GetOwner() != Owner) continue;
+        Child->RegisterComponentWithWorld(World);
+        UE_LOG(LogTemp, Verbose, TEXT("Atlas: %s: registered child component %s (volume added at runtime)."), *GetPathName(), *Child->GetName());
     }
 }
 
@@ -387,10 +411,115 @@ FVector UFluidBoundingVolumeComponent::GetSimulationScale() const
     return GetComponentTransform().GetScale3D().GetAbs().ComponentMax(FVector(1.e-3));
 }
 
+float UFluidBoundingVolumeComponent::GetRestSpacing() const
+{
+    return FMath::Pow(FMath::Max(Settings.TargetDensity, 1.e-6f), -1.f / 3.f);
+}
+
+bool UFluidBoundingVolumeComponent::ApplySpawnBoxSizing()
+{
+    if (SpawnBoxSizing == EFluidSpawnBoxSizing::Manual) return false;
+
+    // Spawn Box Extents are in the units the simulation runs in, in both Scale Modes: unscaled local units in Scale
+    // Everything, world units in Extend Area (where the simulation space has scale 1). The rest spacing is in the same
+    // units, so the block is at rest density in both modes. The volume box in these units = Box Extents x the folded scale.
+    const double Spacing = GetRestSpacing();
+    const FVector VolumeHalf = (BoxExtents * GetSimulationScale()).ComponentMax(FVector(0.01));
+    bool bChanged = false;
+
+    if (SpawnBoxSizing == EFluidSpawnBoxSizing::AutoSize)
+    {
+        // Relative place of the spawn box in the room it can move in along an axis (-1 = against the low wall, 0 = centred,
+        // 1 = against the high wall), with the same rule ApplyScaleModeToBoxes uses to place it (B-044): relative to the room
+        // at scale 1 (Box Extents - spawn extent) when there is any, else to the room in the (scaled) box.
+        const auto RelativePlace = [this, &VolumeHalf](int32 Axis, double Extent, double Offset)
+        {
+            const double RoomAtScale1 = BoxExtents[Axis] - Extent;
+            const double Room = VolumeHalf[Axis] - Extent;
+            double Place = RoomAtScale1 > UE_KINDA_SMALL_NUMBER ? Offset / RoomAtScale1
+                : (Room > UE_KINDA_SMALL_NUMBER ? Offset / Room : (FMath::Abs(Offset) > UE_KINDA_SMALL_NUMBER ? FMath::Sign(Offset) : 0.0));
+            return FMath::Clamp(Place, -1.0, 1.0);
+        };
+        const auto OffsetForPlace = [this, &VolumeHalf](int32 Axis, double Extent, double Place)
+        {
+            const double RoomAtScale1 = BoxExtents[Axis] - Extent;
+            // No room at scale 1 (spawn box bigger than Box Extents, Extend Area scaled up): ApplyScaleModeToBoxes then
+            // takes the offset in world units as it is.
+            return RoomAtScale1 > UE_KINDA_SMALL_NUMBER ? Place * RoomAtScale1 : Place * FMath::Max(VolumeHalf[Axis] - Extent, 0.0);
+        };
+
+        const FIntVector Counts(NumParticlesX, NumParticlesY, NumParticlesZ);
+        FVector NewExtent = SpawnBoxExtents;
+        FVector NewOffset = SpawnBoxOffset;
+        bool bClampedToVolume = false;
+        for (int32 Axis = 0; Axis < 3; ++Axis)
+        {
+            // Spawn grid: Count cells of 2 * Extent / Count each, so Extent = Count * Spacing / 2 is exactly one rest spacing apart.
+            const double Wanted = 0.5 * double(FMath::Max(Counts[Axis], 1)) * Spacing;
+            double Extent = FMath::Min(Wanted, VolumeHalf[Axis]);
+            bClampedToVolume |= Wanted > VolumeHalf[Axis] + 1.e-3;
+            Extent = FMath::Max(Extent, 0.01);
+            if (FMath::Abs(Extent - SpawnBoxExtents[Axis]) > 1.e-4)
+            {
+                NewOffset[Axis] = OffsetForPlace(Axis, Extent, RelativePlace(Axis, SpawnBoxExtents[Axis], SpawnBoxOffset[Axis]));
+                NewExtent[Axis] = Extent;
+            }
+        }
+        if (!NewExtent.Equals(SpawnBoxExtents, 1.e-4) || !NewOffset.Equals(SpawnBoxOffset, 1.e-4))
+        {
+            SpawnBoxExtents = NewExtent;
+            SpawnBoxOffset = NewOffset;
+            bChanged = true;
+            if (bClampedToVolume && !IsTemplate())
+            {
+                UE_LOG(LogTemp, Warning, TEXT("Atlas: %s: Auto Size Spawn Box: %d x %d x %d particles at rest spacing %.2f do not fit in the volume box, the spawn box is clamped to the box (the block starts denser than at rest). Lower Num Particles X/Y/Z or make the box bigger."),
+                    *GetPathName(), Counts.X, Counts.Y, Counts.Z, Spacing);
+            }
+        }
+    }
+    else // FillSpawnBox
+    {
+        // Fill the part of the spawn box that is inside the volume at rest density.
+        FIntVector Counts;
+        for (int32 Axis = 0; Axis < 3; ++Axis)
+        {
+            const double Inside = FMath::Min(double(SpawnBoxExtents[Axis]), VolumeHalf[Axis]);
+            Counts[Axis] = FMath::Clamp(FMath::RoundToInt(2.0 * Inside / Spacing), 1, MaxGPUParticles);
+        }
+        int64 Total = int64(Counts.X) * Counts.Y * Counts.Z;
+        if (Total > MaxGPUParticles)
+        {
+            // Too many for the GPU: fewer particles on every axis (the block is then sparser than at rest).
+            const double Factor = FMath::Pow(double(MaxGPUParticles) / double(Total), 1.0 / 3.0);
+            for (int32 Axis = 0; Axis < 3; ++Axis) Counts[Axis] = FMath::Max(1, FMath::FloorToInt(Counts[Axis] * Factor));
+            while ((Total = int64(Counts.X) * Counts.Y * Counts.Z) > MaxGPUParticles)
+            {
+                const int32 Largest = Counts.X >= Counts.Y && Counts.X >= Counts.Z ? 0 : (Counts.Y >= Counts.Z ? 1 : 2);
+                Counts[Largest] = FMath::Max(1, Counts[Largest] - 1);
+            }
+            if (!IsTemplate())
+            {
+                UE_LOG(LogTemp, Warning, TEXT("Atlas: %s: Fill Spawn Box: the spawn box needs more than %d particles at rest density, using %d x %d x %d (sparser than at rest). Make the spawn box smaller or lower Target Density."),
+                    *GetPathName(), MaxGPUParticles, Counts.X, Counts.Y, Counts.Z);
+            }
+        }
+        if (Counts != FIntVector(NumParticlesX, NumParticlesY, NumParticlesZ))
+        {
+            NumParticlesX = Counts.X;
+            NumParticlesY = Counts.Y;
+            NumParticlesZ = Counts.Z;
+            UpdateTotalParticles();
+            bChanged = true;
+        }
+    }
+    return bChanged;
+}
+
 bool UFluidBoundingVolumeComponent::ApplyScaleModeToBoxes()
 {
     if (!Bounds || !SpawnParticlesBounds) return false;
-    bool bChanged = false;
+    // B-050: Spawn Box Sizing first (the spawn box extents / particle counts may depend on the box size and the scale).
+    bool bChanged = ApplySpawnBoxSizing();
 
     // B-044 Extend Area: both boxes ignore the parent's scale (absolute scale; their location still follows it), and
     // the scale is folded into their extents instead. So the simulation space (= Bounds' space) stays unscaled in the
@@ -612,6 +741,8 @@ void UFluidBoundingVolumeComponent::OnEndPIE(const bool bIsSimulating)
 
 void UFluidBoundingVolumeComponent::InitializeParticles()
 {
+    // Box sizes, Scale Mode and Spawn Box Sizing (B-050) first: they may change the values recorded in SpawnedWith below.
+    UpdateVolumeBounds();
     Particles.Empty();
     UpdateTotalParticles();
     IsInitialized = true;
@@ -877,6 +1008,14 @@ void UFluidBoundingVolumeComponent::PostLoad() {
 
     MigrateDeprecatedProperties();
 
+    // B-050: Auto Size Spawn Box is the default for NEW volumes only. A volume saved before Spawn Box Sizing existed keeps
+    // its hand-set Spawn Box Extents / Offset and Num Particles (Manual). (Objects not loaded from a package, e.g. new or
+    // duplicated for PIE, report the latest version and keep their value.)
+    if (GetLinkerCustomVersion(FFluidVolumeCustomVersion::GUID) < FFluidVolumeCustomVersion::SpawnBoxSizingOption)
+    {
+        SpawnBoxSizing = EFluidSpawnBoxSizing::Manual;
+    }
+
     // B-033. GetLinkerCustomVersion is the current version for objects that were not loaded from a package (new,
     // duplicated for PIE), and -1 for packages saved before M4.
     if (GetLinkerCustomVersion(FFluidVolumeCustomVersion::GUID) < FFluidVolumeCustomVersion::LookSettingsAndPresets)
@@ -1044,6 +1183,10 @@ void UFluidBoundingVolumeComponent::PostEditChangeProperty(FPropertyChangedEvent
         PresetAsset = nullptr;
     }
 
+    // B-050: spawn box size / particle counts in step with Spawn Box Sizing. BEFORE Super too (Blueprint instance: the
+    // replacement component gets these values). Uses Target Density, so after the preset handling above.
+    ApplySpawnBoxSizing();
+
     // Native component: Super re-registers it (OnRegister respawns if the spawn values changed).
     // Blueprint instance: Super replaces this component by a new one, whose OnRegister does the same.
     Super::PostEditChangeProperty(PropertyChangedEvent);
@@ -1066,7 +1209,10 @@ void UFluidBoundingVolumeComponent::PostEditChangeProperty(FPropertyChangedEvent
         MemberName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, SpawnBoxOffset) ||
         MemberName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, ScaleMode) ||
         MemberName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, MaxParticles) ||
-        MemberName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, bStartEmpty))
+        MemberName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, bStartEmpty) ||
+        MemberName == GET_MEMBER_NAME_CHECKED(UFluidBoundingVolumeComponent, SpawnBoxSizing) ||
+        // B-050: the rest spacing changes the auto-sized spawn box / the fill counts.
+        (MemberName == NAME_Settings && PropertyName == GET_MEMBER_NAME_CHECKED(FFluidSimSettings, TargetDensity) && SpawnBoxSizing != EFluidSpawnBoxSizing::Manual))
     {
         // B-044: the box size/transform follows Scale Mode even when the particles need no respawn (scale 1).
         UpdateVolumeBounds();
@@ -1118,6 +1264,83 @@ int32 UFluidBoundingVolumeComponent::GetGPUAliveParticleCount() const
 int32 UFluidBoundingVolumeComponent::GetCPUParticleCount() const
 {
     return Simulation ? Simulation->GetParticles().Num() : 0;
+}
+
+bool UFluidBoundingVolumeComponent::GetLocalNozzle(const UFluidEmitterComponent* EmitterComp, FFluidLocalNozzle& Out) const
+{
+    Out = FFluidLocalNozzle();
+    if (!EmitterComp || !Bounds) return false;
+    const FTransform& BoundsTransform = Bounds->GetComponentTransform();
+    const FTransform& EmitterTransform = EmitterComp->GetComponentTransform();
+    if (BoundsTransform.GetScale3D().GetAbsMin() < UE_KINDA_SMALL_NUMBER || EmitterTransform.GetScale3D().GetAbsMin() < UE_KINDA_SMALL_NUMBER) return false;
+    const bool bDisc = EmitterComp->Shape == EFluidEmitterShape::Disc;
+    const FVector2D HalfSize = bDisc ? FVector2D(EmitterComp->Radius, EmitterComp->Radius) : EmitterComp->NozzleExtent;
+    if (HalfSize.GetMin() <= UE_KINDA_SMALL_NUMBER) return false;
+
+    // Nozzle space (X = stream, Y/Z = unit half size of the cross-section) -> local simulation space (exact for rotation
+    // and non-uniform scale of both; Scale Mode Extend Area: Bounds has absolute scale 1 and the bigger extent).
+    const FMatrix WorldToLocal = BoundsTransform.ToInverseMatrixWithScale();
+    const FMatrix NozzleToLocal = FScaleMatrix(FVector(1.0, HalfSize.X, HalfSize.Y)) * EmitterTransform.ToMatrixWithScale() * WorldToLocal;
+    Out.Origin = NozzleToLocal.GetOrigin();
+    Out.AxisU = NozzleToLocal.TransformVector(FVector(0.0, 1.0, 0.0));
+    Out.AxisV = NozzleToLocal.TransformVector(FVector(0.0, 0.0, 1.0));
+    // Stream direction and speed: like the volume's gravity and the external forces, rotated into the volume and not
+    // scaled by it (unless bScaleGravityWithVolume).
+    const FVector Forward = EmitterTransform.GetUnitAxis(EAxis::X);
+    Out.Speed = static_cast<float>(WorldToLocalAcceleration(Forward * FMath::Max(EmitterComp->Speed, 0.f)).Size());
+    Out.Direction = WorldToLocalAcceleration(Forward).GetSafeNormal();
+    if (Out.Direction.IsNearlyZero()) Out.Direction = FVector::ForwardVector;
+    if (!EmitterComp->bClampToVolume) return true;
+
+    // B-051 Clamp To Volume: the whole nozzle (centre + cross-section) stays half a rest spacing inside the box (like the
+    // Volume Face inflow), so its particles are never placed on or outside a wall.
+    const FVector LocalExtent = Bounds->GetUnscaledBoxExtent();
+    const double Spacing = GetRestSpacing();
+    FVector Room, Half;
+    for (int32 Axis = 0; Axis < 3; ++Axis)
+    {
+        const double Margin = FMath::Min(0.5 * Spacing, 0.5 * LocalExtent[Axis]);
+        Room[Axis] = FMath::Max(LocalExtent[Axis] - Margin, 0.0);
+        // Half size of the nozzle's local bounding box along the axis (disc: exact ellipse extent; rectangle: corners).
+        Half[Axis] = bDisc ? FMath::Sqrt(FMath::Square(Out.AxisU[Axis]) + FMath::Square(Out.AxisV[Axis]))
+            : FMath::Abs(Out.AxisU[Axis]) + FMath::Abs(Out.AxisV[Axis]);
+    }
+    // A nozzle wider than the box: shrink it (both axes) until it fits.
+    for (int32 Axis = 0; Axis < 3; ++Axis)
+    {
+        if (Half[Axis] > Room[Axis] && Half[Axis] > UE_KINDA_SMALL_NUMBER)
+        {
+            Out.Shrink = FMath::Min(Out.Shrink, Room[Axis] / Half[Axis]);
+        }
+    }
+    if (Out.Shrink < 1.0 - 1.e-6)
+    {
+        Out.AxisU *= Out.Shrink;
+        Out.AxisV *= Out.Shrink;
+        Half *= Out.Shrink;
+        Out.bClamped = true;
+    }
+    for (int32 Axis = 0; Axis < 3; ++Axis)
+    {
+        const double Limit = FMath::Max(Room[Axis] - Half[Axis], 0.0);
+        const double Clamped = FMath::Clamp(Out.Origin[Axis], -Limit, Limit);
+        if (FMath::Abs(Out.Origin[Axis]) > LocalExtent[Axis])
+        {
+            // The nozzle is outside this wall: it emits from the nearest place inside, and inward (a stream pointing out
+            // through the wall is mirrored at it; one along the wall or inward is kept).
+            Out.bWasOutside = true;
+            if (Out.Direction[Axis] * Out.Origin[Axis] > 0.0)
+            {
+                Out.Direction[Axis] = -Out.Direction[Axis];
+            }
+        }
+        if (FMath::Abs(Clamped - Out.Origin[Axis]) > 1.e-3)
+        {
+            Out.bClamped = true;
+        }
+        Out.Origin[Axis] = Clamped;
+    }
+    return true;
 }
 
 TArray<FFluidEmitterGPU> UFluidBoundingVolumeComponent::GetLocalEmitters() const
@@ -1192,26 +1415,20 @@ TArray<FFluidEmitterGPU> UFluidBoundingVolumeComponent::GetLocalEmitters() const
         else
         {
             const bool bDisc = EmitterComp->Shape == EFluidEmitterShape::Disc;
-            const FVector2D HalfSize = bDisc ? FVector2D(EmitterComp->Radius, EmitterComp->Radius) : EmitterComp->NozzleExtent;
-            if (HalfSize.GetMin() <= UE_KINDA_SMALL_NUMBER) continue;
-
-            // Nozzle space (X = stream, Y/Z = unit half size of the cross-section) -> local simulation space.
-            const FMatrix NozzleToLocal = FScaleMatrix(FVector(1.0, HalfSize.X, HalfSize.Y)) * EmitterTransform.ToMatrixWithScale() * WorldToLocal;
-            const FVector Origin = NozzleToLocal.GetOrigin();
-            // Only emitters whose nozzle centre is inside this volume feed it (a nozzle outside would pile particles onto the wall).
-            if (!IsInside(Origin)) continue;
+            // B-051 Clamp To Volume (default): the emitter feeds exactly one volume (the one its nozzle is in, else its own
+            // volume, else the nearest one within reach; UFluidEmitterComponent::GetTargetVolume), with the nozzle clamped
+            // into the box. Off: the old rule, every volume whose box contains the nozzle centre, nozzle as placed.
+            if (EmitterComp->bClampToVolume && EmitterComp->GetTargetVolume() != this) continue;
+            FFluidLocalNozzle Nozzle;
+            if (!GetLocalNozzle(EmitterComp, Nozzle)) continue;
+            // Without clamping only emitters whose nozzle centre is inside feed it (a nozzle outside would pile particles onto the wall).
+            if (!EmitterComp->bClampToVolume && !IsInside(Nozzle.Origin)) continue;
 
             E.Shape = bDisc ? EFluidEmitterShapeGPU::Disc : EFluidEmitterShapeGPU::Rectangle;
-            E.OriginLocal = FVector3f(Origin);
-            E.AxisU = FVector3f(FVector(NozzleToLocal.TransformVector(FVector(0.0, 1.0, 0.0))));
-            E.AxisV = FVector3f(FVector(NozzleToLocal.TransformVector(FVector(0.0, 0.0, 1.0))));
-            // Stream direction and speed: like the volume's gravity and the external forces, rotated into the volume and not
-            // scaled by it (unless bScaleGravityWithVolume).
-            const FVector Forward = EmitterTransform.GetUnitAxis(EAxis::X);
-            const FVector LocalVelocity = WorldToLocalAcceleration(Forward * FMath::Max(EmitterComp->Speed, 0.f));
-            FVector Direction = WorldToLocalAcceleration(Forward).GetSafeNormal();
-            if (Direction.IsNearlyZero()) Direction = FVector::ForwardVector;
-            E.Direction = FVector3f(Direction);
+            E.OriginLocal = FVector3f(Nozzle.Origin);
+            E.AxisU = FVector3f(Nozzle.AxisU);
+            E.AxisV = FVector3f(Nozzle.AxisV);
+            E.Direction = FVector3f(Nozzle.Direction);
             // Lattice of the cross-section (see FFluidEmitterGPU): points about one rest spacing apart.
             const FVector3f Normal = FVector3f::CrossProduct(E.AxisU, E.AxisV);
             const float NormalLength = Normal.Size();
@@ -1232,7 +1449,7 @@ TArray<FFluidEmitterGPU> UFluidBoundingVolumeComponent::GetLocalEmitters() const
             Rate = FMath::Max(EmitterComp->Rate, 0.f);
             const float CosAngle = FMath::Max(NormalLength > UE_KINDA_SMALL_NUMBER ? FMath::Abs(FVector3f::DotProduct(Normal / NormalLength, E.Direction)) : 1.f, 0.1f);
             const float MinSpeed = Spacing * Rate / (float(E.PointCount) * CosAngle);
-            E.ExitSpeed = FMath::Max(static_cast<float>(LocalVelocity.Size()), MinSpeed);
+            E.ExitSpeed = FMath::Max(Nozzle.Speed, MinSpeed);
             E.Period = Rate > 0.f ? float(E.PointCount) / Rate : 0.f;
         }
 

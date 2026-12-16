@@ -28,17 +28,37 @@ StructuredBuffer<float3> PredictedPositions;
 StructuredBuffer<uint> SpatialOffsets;
 uint ParticleCapacity;
 StructuredBuffer<uint> ParticleCount; // MarkBricks: [0] = alive particles
-float SmoothingRadius;
+float SmoothingRadius; // Compute: cell size of the spatial hash (the simulation's). MarkBricks: reach of one particle (= RenderRadius).
+// B-049: radius of the kernel the density map is built with (Compute), at most SmoothingRadius. Smaller than the
+// simulation's radius (about 1.4 particle spacings), so the density map follows the particles closely: the surface sits at
+// the outer particles instead of a smoothing radius outside them, a thin stream renders at its own width, and a stretched
+// stream or a one-particle film still reaches the surface level. SurfaceSmoothing (the blur) smooths the per-particle bumps.
+float RenderRadius;
 
 RWTexture3D<float> DensityMap;
 uint3 DensityMapSize;
+
+// B-048 (ATLAS_RENDERPREP_HEAT, Emissive shading only): persistent heat per texel in [0, 1]. Rises towards the speed of the
+// particles around the texel (density-weighted mean speed, mapped to [0, 1] between HeatSpeedRange.x and .y) within about
+// HeatRiseTime, and falls back towards it within about HeatCoolTime: moving lava is molten, lava that came to rest crusts
+// over in a second or two. FluidMarch.usf ShadeEmissive drives the crust coverage and the glow with it.
+#ifndef ATLAS_RENDERPREP_HEAT
+#define ATLAS_RENDERPREP_HEAT 0
+#endif
+StructuredBuffer<float3> Velocities; // same (sorted) order as PredictedPositions
+RWTexture3D<float> HeatMap;
+float2 HeatSpeedRange;
+float HeatDeltaTime;
+float HeatRiseTime;
+float HeatCoolTime;
 
 // B-031: one flag per RENDERPREP_BRICK^3 texels (= one thread group of Compute). 0: no particle reaches the brick.
 StructuredBuffer<uint> BrickOccupancy;
 RWStructuredBuffer<uint> RWBrickOccupancy;
 uint3 BrickCount;
 
-static const float K_SpikyPow2 = 15 / (2 * PI * pow(SmoothingRadius, 5));
+// Normalised (integrates to 1), so the density inside the liquid is the number density whatever the radius.
+static const float K_SpikyPow2 = 15 / (2 * PI * pow(RenderRadius, 5));
 
 float SpikyKernelPow2(float dst, float radius)
 {
@@ -50,22 +70,25 @@ float SpikyKernelPow2(float dst, float radius)
 	return 0;
 }
 
-float CalcDensity(float3 pos)
+// Returns the SPH density at pos; MeanSpeed (ATLAS_RENDERPREP_HEAT only) = density-weighted mean particle speed there.
+float CalcDensity(float3 pos, out float MeanSpeed)
 {
-    // Cell size = smoothing radius, so only the 27 cells around pos can hold neighbours. Of those, skip the cells
-    // whose nearest point is further than one radius away (saves about a quarter of the cells, same result).
+    // Cell size = smoothing radius >= RenderRadius, so only the 27 cells around pos can hold neighbours. Of those, skip
+    // the cells whose nearest point is further than RenderRadius away (same result, most of the cells with a small radius).
     const float3 cellPos = pos / SmoothingRadius;
     const int3 centreCoords = (int3)floor(cellPos);
     const float3 f = cellPos - (float3)centreCoords; // position inside the centre cell, [0, 1)
-    const float sqrRadius = SmoothingRadius * SmoothingRadius;
+    const float sqrRadius = RenderRadius * RenderRadius;
+    const float sqrRadiusCells = sqrRadius / (SmoothingRadius * SmoothingRadius);
 
     float density = 0.0f;
+    float speedSum = 0.0f;
 
     for (int cellOffset = 0; cellOffset < 27; cellOffset++) {
         const int3 o = offsets3D[cellOffset];
         // Distance (in cells) from pos to the nearest point of the neighbour cell, per axis.
         const float3 d = float3(o < 0) * f + float3(o > 0) * (1.0 - f);
-        if (dot(d, d) > 1.0) continue;
+        if (dot(d, d) > sqrRadiusCells) continue;
 
         uint hash = HashCell(centreCoords + o);
         uint key = GetKeyFromHash(hash, ParticleCapacity);
@@ -77,10 +100,15 @@ float CalcDensity(float3 pos)
             float sqrDistance = dot(offset, offset);
             if (sqrDistance <= sqrRadius) {
                 float distance = sqrt(sqrDistance);
-                density += SpikyKernelPow2(distance, SmoothingRadius); // assuming mass = 1.0f
+                const float w = SpikyKernelPow2(distance, RenderRadius); // assuming mass = 1.0f
+                density += w;
+#if ATLAS_RENDERPREP_HEAT
+                speedSum += w * length(Velocities[i]);
+#endif
             }
         }
     }
+    MeanSpeed = density > 0 ? speedSum / density : 0;
     return density;
 }
 
@@ -132,15 +160,27 @@ void Compute(
     if (BrickOccupancy[BrickIndex(GroupId)] == 0u)
     {
         DensityMap[DispatchThreadId] = 0;
+#if ATLAS_RENDERPREP_HEAT
+        HeatMap[DispatchThreadId] = 0; // no lava here: fluid that arrives later starts from its own speed
+#endif
         return;
     }
 
     // Texel centre -> [0, 1]^3 -> unscaled local simulation box (same space as Positions).
     // FluidMarch.usf SampleDensity uses the inverse of this mapping.
     const float3 UVW = (float3(DispatchThreadId) + 0.5) / float3(DensityMapSize);
-    const float density = CalcDensity(lerp(Bounds.MinBounds, Bounds.MaxBounds, UVW));
+    float meanSpeed;
+    const float density = CalcDensity(lerp(Bounds.MinBounds, Bounds.MaxBounds, UVW), meanSpeed);
 
     DensityMap[DispatchThreadId] = density;
+
+#if ATLAS_RENDERPREP_HEAT
+    // Exponential approach: fast when heating up (the lava starts to move), slow when cooling down (the crust re-forms).
+    const float Target = density > 0 ? smoothstep(HeatSpeedRange.x, HeatSpeedRange.y, meanSpeed) : 0;
+    const float Heat = HeatMap[DispatchThreadId];
+    const float Tau = Target > Heat ? HeatRiseTime : HeatCoolTime;
+    HeatMap[DispatchThreadId] = lerp(Heat, Target, 1 - exp(-HeatDeltaTime / max(Tau, 1e-3)));
+#endif
 }
 
 // ---------
@@ -183,9 +223,9 @@ void Blur(uint3 DispatchThreadId : SV_DispatchThreadID)
 // ---------
 RWStructuredBuffer<uint> RWFluidRegion;
 uint3 RegionBrickCount;
-
-// Must match volumeValueOffset in FluidMarch.usf (density at or below it is outside the fluid).
-static const float FluidSurfaceThreshold = 0.01;
+// B-049: raw density of the fluid surface, the same value as SurfaceThreshold in FluidMarch.usf (density at or below it is
+// outside the fluid). A fraction of the target density (ParticleLibrary.cpp AtlasRenderLook::SurfaceFill).
+float SurfaceThreshold;
 
 [numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
 void BuildFluidRegion(uint3 DispatchThreadId : SV_DispatchThreadID)
@@ -201,7 +241,7 @@ void BuildFluidRegion(uint3 DispatchThreadId : SV_DispatchThreadID)
     {
         MaxDensity = max(MaxDensity, SourceDensity.Load(int4(x, y, z, 0)));
     }
-    if (MaxDensity <= FluidSurfaceThreshold) return;
+    if (MaxDensity <= SurfaceThreshold) return;
 
     InterlockedMax(RWFluidRegion[0], DispatchThreadId.x + 1u);
     InterlockedMax(RWFluidRegion[1], DispatchThreadId.y + 1u);

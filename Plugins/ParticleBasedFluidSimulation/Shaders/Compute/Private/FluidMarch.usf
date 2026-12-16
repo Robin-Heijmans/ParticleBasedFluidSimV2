@@ -60,6 +60,10 @@ Texture2D<float> InputSceneDepth;   // device Z
 Texture3D<float> DensityMap;
 uint3 DensityMapSize;
 
+// B-048: heat per density-map texel in [0, 1] (RenderPrep.usf, Emissive only): 1 where the lava moves, falling to 0 within
+// a second or two where it rests. Black dummy for the other shading models (never read then).
+Texture3D<float> HeatMap;
+
 // B-031: the bricks of REGION_BRICK^3 texels that can hold fluid (RenderPrep.usf BuildFluidRegion), see LoadFluidRegion.
 StructuredBuffer<uint> FluidRegion;
 uint3 RegionBrickCount;
@@ -76,7 +80,10 @@ int2 DispatchMin;
 int2 DispatchMax;
 
 static const float TinyNudge = 0.1;            // local units
-static const float volumeValueOffset = 0.01;   // density threshold for "inside fluid"
+// B-049: density threshold for "inside fluid" (raw density at the surface): a fixed fraction of the target density, set
+// by ParticleLibrary.cpp (AtlasRenderLook::SurfaceFill). Same value as SurfaceThreshold in RenderPrep.usf BuildFluidRegion.
+float SurfaceThreshold;
+#define volumeValueOffset SurfaceThreshold
 static const float BigDistance = 1e20;
 
 // Optimizations: total sample budget per pixel (all refraction segments together).
@@ -806,6 +813,17 @@ float3 Emission(float Heat)
 
 // Local fluid thickness under a surface point, measured along -NormalLocal (inwards), in texels, up to 12.
 // Thin streams and drops measure a few texels, a pool all 12.
+// B-048: heat (0 = resting, 1 = moving) of the lava under a surface point. Sampled a little inside the surface: the
+// blurred iso-surface reaches past the texels the particles themselves cover, which hold no speed.
+float SampleHeat(float3 PosLocal, float3 NormalLocal)
+{
+    const float3 Texel = TexelSize();
+    const float T = max(Texel.x, max(Texel.y, Texel.z));
+    const float3 A = (PosLocal - NormalLocal * (1.5 * T) - Bounds.MinBounds) / BoxSize();
+    const float3 B = (PosLocal - NormalLocal * (3.5 * T) - Bounds.MinBounds) / BoxSize();
+    return saturate(max(HeatMap.SampleLevel(GlobalBilinearClampedSampler, A, 0), HeatMap.SampleLevel(GlobalBilinearClampedSampler, B, 0)));
+}
+
 float ThicknessTexels(float3 PosLocal, float3 NormalLocal)
 {
     const float3 Texel = TexelSize();
@@ -840,10 +858,12 @@ float3 ShadeEmissive(float3 RayPos, float3 RayDir, FPixelContext Ctx, float Jitt
     const float Thin = 1 - Thick;
     // Faces pointing up cool fastest and crust over; the sides and underside of the flow stay hotter.
     const float Up = saturate(NormalLocal.z * 0.5 + 0.5);
+    // B-048: 1 where the lava moves (falling jet, flowing river), 0 where it has rested for a second or two.
+    const float Molten = SampleHeat(PosLocal, NormalLocal);
 
     // --- Crust pattern: 3D cellular noise in local space (scales and rotates with the volume), slowly churned by a
-    // time-varying domain warp and drifting, so the plates seem to move with the flow. (The renderer has no velocity
-    // field: real advection, or a brighter glow where the flow is fast, would need one.)
+    // time-varying domain warp and drifting, so the plates seem to move with the flow. (No real advection: the heat map
+    // only knows how fast the lava moves, not where to. B-048 uses it for the crust coverage and the glow.)
     const float Time = View.GameTime * FlowSpeed;
     const float3 Q = PosLocal / CrustScale;
     const float3 WarpTime = float3(0, 0, Time * 0.06);
@@ -852,22 +872,30 @@ float3 ShadeEmissive(float3 RayPos, float3 RayDir, FPixelContext Ctx, float Jitt
     const FCells Cells = Worley(QW);
     const float Edge = Cells.F2 - Cells.F1;   // 0 on a crack
 
-    // How much of the surface is crust: CrustAmount on a thick, flat-topped body; much less on thin streams and drops
-    // (the crust is torn apart there) and a little less on the sides of the flow.
-    const float Coverage = saturate(CrustAmount * lerp(0.4, 1.15, Thick) * lerp(0.85, 1.0, Up));
+    // How much of the surface is crust: CrustAmount on a thick, flat-topped body at rest; much less on thin streams and
+    // drops (the crust is torn apart there), a little less on the sides of the flow, and only a few small plates where the
+    // lava moves (B-048: the crust breaks up while it flows and re-forms once it rests).
+    const float Coverage = saturate(CrustAmount * lerp(0.4, 1.15, Thick) * lerp(0.85, 1.0, Up) * lerp(1.0, 0.12, Molten));
     // Crack width (in cell units): narrow where the crust covers most, varying along the cracks so some close up (the
     // crust is one piece there) and others open wider.
     const float CrackNoise = Fbm2(QW * 1.7 + 31.7);
     const float CrackWidth = lerp(0.35, 0.025, Coverage) * lerp(0.25, 1.4, smoothstep(0.2, 0.8, CrackNoise));
-    const float PlateT = saturate((Edge - CrackWidth * 0.5) / (CrackWidth * 0.5));
-    const float Plate = PlateT * PlateT * (3 - 2 * PlateT);
-    const float Crust = Plate * saturate(Coverage * 4);   // CrustAmount 0: no crust at all
+    // Plate edge ramp: half the crack width, but at most 0.06 cell units, so the floes on wide molten cracks keep a crisp rim.
+    const float EdgeRamp = min(CrackWidth * 0.5, 0.06);
+    const float PlateT = saturate((Edge - CrackWidth * 0.5) / EdgeRamp);
+    // B-048: moving lava keeps only some of its plates (per cell, at random), the rest has melted into the flow.
+    const float PlateKept = Hash13(int3(floor(QW + Cells.D1))) < lerp(1.0, 0.4, Molten) ? 1.0 : 0.0;
+    const float Plate = PlateT * PlateT * (3 - 2 * PlateT) * PlateKept;
+    // CrustAmount 0: no crust at all. B-048: the few plates left on moving lava stay dark (solid floes on the melt).
+    const float Crust = Plate * saturate(Coverage * 8);
 
     // Heat in [0, 1]. Molten lava (cracks, thin streams): orange to yellow-white, hottest in the middle of a narrow crack
     // and where the flow is thin. Crust: cold, apart from a dim red glow seeping out along the crack edges.
     const float Churn = Fbm2(QW * 2.3 + float3(0, 0, Time * 0.1));
     const float CrackCore = 1 - smoothstep(0, CrackWidth * 0.6, Edge);
-    const float MoltenHeat = saturate(0.55 + 0.2 * Churn + 0.2 * CrackCore * Coverage + 0.2 * Thin);
+    // B-048: the open melt of moving lava has a slightly cooler, darker orange skin in drifting streaks.
+    const float Skin = Molten > 0.01 ? Molten * smoothstep(0.45, 0.85, Fbm2(QW * 3.1 + float3(7.3, 2.9, Time * 0.15))) : 0;
+    const float MoltenHeat = saturate(0.55 + 0.2 * Churn + 0.2 * CrackCore * Coverage + 0.2 * max(Thin, 0.5 * Molten) - 0.2 * Skin);
     const float Rim = 1 - smoothstep(CrackWidth, CrackWidth * 2.5, Edge);
     const float CrustHeat = 0.06 * Churn + 0.3 * Rim;
     const float Heat = lerp(MoltenHeat, CrustHeat, Crust);
@@ -876,7 +904,7 @@ float3 ShadeEmissive(float3 RayPos, float3 RayDir, FPixelContext Ctx, float Jitt
     // domed, and have a rocky grain. Height in units of CrustScale, so its gradient with respect to Q is the slope of the
     // surface in local units. Plate edge and dome from the Worley vectors, grain by finite differences.
     const float3 EdgeGrad = CellEdgeGradient(Cells);
-    const float DPlate = 6 * PlateT * (1 - PlateT) / max(CrackWidth * 0.5, 1e-4);
+    const float DPlate = 6 * PlateT * (1 - PlateT) / max(EdgeRamp, 1e-4) * PlateKept;
     const float DDome = Edge < 0.35 ? 1.0 / 0.35 : 0;
     const float G0 = Grain(QW);
     const float3 Slope = Crust * ((0.03 * DPlate + 0.12 * DDome) * EdgeGrad + 0.06 * GrainGradient(QW, G0))

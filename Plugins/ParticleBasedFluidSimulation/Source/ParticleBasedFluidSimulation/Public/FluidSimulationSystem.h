@@ -303,7 +303,7 @@ private:
     static float NearDensityKernel(const float& Distance, const float& Radius);
     static float NearDensityKernelDerivative(const float& Distance, const float& Radius);
     static float SmoothingKernelViscosity(const float& Distance, const float& Radius);
-    /** Fills Particles[Index].Density and NearDensities[Index]. */
+    /** Fills Particles[Index].Density and NearDensities[Index] (incl. the mirrored liquid behind the box walls, B-045). */
     void CalculateDensity(const FVector& Position, const int Index);
     /** Pressure + near-pressure acceleration of particle Index. */
     FVector CalculatePressureForce(const FVector& Position, const int Index);

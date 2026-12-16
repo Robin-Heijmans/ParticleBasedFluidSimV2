@@ -31,6 +31,31 @@ enum class EFluidScaleMode : uint8
 	ExtendArea UMETA(DisplayName = "Extend Area"),
 };
 
+/** How the spawn box size and the spawn grid (Num Particles X/Y/Z) relate (B-050). */
+UENUM(BlueprintType)
+enum class EFluidSpawnBoxSizing : uint8
+{
+	/** Spawn Box Extents and Num Particles X/Y/Z are set separately (the behaviour before B-050). The grid can be denser or sparser than the fluid at rest. */
+	Manual UMETA(DisplayName = "Manual"),
+	/** The spawn box is sized from Num Particles X/Y/Z: each axis = particles on that axis x the rest spacing (1 / Target Density^(1/3)), clamped to the volume box. The block starts at rest density. */
+	AutoSize UMETA(DisplayName = "Auto Size Spawn Box"),
+	/** Num Particles X/Y/Z follow from Spawn Box Extents: the spawn box (the part inside the volume) is filled at rest density. Resize the box and the particle count follows. */
+	FillSpawnBox UMETA(DisplayName = "Fill Spawn Box"),
+};
+
+/** B-051: an emitter's nozzle in a volume's unscaled local simulation space, after Clamp To Volume. */
+struct FFluidLocalNozzle
+{
+	FVector Origin = FVector::ZeroVector;     // centre of the nozzle
+	FVector AxisU = FVector(0.0, 1.0, 0.0);   // half-size vectors of the cross-section (disc: radius vectors)
+	FVector AxisV = FVector(0.0, 0.0, 1.0);
+	FVector Direction = FVector::ForwardVector; // unit stream direction (local)
+	float Speed = 0.f;                        // Speed of the emitter in local units/s (before the Rate minimum)
+	double Shrink = 1.0;                      // factor the nozzle size was scaled by to fit (1 = not shrunk)
+	bool bClamped = false;                    // moved, shrunk or turned to fit inside the box
+	bool bWasOutside = false;                 // the nozzle centre was outside the box
+};
+
 /**
  * Open faces of the simulation box (B-040). The axes are the volume's local axes (they rotate with the actor): +X is the
  * forward (red) axis, +Z is up. A closed face is a wall that bounces the fluid; an open face lets it flow out: particles
@@ -163,24 +188,29 @@ public:
 
 	// ---------------- Spawning ----------------
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Spawning", meta = (ClampMin = "0.01", UIMin = "1", UIMax = "500",
-		ToolTip = "Half size of the box the particles spawn in. Scale Mode = Scale Everything: unscaled local units like Box Extents (scaled with the actor). Scale Mode = Extend Area: world units, not changed by the actor scale (scaling the volume gives the same fluid more room). Particles are spread evenly over it. Changing it respawns the fluid."))
+	/** B-050: how the spawn box size and the spawn grid are kept in step. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Spawning", meta = (DisplayName = "Spawn Box Sizing",
+		ToolTip = "How the spawn box and the particle grid relate.\nAuto Size Spawn Box (default for new volumes): set Num Particles X/Y/Z and the spawn box sizes itself so the block starts at rest density (each axis = particles on that axis x 1 / Target Density^(1/3)), clamped to the volume box. The spawn box keeps its place: centred stays centred, on the floor stays on the floor. Spawn Box Extents is greyed out (it shows the computed size).\nFill Spawn Box: set Spawn Box Extents (resize the box) and Num Particles X/Y/Z follow, so the box is filled at rest density.\nManual: both are set separately (volumes saved before this option keep Manual); a mismatch gives a Target Density warning in the Output Log.\nWorks the same in both Scale Modes. Changing it respawns the fluid."))
+	EFluidSpawnBoxSizing SpawnBoxSizing = EFluidSpawnBoxSizing::AutoSize;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Spawning", meta = (ClampMin = "0.01", UIMin = "1", UIMax = "500", EditCondition = "SpawnBoxSizing != EFluidSpawnBoxSizing::AutoSize",
+		ToolTip = "Half size of the box the particles spawn in. Greyed out with Spawn Box Sizing = Auto Size Spawn Box (then it shows the size computed from Num Particles X/Y/Z). With Fill Spawn Box, Num Particles X/Y/Z follow from it. Scale Mode = Scale Everything: unscaled local units like Box Extents (scaled with the actor). Scale Mode = Extend Area: world units, not changed by the actor scale (scaling the volume gives the same fluid more room). Particles are spread evenly over it. Changing it respawns the fluid."))
 	FVector SpawnBoxExtents = FVector(10.f);
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Spawning", meta = (
 		ToolTip = "Offset of the spawn box from the centre of the volume, in unscaled local units (at actor scale 1: world units). Scale Mode = Scale Everything: scales with the actor. Scale Mode = Extend Area: the spawn box keeps its relative place in the room it has along each axis (Box Extents minus Spawn Box Extents): centred stays centred, resting on the floor or against a wall stays there, halfway stays halfway. Changing it respawns the fluid."))
 	FVector SpawnBoxOffset = FVector::ZeroVector;
 
 	/** Number of particles along X of the spawn grid. Total particles = X * Y * Z, at most MaxGPUParticles. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Spawning", meta = (DisplayName = "Num Particles X", ClampMin = "1", ClampMax = "262144", UIMin = "1", UIMax = "64",
-		ToolTip = "Particles along X of the spawn grid. Total = X * Y * Z and may not exceed the GPU limit of 262144 (the editor lowers the value you edit if it would). Changing it respawns the fluid."))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Spawning", meta = (DisplayName = "Num Particles X", ClampMin = "1", ClampMax = "262144", UIMin = "1", UIMax = "64", EditCondition = "SpawnBoxSizing != EFluidSpawnBoxSizing::FillSpawnBox",
+		ToolTip = "Particles along X of the spawn grid. Total = X * Y * Z and may not exceed the GPU limit of 262144 (the editor lowers the value you edit if it would). With Spawn Box Sizing = Auto Size Spawn Box the spawn box follows (rest density); greyed out with Fill Spawn Box (then it follows from Spawn Box Extents). Changing it respawns the fluid."))
     int NumParticlesX = 5;
 	/** Number of particles along Y of the spawn grid. */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Spawning", meta = (DisplayName = "Num Particles Y", ClampMin = "1", ClampMax = "262144", UIMin = "1", UIMax = "64",
-		ToolTip = "Particles along Y of the spawn grid. Total = X * Y * Z and may not exceed the GPU limit of 262144 (the editor lowers the value you edit if it would). Changing it respawns the fluid."))
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Spawning", meta = (DisplayName = "Num Particles Y", ClampMin = "1", ClampMax = "262144", UIMin = "1", UIMax = "64", EditCondition = "SpawnBoxSizing != EFluidSpawnBoxSizing::FillSpawnBox",
+		ToolTip = "Particles along Y of the spawn grid. Total = X * Y * Z and may not exceed the GPU limit of 262144 (the editor lowers the value you edit if it would). With Spawn Box Sizing = Auto Size Spawn Box the spawn box follows (rest density); greyed out with Fill Spawn Box (then it follows from Spawn Box Extents). Changing it respawns the fluid."))
     int NumParticlesY = 5;
 	/** Number of particles along Z of the spawn grid. */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Spawning", meta = (DisplayName = "Num Particles Z", ClampMin = "1", ClampMax = "262144", UIMin = "1", UIMax = "64",
-		ToolTip = "Particles along Z of the spawn grid. Total = X * Y * Z and may not exceed the GPU limit of 262144 (the editor lowers the value you edit if it would). Changing it respawns the fluid."))
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Spawning", meta = (DisplayName = "Num Particles Z", ClampMin = "1", ClampMax = "262144", UIMin = "1", UIMax = "64", EditCondition = "SpawnBoxSizing != EFluidSpawnBoxSizing::FillSpawnBox",
+		ToolTip = "Particles along Z of the spawn grid. Total = X * Y * Z and may not exceed the GPU limit of 262144 (the editor lowers the value you edit if it would). With Spawn Box Sizing = Auto Size Spawn Box the spawn box follows (rest density); greyed out with Fill Spawn Box (then it follows from Spawn Box Extents). Changing it respawns the fluid."))
     int NumParticlesZ = 5;
 	/** Read-only: NumParticlesX * Y * Z. */
 	UPROPERTY(VisibleAnywhere, Transient, Category = "Atlas/Spawning", meta = (DisplayName = "Total Particles", ToolTip = "Total number of particles of the spawn grid (Num Particles X * Y * Z). Read only."))
@@ -303,8 +333,13 @@ public:
 	TArray<FFluidCollider> GetLocalColliders(int32* OutNumUnsupported = nullptr) const;
 	/** Active UExternalForceComponents of this world whose region overlaps the volume, in the unscaled local simulation space (B-006). */
 	TArray<FFluidForceGPU> GetLocalForces() const;
-	/** B-039: active UFluidEmitterComponents of this world whose nozzle is inside the volume, in the unscaled local simulation space (schedule not filled in). */
+	/** B-039: active UFluidEmitterComponents of this world that feed this volume (nozzle inside, or B-051 Clamp To Volume target), in the unscaled local simulation space (schedule not filled in). */
 	TArray<FFluidEmitterGPU> GetLocalEmitters() const;
+	/** B-051: the emitter's nozzle (Nozzle placement) in this volume's unscaled local space, clamped into the box when the emitter's Clamp To Volume is on. False if it has no size. */
+	bool GetLocalNozzle(const class UFluidEmitterComponent* Emitter, FFluidLocalNozzle& Out) const;
+	/** B-050: rest spacing of the particles (1 / Target Density^(1/3)), in unscaled local units. */
+	UFUNCTION(BlueprintPure, Category = "Atlas/Spawning", meta = (ToolTip = "Distance between neighbouring particles of the fluid at rest: 1 / Target Density^(1/3), in the volume's unscaled local units (world units in Extend Area). Spawn Box Sizing uses it."))
+	float GetRestSpacing() const;
 	/** B-040: enabled UFluidSinkComponents of this world whose region overlaps the volume, in the unscaled local simulation space (budgets not filled in). */
 	TArray<FFluidSinkGPU> GetLocalSinks() const;
 	/** A world-space acceleration in the unscaled local simulation space: rotated, and divided by the scale when bScaleGravityWithVolume (same rule as GetLocalGravity). */
@@ -321,6 +356,10 @@ private:
 	static constexpr int32 UnsetIntMarker = MIN_int32;
 
 	void FixSubobjectAttachment();
+	/** B-047: register our own child components (Bounds, spawn box, debug spheres) when this volume was added at runtime. */
+	void RegisterOwnedChildren();
+	/** B-050: keep Spawn Box Extents / Offset (Auto Size) or Num Particles (Fill Spawn Box) in step with Spawn Box Sizing. True if anything changed. */
+	bool ApplySpawnBoxSizing();
 	/** True if 1 <= X*Y*Z <= MaxGPUParticles. With bReport, a warning goes to the Output Log, the screen and (editor) a notification. */
 	bool CheckParticleCount(bool bReport) const;
 	void UpdateTotalParticles();

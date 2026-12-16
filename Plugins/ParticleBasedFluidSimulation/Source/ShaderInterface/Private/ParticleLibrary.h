@@ -81,7 +81,10 @@ public:
 private:
 	// Render thread: register the density map and its fluid region with this graph, (re)building them when the particles
 	// or the density settings changed since the last build (B-031). Recreates the texture when the resolution changed.
-	void UpdateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FRDGTextureRef& OutDensityMap, FRDGBufferRef& OutFluidRegion);
+	// B-048: for the Emissive shading model also updates the heat map (OutHeatMap, else a black dummy); WorldTimeSeconds
+	// (the view family's world time) gives the time since the last update.
+	void UpdateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, double WorldTimeSeconds, FRDGTextureRef& OutDensityMap,
+		FRDGBufferRef& OutFluidRegion, FRDGTextureRef& OutHeatMap);
 
 	// Render thread: counting sort of the particles by hash key (B-029): clear + count, prefix sum, reorder every
 	// particle buffer into key order. Needs the transient buffers in FluidMath (created by DispatchFluidMath).
@@ -145,8 +148,14 @@ private:
 	// Bricks of DensityMap that can hold fluid, 6 uints (RenderPrep.usf BuildFluidRegion): FluidMarch clips its rays to
 	// them (empty-space skipping, B-031).
 	TRefCountPtr<FRDGPooledBuffer> FluidRegion;
-	// Size the density map was (re)created with by UpdateDensityMap (0 = not yet).
-	uint32 DensityMapResolution = 0;
+	// Size the density map was (re)created with by UpdateDensityMap (0 = not yet). B-049: texels spread by the box's aspect
+	// ratio (cubic texels), Density Map Resolution^3 in total.
+	FIntVector DensityMapDims = FIntVector::ZeroValue;
+	// B-048: per-texel "heat" of the Emissive shading model (lava), same size as DensityMap, R32F, persistent: high where the
+	// particles move, decaying where they rest. Only allocated while the shading model is Emissive.
+	TRefCountPtr<IPooledRenderTarget> HeatMap;
+	// World time of the last heat update (< 0: none yet).
+	double LastHeatTime = -1.0;
 
 	// B-031: bumped every time DispatchFluidMath changes the particle buffers (simulation step or lookup rebuild).
 	uint64 SimulationVersion = 0;
@@ -161,10 +170,14 @@ private:
 		float SmoothingRadius = 0.f;
 		float SurfaceSmoothing = 0.f;
 		FVector3f LocalExtent = FVector3f::ZeroVector;
+		bool bHeat = false; // B-048
+		float SurfaceThreshold = 0.f; // B-049: the fluid region depends on it
+		float RenderRadius = 0.f;     // B-049: density map kernel radius (follows Target Density)
 		bool operator==(const FDensityMapKey& Other) const
 		{
 			return SimulationVersion == Other.SimulationVersion && Resolution == Other.Resolution && ParticleCapacity == Other.ParticleCapacity
-				&& SmoothingRadius == Other.SmoothingRadius && SurfaceSmoothing == Other.SurfaceSmoothing && LocalExtent == Other.LocalExtent;
+				&& SmoothingRadius == Other.SmoothingRadius && SurfaceSmoothing == Other.SurfaceSmoothing && LocalExtent == Other.LocalExtent
+				&& bHeat == Other.bHeat && SurfaceThreshold == Other.SurfaceThreshold && RenderRadius == Other.RenderRadius;
 		}
 	};
 	FDensityMapKey DensityMapKey;

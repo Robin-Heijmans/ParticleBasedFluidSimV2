@@ -88,7 +88,7 @@ namespace RenderDispatch
             ComputeShader, PassParameters, FComputeShaderUtils::GetGroupCount(Params.DispatchMax - Params.DispatchMin, 8));
     }
 
-    FRDGPassRef GenerateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FRenderPrepParams Params)
+    FRDGPassRef GenerateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FRenderPrepParams Params, bool bHeat)
     {
         RDG_EVENT_SCOPE(GraphBuilder, "Atlas RenderPrep");
     
@@ -97,11 +97,13 @@ namespace RenderDispatch
         *PassParameters = Params;
 
         const FIntVector DispatchCount = FComputeShaderUtils::GetGroupCount(FIntVector(Params.DensityMapSize), 8);
-        TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap);
+        ShaderType::FPermutationDomain Permutation;
+        Permutation.Set<ShaderType::FHeat>(bHeat);
+        TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap, Permutation);
 
         return FComputeShaderUtils::AddPass(
             GraphBuilder,
-            RDG_EVENT_NAME("Execute Atlas RenderPrep"),
+            RDG_EVENT_NAME("Execute Atlas RenderPrep%s", bHeat ? TEXT(" + heat") : TEXT("")),
             ERDGPassFlags::Compute,
             ComputeShader,
             PassParameters,

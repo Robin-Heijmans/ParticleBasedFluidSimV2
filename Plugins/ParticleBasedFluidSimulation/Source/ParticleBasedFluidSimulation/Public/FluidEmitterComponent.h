@@ -5,6 +5,8 @@
 
 #include "FluidEmitterComponent.generated.h"
 
+class UFluidBoundingVolumeComponent;
+
 /** Where an emitter spawns its particles (B-039). */
 UENUM(BlueprintType)
 enum class EFluidEmitterPlacement : uint8
@@ -95,6 +97,11 @@ public:
 		ToolTip = "Shape of the nozzle: a round Disc (Radius) or a Rectangle (Nozzle Extent). The nozzle lies across the arrow, shown as a box in the editor."))
 	EFluidEmitterShape Shape = EFluidEmitterShape::Disc;
 
+	/** B-051: keep the nozzle inside the volume box. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Atlas/Emitter", meta = (DisplayName = "Clamp To Volume", EditCondition = "Placement == EFluidEmitterPlacement::Nozzle", EditConditionHides,
+		ToolTip = "On (default): the nozzle always stays inside its volume's box, half a particle spacing from the walls, so no particle is ever spawned on or outside a wall. Moved outside the box (dragged, by Blueprint, or attached to a moving actor), it keeps emitting from the nearest place inside the wall, pointing inward; a nozzle wider than the box is made smaller. The helper turns orange where the nozzle is clamped (grey: no volume to feed). It feeds one volume: the one its centre is in, else the volume on its own actor / its attach parent, else the nearest volume within half that volume's size.\nOff: the old behaviour: it feeds every volume its centre is inside, exactly as placed (a nozzle poking through a wall piles particles onto the wall)."))
+	bool bClampToVolume = true;
+
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Atlas/Emitter", meta = (ClampMin = "0.01", UIMin = "0.5", UIMax = "100", EditCondition = "Placement == EFluidEmitterPlacement::Nozzle && Shape == EFluidEmitterShape::Disc", EditConditionHides,
 		ToolTip = "Disc nozzle radius, in this component's space (world units when it is not scaled). Should be at least about one particle spacing (1 / Target Density^(1/3) local units, 1.7 at the default 0.2), better 2 to 3."))
 	float Radius = 5.f;
@@ -130,6 +137,14 @@ public:
 	UFUNCTION(BlueprintPure, Category="Atlas/Emitter", meta = (ToolTip = "True while the emitter spawns particles: Enabled, the component is active and the Duration has not run out. (It still stops on its own while the volume's pool is full.)"))
 	bool IsEmitting() const;
 
+	/** B-051: the volume this emitter feeds with Clamp To Volume on (Nozzle placement). None when there is none within reach or Clamp To Volume is off. */
+	UFUNCTION(BlueprintPure, Category="Atlas/Emitter", meta = (ToolTip = "With Clamp To Volume on: the fluid volume this emitter feeds (the one its nozzle is in, else the one on its own actor, else the nearest within reach). None when Clamp To Volume is off, with Volume Face placement, or when no volume is near."))
+	UFluidBoundingVolumeComponent* GetTargetVolume() const;
+
+	/** B-051: true while Clamp To Volume moves, shrinks or turns the nozzle to keep it inside its volume. */
+	UFUNCTION(BlueprintPure, Category="Atlas/Emitter", meta = (ToolTip = "True while Clamp To Volume moves, shrinks or turns the nozzle to keep it inside its volume's box (the editor helper is orange then)."))
+	bool IsNozzleClamped() const;
+
 	/** Bumped by Restart; the volumes reset their count of this emitter when it changes. */
 	uint32 GetRestartCounter() const { return RestartCounter; }
 
@@ -146,6 +161,13 @@ private:
 	/** Sizes the editor helper shapes (nozzle box + arrow). */
 	void UpdateVisualization();
 	void FixSubobjectAttachment(USceneComponent* Child);
+
+	/** B-051: picks the target volume (no caching). */
+	UFluidBoundingVolumeComponent* FindTargetVolume() const;
+
+	// B-051: target volume of the last search and the frame it was made in (GetTargetVolume searches once per frame).
+	mutable TWeakObjectPtr<UFluidBoundingVolumeComponent> CachedTargetVolume;
+	mutable uint64 CachedTargetFrame = MAX_uint64;
 
 	// World time (seconds) when emitting started (BeginPlay / Restart), for Duration.
 	double StartTime = 0.0;
