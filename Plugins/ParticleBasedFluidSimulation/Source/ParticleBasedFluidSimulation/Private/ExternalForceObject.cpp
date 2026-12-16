@@ -93,7 +93,10 @@ void UExternalForceComponent::FixSubobjectAttachment(USceneComponent* Child)
 	// from the Blueprint TEMPLATE component, and levels saved like that load it back. If such a child registers before
 	// this component, USceneComponent::OnRegister tries to attach it to the template and the engine ensures
 	// ("Template Mismatch during attachment"). So this runs before registration too (PostInitProperties, PostLoad).
-	if (IsTemplate() || !Child || Child->GetAttachParent() == this) return;
+	// B-059: only ever re-attach our OWN helpers. A pointer can still lead to the class default object's helper (see
+	// RelinkHelper); attaching that to this instance makes the CDO (a GC root) keep the whole level alive -> "World
+	// Memory Leaks" fatal error when the editor switches maps.
+	if (IsTemplate() || !Child || Child->GetOuter() != this || Child->IsTemplate() || Child->GetAttachParent() == this) return;
 	if (Child->IsRegistered())
 	{
 		Child->AttachToComponent(this, FAttachmentTransformRules::KeepRelativeTransform);
@@ -131,10 +134,13 @@ void UExternalForceComponent::ConfigureHelpers()
 namespace
 {
 	// B-046: find a helper subobject by name when the saved pointer is None.
+	// B-059: also when the pointer leads to a helper that is not ours. Subobject instancing only replaces references to
+	// subobjects OWNED by the archetype; a Blueprint template whose pointer leads to the class default object's helper
+	// passes that CDO helper on to every instance. Our own default subobject with the same name always exists.
 	template <class T>
 	void RelinkHelper(UObject* Outer, TObjectPtr<T>& Ptr, const TCHAR* Name)
 	{
-		if (!Ptr)
+		if (!Ptr || Ptr->GetOuter() != Outer)
 		{
 			Ptr = FindObjectFast<T>(Outer, FName(Name));
 		}
@@ -196,6 +202,7 @@ void UExternalForceComponent::PostInitProperties()
 	// New instances (Blueprint construction, SpawnActor): the subobjects' properties were just copied from the template.
 	if (!HasAnyFlags(RF_NeedLoad))
 	{
+		RelinkHelpers(/*bCreateMissing*/ false); // B-059: drop pointers to the template's / CDO's helpers first
 		FixSubobjectAttachments();
 	}
 }
