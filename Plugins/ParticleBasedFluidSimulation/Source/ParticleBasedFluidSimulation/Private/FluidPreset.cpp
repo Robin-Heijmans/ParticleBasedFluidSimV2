@@ -81,6 +81,9 @@ bool UFluidPreset::GetBuiltIn(EFluidPresetType Type, FFluidSimSettings& OutSimul
 		OutLook.ShadingModel = EFluidShadingModel::Scattering;
 		OutLook.Roughness = 0.3f;
 		OutLook.ScatteringColor = FLinearColor(0.05f, 0.016f, 0.0015f);
+		// B-058: honey flows in smooth, broad folds, not in the fine ripples of water.
+		OutLook.FlowRipples = 0.5f;
+		OutLook.FlowRippleSize = 5.f;
 		return true;
 
 	case EFluidPresetType::Lava:

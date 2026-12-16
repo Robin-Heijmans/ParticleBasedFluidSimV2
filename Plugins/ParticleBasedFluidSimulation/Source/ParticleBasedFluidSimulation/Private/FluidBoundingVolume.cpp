@@ -749,6 +749,8 @@ void UFluidBoundingVolumeComponent::InitializeParticles()
     SpawnedWith = GetSpawnParams();
     CPUEmitterStates.Reset(); // B-039: the CPU emitters start over with the new particles
     CPUSinkStates.Reset();    // B-040
+    CPUWaveState = FFluidWaveMakerState(); // B-057
+    CPUWaveFace = FluidWaveFaceNone;
     // Too many particles: spawn none (the GPU buffers are refused too, with a warning in RequestGPUBuffers).
     // B-039 Start Empty: no spawn box particles, only emitters fill the pool.
     const bool bValidCount = !bStartEmpty && CheckParticleCount(/*bReport*/ false);
@@ -895,7 +897,9 @@ void UFluidBoundingVolumeComponent::TickComponent(float DeltaTime, ELevelTick Ti
         {
             FluidScheduleSink(Sink, CPUSinkStates.FindOrAdd(Sink.Id), NumSteps);
         }
-        Simulation->SetOpenFaces(OpenFaces.ToMask());
+        // B-057: the wave maker's paddle face is always a wall (same as MakeGPUSettings).
+        const FFluidWaveMakerGPU LocalWaveMaker = GetLocalWaveMaker();
+        Simulation->SetOpenFaces(OpenFaces.ToMask() & (LocalWaveMaker.IsActive() ? ~(1u << LocalWaveMaker.Face) : ~0u));
         if (NumSteps > 0)
         {
             Simulation->SetFrameInputs(Colliders, GetLocalForces(), Sinks);
@@ -922,6 +926,8 @@ void UFluidBoundingVolumeComponent::TickComponent(float DeltaTime, ELevelTick Ti
             const uint32 Parts = FluidSpeedSubsteps(FMath::Max(Simulation->ComputeMaxSpeed(), EmitterSpeed) * 1.15f, Settings.SmoothingRadius);
             for (uint32 Part = 0; Part < Parts; Part++)
             {
+                // B-057: the box walls of this part (wave maker paddle), same clock rule as FParticleBuffers.
+                Simulation->SetWallMotion(FluidAdvanceWaveMaker(LocalWaveMaker, CPUWaveFace, CPUWaveState, FluidFixedTimeStep / float(Parts)));
                 Simulation->StepSimulation(FluidFixedTimeStep / float(Parts), LocalGravity, Step, Part == 0);
                 Simulation->ResolveColliders(Colliders);
             }
@@ -1468,6 +1474,23 @@ TArray<FFluidEmitterGPU> UFluidBoundingVolumeComponent::GetLocalEmitters() const
         Emitters.Add(E);
     }
     return Emitters;
+}
+
+FFluidWaveMakerGPU UFluidBoundingVolumeComponent::GetLocalWaveMaker() const
+{
+    FFluidWaveMakerGPU Out;
+    if (!WaveMaker.bEnabled || !Bounds) return Out;
+    const uint32 Face = static_cast<uint32>(WaveMaker.Face);
+    if (Face >= 6u) return Out;
+    // Local units already (like every simulation length). The paddle may travel at most 40% of the box along its axis.
+    const float AxisSize = 2.f * float(Bounds->GetUnscaledBoxExtent()[Face / 2u]);
+    Out.Face = Face;
+    Out.Stroke = FMath::Clamp(WaveMaker.Stroke, 0.f, 0.4f * AxisSize);
+    Out.Period = FMath::Max(WaveMaker.Period, 0.1f);
+    Out.Irregularity = FMath::Clamp(WaveMaker.Irregularity, 0.f, 1.f);
+    Out.StartUpTime = FMath::Max(WaveMaker.StartUpTime, 0.f);
+    if (!Out.IsActive()) Out.Face = FluidWaveFaceNone;
+    return Out;
 }
 
 TArray<FFluidSinkGPU> UFluidBoundingVolumeComponent::GetLocalSinks() const

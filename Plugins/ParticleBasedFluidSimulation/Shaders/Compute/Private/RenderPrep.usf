@@ -52,6 +52,29 @@ float HeatDeltaTime;
 float HeatRiseTime;
 float HeatCoolTime;
 
+// Flow detail (B-058, ComputeFlow with ATLAS_RENDERPREP_FLOW = 1, non-Emissive shading only): density-weighted mean
+// particle velocity (local units/s, xyz; w unused) per texel of a half-resolution flow map. FluidMarch.usf
+// FlowRippleNormal advects flow-aligned surface ripples with it, so moving water and honey read as flowing and still fluid
+// stays calm. Rewritten on every rebuild (no history).
+#ifndef ATLAS_RENDERPREP_FLOW
+#define ATLAS_RENDERPREP_FLOW 0
+#endif
+RWTexture3D<float4> FlowMap;
+uint3 FlowMapSize;
+// The density map before the blur (full resolution) and the surface level (raw density), to skip the deep inside.
+Texture3D<float> FlowDensity;
+float FlowSurfaceThreshold;
+
+// B-055: EFluidOpenFace bits (FluidGPUSettings.h, same as OPEN_FACE_* in FluidMath.usf). Closed walls mirror the liquid
+// (B-045), open faces do not.
+uint OpenFaces;
+#define RP_OPEN_FACE_POS_X 1u
+#define RP_OPEN_FACE_NEG_X 2u
+#define RP_OPEN_FACE_POS_Y 4u
+#define RP_OPEN_FACE_NEG_Y 8u
+#define RP_OPEN_FACE_POS_Z 16u
+#define RP_OPEN_FACE_NEG_Z 32u
+
 // B-031: one flag per RENDERPREP_BRICK^3 texels (= one thread group of Compute). 0: no particle reaches the brick.
 StructuredBuffer<uint> BrickOccupancy;
 RWStructuredBuffer<uint> RWBrickOccupancy;
@@ -70,8 +93,35 @@ float SpikyKernelPow2(float dst, float radius)
 	return 0;
 }
 
-// Returns the SPH density at pos; MeanSpeed (ATLAS_RENDERPREP_HEAT only) = density-weighted mean particle speed there.
-float CalcDensity(float3 pos, out float MeanSpeed)
+// B-055: fraction of the density kernel (spiky (h-r)^2, h = RenderRadius) that lies inside the box at pos. Same maths as
+// FluidMath.usf AddBoxWall / BoxWallBoundary (B-045) for the simulation's density kernel: per closed wall the part in
+// front of a flat wall at distance d (x = d / h, s = 1 - x): 1 - s^4 (1.25 - 0.75 s), 0.5 on the wall; edges and corners
+// multiply (exact in a corner). Open faces (B-040) are not walls. Since B-045 the simulation treats the space behind a
+// closed wall as mirrored liquid, so the particles no longer crowd the walls; the density map divides by this fraction
+// too, so the drawn surface stays level into the walls and corners instead of drooping where half the kernel is cut off.
+float KernelKeep(float Distance)
+{
+    const float s = saturate(1.0 - max(Distance, 0.0) / RenderRadius);
+    const float s2 = s * s;
+    return 1.0 - s2 * s2 * (1.25 - 0.75 * s);
+}
+float InsideKernelFraction(float3 pos)
+{
+    const float3 ToMin = pos - Bounds.MinBounds;
+    const float3 ToMax = Bounds.MaxBounds - pos;
+    float Inside = 1.0;
+    if ((OpenFaces & RP_OPEN_FACE_NEG_X) == 0u) Inside *= KernelKeep(ToMin.x);
+    if ((OpenFaces & RP_OPEN_FACE_POS_X) == 0u) Inside *= KernelKeep(ToMax.x);
+    if ((OpenFaces & RP_OPEN_FACE_NEG_Y) == 0u) Inside *= KernelKeep(ToMin.y);
+    if ((OpenFaces & RP_OPEN_FACE_POS_Y) == 0u) Inside *= KernelKeep(ToMax.y);
+    if ((OpenFaces & RP_OPEN_FACE_NEG_Z) == 0u) Inside *= KernelKeep(ToMin.z);
+    if ((OpenFaces & RP_OPEN_FACE_POS_Z) == 0u) Inside *= KernelKeep(ToMax.z);
+    return Inside; // >= 1/8
+}
+
+// Returns the SPH density at pos; MeanSpeed (ATLAS_RENDERPREP_HEAT only) = density-weighted mean particle speed there;
+// MeanVelocity (ATLAS_RENDERPREP_FLOW only) = density-weighted mean particle velocity there.
+float CalcDensity(float3 pos, out float MeanSpeed, out float3 MeanVelocity)
 {
     // Cell size = smoothing radius >= RenderRadius, so only the 27 cells around pos can hold neighbours. Of those, skip
     // the cells whose nearest point is further than RenderRadius away (same result, most of the cells with a small radius).
@@ -83,6 +133,7 @@ float CalcDensity(float3 pos, out float MeanSpeed)
 
     float density = 0.0f;
     float speedSum = 0.0f;
+    float3 velocitySum = 0.0f;
 
     for (int cellOffset = 0; cellOffset < 27; cellOffset++) {
         const int3 o = offsets3D[cellOffset];
@@ -102,13 +153,20 @@ float CalcDensity(float3 pos, out float MeanSpeed)
                 float distance = sqrt(sqrDistance);
                 const float w = SpikyKernelPow2(distance, RenderRadius); // assuming mass = 1.0f
                 density += w;
+#if ATLAS_RENDERPREP_HEAT || ATLAS_RENDERPREP_FLOW
+                const float3 v = Velocities[i];
+#endif
 #if ATLAS_RENDERPREP_HEAT
-                speedSum += w * length(Velocities[i]);
+                speedSum += w * length(v);
+#endif
+#if ATLAS_RENDERPREP_FLOW
+                velocitySum += w * v;
 #endif
             }
         }
     }
     MeanSpeed = density > 0 ? speedSum / density : 0;
+    MeanVelocity = density > 0 ? velocitySum / density : 0;
     return density;
 }
 
@@ -169,8 +227,11 @@ void Compute(
     // Texel centre -> [0, 1]^3 -> unscaled local simulation box (same space as Positions).
     // FluidMarch.usf SampleDensity uses the inverse of this mapping.
     const float3 UVW = (float3(DispatchThreadId) + 0.5) / float3(DensityMapSize);
+    const float3 pos = lerp(Bounds.MinBounds, Bounds.MaxBounds, UVW);
     float meanSpeed;
-    const float density = CalcDensity(lerp(Bounds.MinBounds, Bounds.MaxBounds, UVW), meanSpeed);
+    float3 meanVelocity;
+    // B-055: corrected for the part of the kernel the closed walls cut off (mirrored liquid, as in the simulation).
+    const float density = CalcDensity(pos, meanSpeed, meanVelocity) / InsideKernelFraction(pos);
 
     DensityMap[DispatchThreadId] = density;
 
@@ -184,11 +245,52 @@ void Compute(
 }
 
 // ---------
+// ComputeFlow (B-058): one thread per flow map texel (half the density map's resolution per axis). The mean velocity of
+// the particles around the texel centre, with the density map's kernel. Texels in a density brick no particle reaches: 0.
+// The flow map is only read near the fluid surface (FluidMarch.usf FlowRippleNormal, a texel or two inside it), so texels
+// that are inside the fluid with fluid FLOW_INTERIOR_TEXELS flow texels away along every axis are written 0 without the
+// particle gather (most of a deep pool). The box walls do not count as a surface (the neighbours are clamped into the map).
+// ---------
+#define FLOW_INTERIOR_TEXELS 3
+bool FlowTexelInside(int3 FlowTexel)
+{
+    const int3 T = clamp(FlowTexel * 2, 0, int3(DensityMapSize) - 1);
+    return FlowDensity.Load(int4(T, 0)) > FlowSurfaceThreshold;
+}
+[numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
+void ComputeFlow(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+    if (any(DispatchThreadId >= FlowMapSize)) return;
+    const float3 UVW = (float3(DispatchThreadId) + 0.5) / float3(FlowMapSize);
+    const uint3 Texel = min(uint3(UVW * float3(DensityMapSize)), DensityMapSize - 1);
+    if (BrickOccupancy[BrickIndex(Texel / RENDERPREP_BRICK)] == 0u)
+    {
+        FlowMap[DispatchThreadId] = 0;
+        return;
+    }
+    const int3 C = int3(DispatchThreadId);
+    const int R = FLOW_INTERIOR_TEXELS;
+    if (FlowTexelInside(C) && FlowTexelInside(C + int3(R, 0, 0)) && FlowTexelInside(C - int3(R, 0, 0))
+        && FlowTexelInside(C + int3(0, R, 0)) && FlowTexelInside(C - int3(0, R, 0))
+        && FlowTexelInside(C + int3(0, 0, R)) && FlowTexelInside(C - int3(0, 0, R)))
+    {
+        FlowMap[DispatchThreadId] = 0;
+        return;
+    }
+    float meanSpeed;
+    float3 meanVelocity;
+    CalcDensity(lerp(Bounds.MinBounds, Bounds.MaxBounds, UVW), meanSpeed, meanVelocity);
+    FlowMap[DispatchThreadId] = float4(meanVelocity, 0);
+}
+
+// ---------
 // Blur: one axis of a separable Gaussian over the density map (SourceDensity -> DensityMap).
 // Render only: the simulation never reads the density map. Smooths the bump every particle leaves in
 // the iso-surface, so the water surface reads as one continuous body instead of a pile of balls.
-// Texels outside the map repeat the edge texel, so fluid resting on a box wall keeps touching it
-// (zero padding would pull the surface away from the floor and walls).
+// Texels outside the map mirror the ones inside (B-055), so fluid resting on a box wall keeps touching it (zero padding
+// would pull the surface away from the floor and walls). Mirroring matches the simulation's wall model (B-045: the liquid
+// continues as its mirror image behind a closed wall); repeating the edge texel instead gave that one texel the weight of
+// every tap beyond the wall, so any small dip right at a wall was spread over the whole blur width (a visible droop).
 // ---------
 Texture3D<float> SourceDensity;
 int3 BlurAxis;
@@ -206,7 +308,12 @@ void Blur(uint3 DispatchThreadId : SV_DispatchThreadID)
     float WeightSum = 0;
     for (int i = -BlurRadius; i <= BlurRadius; i++)
     {
-        const int3 P = clamp(Centre + BlurAxis * i, 0, int3(DensityMapSize) - 1);
+        // Mirror about the box faces (texel -1 -> 0, -2 -> 1, Size -> Size - 1), then clamp for blur radii beyond the map.
+        int3 P = Centre + BlurAxis * i;
+        const int3 Last = int3(DensityMapSize) - 1;
+        P = P ^ (P >> 31);                         // negative: -P - 1 (bitwise not)
+        P = Last - ((Last - P) ^ ((Last - P) >> 31)); // beyond the end: mirrored back
+        P = clamp(P, 0, int3(DensityMapSize) - 1);
         const float W = exp(-(i * i) * InvTwoSigmaSq);
         WeightSum += W;
         Sum += SourceDensity.Load(int4(P, 0)) * W;

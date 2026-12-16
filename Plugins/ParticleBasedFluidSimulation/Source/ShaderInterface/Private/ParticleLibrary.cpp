@@ -39,6 +39,11 @@ namespace AtlasRenderLook
     constexpr float HeatCoolTime = 1.5f;
     // Longest time step of one heat update (the volume was off screen, a hitch): the heat moves at most this far at once.
     constexpr double HeatMaxDeltaTime = 0.25;
+
+    // B-058 flow ripples: tangential flow speed (local units/s, in smoothing radii per second) at which they start to show /
+    // reach full strength. Settled fluid jitters and a gently sloshing pool moves below the lower end, so they stay smooth.
+    constexpr float FlowSlowSpeed = 1.5f;  // x SmoothingRadius per second
+    constexpr float FlowFastSpeed = 6.0f;  // x SmoothingRadius per second
 }
 
 // B-049: kernel radius of the density map (RenderPrep.usf RenderRadius): RenderRadiusSpacings rest particle spacings, but at
@@ -388,6 +393,11 @@ void FParticleBuffers::DispatchFluidMath(FRDGBuilder& GraphBuilder, FGlobalShade
     FluidMath.ViscosityStrength     = GPUSettings.ViscosityStrength;
     FluidMath.PenetrationStrength   = GPUSettings.PenetrationStrength;
     FluidMath.FluidBounds           = UBFluidBounds;
+    // B-057: resting walls = the box; the wave maker moves its paddle face per step part below.
+    FluidMath.WallMin               = -GPUSettings.LocalExtent;
+    FluidMath.WallMax               = GPUSettings.LocalExtent;
+    FluidMath.WallMinVelocity       = FVector3f::ZeroVector;
+    FluidMath.WallMaxVelocity       = FVector3f::ZeroVector;
 
     // Colliders were gathered and transformed into the unscaled local simulation space on the game thread
     // (MakeGPUSettings -> GetLocalColliders, same data the CPU solver uses). No world/UObject access here.
@@ -517,6 +527,8 @@ void FParticleBuffers::DispatchFluidMath(FRDGBuilder& GraphBuilder, FGlobalShade
     Viscosity.ViscosityPrepare = 0u;
     Viscosity.ViscosityLastPass = 0u;
     Viscosity.OpenFaces = GPUSettings.OpenFaces;
+    Viscosity.WallMin = FluidMath.WallMin;
+    Viscosity.WallMax = FluidMath.WallMax;
 
     // B-030: several fixed steps per frame when the frame took longer than one step (FFluidExtention::AdvanceClock).
     const uint32 NumSteps = FMath::Max<uint32>(GPUSettings.NumSubsteps, 1u);
@@ -535,6 +547,17 @@ void FParticleBuffers::DispatchFluidMath(FRDGBuilder& GraphBuilder, FGlobalShade
         if (bFirstPart)
         {
             EmitParticlesForStep(GraphBuilder, GlobalShaderMap, Step, SpawnsSRV);
+        }
+        // B-057: the walls of this part (wave maker paddle). Without a wave maker: the box, unchanged.
+        if (GPUSettings.WaveMaker.IsActive() || WaveFace != FluidWaveFaceNone)
+        {
+            const FFluidWallMotion Walls = FluidAdvanceWaveMaker(GPUSettings.WaveMaker, WaveFace, WaveState, SubstepTime);
+            FluidMath.WallMin = -GPUSettings.LocalExtent + Walls.MinShift;
+            FluidMath.WallMax = GPUSettings.LocalExtent + Walls.MaxShift;
+            FluidMath.WallMinVelocity = Walls.MinVelocity;
+            FluidMath.WallMaxVelocity = Walls.MaxVelocity;
+            Viscosity.WallMin = FluidMath.WallMin;
+            Viscosity.WallMax = FluidMath.WallMax;
         }
         FluidMathDispatch::ExternalForces(GraphBuilder, GlobalShaderMap, FluidMath);
         // B-040: sinks / open faces remove particles in CountCells (dead key), the reorder compacts the pool.
@@ -666,7 +689,7 @@ void FParticleBuffers::BuildSpatialLookup(FRDGBuilder& GraphBuilder, FGlobalShad
 }
 
 void FParticleBuffers::UpdateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, double WorldTimeSeconds, FRDGTextureRef& OutDensityMap,
-    FRDGBufferRef& OutFluidRegion, FRDGTextureRef& OutHeatMap)
+    FRDGBufferRef& OutFluidRegion, FRDGTextureRef& OutHeatMap, FRDGTextureRef& OutFlowMap)
 {
     const uint32 Resolution = FMath::Clamp<uint32>(GPUSettings.DensityMapResolution, 16, 256);
     const FIntVector Dims = AtlasDensityMapDims(Resolution, GPUSettings.LocalExtent);
@@ -684,6 +707,9 @@ void FParticleBuffers::UpdateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShader
     Key.LocalExtent = GPUSettings.LocalExtent;
     // B-048: only the Emissive shading model (lava) uses the heat map.
     Key.bHeat = GPUSettings.ShadingModel == 2u;
+    // B-058: the flow map, for Flow Ripples on the non-Emissive shading models.
+    Key.bFlow = GPUSettings.ShadingModel != 2u && GPUSettings.FlowRipples > 0.f;
+    Key.OpenFaces = GPUSettings.OpenFaces; // B-055: the wall correction depends on it
     Key.SurfaceThreshold = AtlasRenderLook::SurfaceFill / FMath::Max(GPUSettings.DensityMultiplier, 1e-6f);
     Key.RenderRadius = AtlasRenderRadius(GPUSettings, TexelSize);
 
@@ -737,6 +763,27 @@ void FParticleBuffers::UpdateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShader
     if (bClearHeat)
     {
         AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(FRDGTextureUAVDesc(OutHeatMap)), 0.f);
+    }
+
+    // B-058 flow map: half the density map's resolution per axis (the velocity field is smooth), written completely by
+    // every rebuild. Released when not used.
+    const FIntVector FlowDims((Dims.X + 1) / 2, (Dims.Y + 1) / 2, (Dims.Z + 1) / 2);
+    if (!Key.bFlow)
+    {
+        FlowMap.SafeRelease();
+        OutFlowMap = GSystemTextures.GetVolumetricBlackDummy(GraphBuilder);
+    }
+    else if (!FlowMap.IsValid() || FlowMap->GetDesc().GetSize() != FlowDims)
+    {
+        const FRDGTextureDesc Desc = FRDGTextureDesc::Create3D(FlowDims, PF_FloatRGBA, FClearValueBinding::Black,
+            TexCreate_ShaderResource | TexCreate_UAV);
+        OutFlowMap = GraphBuilder.CreateTexture(Desc, TEXT("Atlas FlowMap"));
+        FlowMap = GraphBuilder.ConvertToExternalTexture(OutFlowMap);
+        bRebuild = true;
+    }
+    else
+    {
+        OutFlowMap = GraphBuilder.RegisterExternalTexture(FlowMap);
     }
 
     // B-031: the particles have not moved since the last build (no simulation step, or another view of this frame).
@@ -800,6 +847,7 @@ void FParticleBuffers::UpdateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShader
         RenderPrep.FluidVolume = UBFluidVolume;
         RenderPrep.DensityMap = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(Raw));
         RenderPrep.DensityMapSize = MapSize;
+        RenderPrep.OpenFaces = GPUSettings.OpenFaces; // B-055: closed walls mirror the liquid, open faces do not
         if (Key.bHeat)
         {
             // B-048: the current velocity half is in the same (sorted) order as PredictedPositions.
@@ -812,6 +860,27 @@ void FParticleBuffers::UpdateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShader
             RenderPrep.HeatCoolTime = AtlasRenderLook::HeatCoolTime;
         }
         RenderDispatch::GenerateDensityMap(GraphBuilder, GlobalShaderMap, RenderPrep, Key.bHeat);
+    }
+
+    // 2b. B-058: the flow map (mean particle velocity, half resolution) for the flow ripples.
+    if (Key.bFlow)
+    {
+        FRenderFlowParams Flow;
+        Flow.FluidBounds = UBFluidBounds;
+        Flow.PredictedPositions = GraphBuilder.CreateSRV(PredictedPositionsRef);
+        Flow.Velocities = GraphBuilder.CreateSRV(VelocitiesRef); // same (sorted) order as PredictedPositions
+        Flow.SpatialOffsets = GraphBuilder.CreateSRV(SpatialOffsetsRef);
+        Flow.BrickOccupancy = GraphBuilder.CreateSRV(OccupancyRef);
+        Flow.ParticleCapacity = GPUSettings.ParticleCapacity;
+        Flow.SmoothingRadius = GPUSettings.SmoothingRadius;
+        Flow.RenderRadius = RenderRadius;
+        Flow.BrickCount = PrepBrickCount;
+        Flow.DensityMapSize = MapSize;
+        Flow.FlowMap = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(OutFlowMap));
+        Flow.FlowMapSize = FUintVector3(OutFlowMap->Desc.GetSize());
+        Flow.FlowDensity = GraphBuilder.CreateSRV(FRDGTextureSRVDesc(Raw));
+        Flow.FlowSurfaceThreshold = Key.SurfaceThreshold;
+        RenderDispatch::GenerateFlowMap(GraphBuilder, GlobalShaderMap, Flow);
     }
 
     // 3. Smooth: Raw -> DensityMap -> Raw -> DensityMap.
@@ -907,8 +976,9 @@ void FParticleBuffers::DispatchFluidRender(FRDGBuilder& GraphBuilder, FGlobalSha
     FRDGTextureRef DensityMapRef = nullptr;
     FRDGBufferRef FluidRegionRef = nullptr;
     FRDGTextureRef HeatMapRef = nullptr;
+    FRDGTextureRef FlowMapRef = nullptr;
     const double WorldTime = InView.Family ? double(InView.Family->Time.GetWorldTimeSeconds()) : 0.0;
-    UpdateDensityMap(GraphBuilder, GlobalShaderMap, WorldTime, DensityMapRef, FluidRegionRef, HeatMapRef);
+    UpdateDensityMap(GraphBuilder, GlobalShaderMap, WorldTime, DensityMapRef, FluidRegionRef, HeatMapRef, FlowMapRef);
 
     // Render
     FFluidMarchParams FluidParams;
@@ -950,6 +1020,35 @@ void FParticleBuffers::DispatchFluidRender(FRDGBuilder& GraphBuilder, FGlobalSha
     FluidParams.CrustScale = GPUSettings.CrustScale;
     FluidParams.CrustColor = GPUSettings.CrustColor;
     FluidParams.FlowSpeed = GPUSettings.FlowSpeed;
+    // B-038 surface waves: in the plane at right angles to gravity (local space), so a rotated volume still gets level
+    // waves. Tangent = local X projected onto that plane (local Y if X is nearly vertical). Dispersion uses |gravity|.
+    {
+        const float GravitySize = GPUSettings.GravityLocal.Size();
+        const FVector3f Up = GravitySize > UE_KINDA_SMALL_NUMBER ? -GPUSettings.GravityLocal / GravitySize : FVector3f(0.f, 0.f, 1.f);
+        FVector3f Tangent = FVector3f(1.f, 0.f, 0.f) - Up * Up.X;
+        if (Tangent.SizeSquared() < 0.01f) Tangent = FVector3f(0.f, 1.f, 0.f) - Up * Up.Y;
+        Tangent.Normalize();
+        FluidParams.WavesEnabled = GPUSettings.bWaves && GPUSettings.ShadingModel != 2u ? 1u : 0u;
+        FluidParams.WaveAmplitude = GPUSettings.WaveAmplitude;
+        FluidParams.WaveLength = GPUSettings.WaveLength;
+        FluidParams.WaveSpeed = GPUSettings.WaveSpeed;
+        FluidParams.WaveDirection = FVector2f(FMath::Cos(GPUSettings.WaveDirection), FMath::Sin(GPUSettings.WaveDirection));
+        FluidParams.WaveChoppiness = GPUSettings.WaveChoppiness;
+        FluidParams.WaveGravity = GravitySize > UE_KINDA_SMALL_NUMBER ? GravitySize : 98.1f;
+        FluidParams.WaveUp = Up;
+        FluidParams.WaveTangent = Tangent;
+        FluidParams.WaveBitangent = FVector3f::CrossProduct(Up, Tangent);
+        FluidParams.OpenFaces = GPUSettings.OpenFaces;
+    }
+    // B-058 flow ripples (the flow map is a black dummy when they are off: FlowRipples is 0 then).
+    {
+        const bool bFlow = GPUSettings.ShadingModel != 2u && GPUSettings.FlowRipples > 0.f;
+        const float H = GPUSettings.SmoothingRadius;
+        FluidParams.FlowRipples = bFlow ? GPUSettings.FlowRipples : 0.f;
+        FluidParams.FlowRippleSize = GPUSettings.FlowRippleSize;
+        FluidParams.FlowSpeedRange = FVector2f(AtlasRenderLook::FlowSlowSpeed * H, AtlasRenderLook::FlowFastSpeed * H);
+        FluidParams.FlowMap = GraphBuilder.CreateSRV(FRDGTextureSRVDesc(FlowMapRef));
+    }
 
     RenderDispatch::Raymarch(GraphBuilder, GlobalShaderMap, FluidParams, FluidDepthOut != nullptr);
     // Copy back only the pixels the raymarch wrote (the volume's screen rectangle, inside this view's rect): other

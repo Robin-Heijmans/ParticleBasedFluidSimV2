@@ -273,6 +273,116 @@ inline bool FluidOutsideOpenFace(uint32 OpenFaces, const FVector3f& P, const FVe
 		|| ((OpenFaces & FluidOpenFace_PosZ) && P.Z > MaxBounds.Z) || ((OpenFaces & FluidOpenFace_NegZ) && P.Z < MinBounds.Z);
 }
 
+// ---------
+// Wave maker (B-057): a paddle (piston) that moves one face of the box in and out, like the wave paddle of a test basin.
+// It pushes real waves into the fluid: they travel across the volume, reflect off the closed walls, run up slopes and
+// colliders, break when they get steep and wash out through open faces. The paddle face is a moving wall: both solvers use
+// WallMin / WallMax (the box with the paddle face moved in by the current stroke) instead of the box for the wall clamp,
+// the B-045 wall mirror, the wall friction ghosts and the wall limit of the viscosity, and the wall's velocity for the
+// bounce. Open faces and the kill test keep the box. Off (Face = FluidWaveFaceNone) the walls are exactly the box.
+// ---------
+
+/** FFluidWaveMakerGPU::Face when there is no wave maker. Other values: EFluidVolumeFace (0 +X, 1 -X, 2 +Y, 3 -Y, 4 +Z, 5 -Z). */
+static constexpr uint32 FluidWaveFaceNone = 0xFFu;
+
+/** Wave maker of a volume (UFluidBoundingVolumeComponent::WaveMaker), in the volume's unscaled local units. */
+struct FFluidWaveMakerGPU
+{
+	uint32 Face = FluidWaveFaceNone;  // paddle face (EFluidVolumeFace index; also its EFluidOpenFace bit: 1 << Face)
+	float Stroke = 0.f;               // peak-to-peak paddle travel (local units); the paddle moves between the face and Stroke inside it
+	float Period = 2.f;               // seconds per wave
+	float Irregularity = 0.f;         // 0 = one regular wave train, 1 = a mix of three periods (irregular sea)
+	float StartUpTime = 2.f;          // seconds over which the stroke grows from 0 (no shock at the start)
+
+	bool IsActive() const { return Face < 6u && Stroke > 0.f && Period > 0.f; }
+};
+
+/** Per-solver state of the wave maker: its clock and the paddle position of the last step. */
+struct FFluidWaveMakerState
+{
+	double Time = 0.0;
+	float Offset = 0.f;   // paddle position: distance from the face into the box (local units)
+};
+
+/**
+ * The box walls as the simulation sees them in one step: WallMin = -LocalExtent + MinShift, WallMax = LocalExtent + MaxShift
+ * (a paddle on a Neg face moves MinShift up, on a Pos face MaxShift down), and the velocity of the min / max wall of each
+ * axis along that axis (local units/s). All zero without a wave maker.
+ */
+struct FFluidWallMotion
+{
+	FVector3f MinShift = FVector3f::ZeroVector;
+	FVector3f MaxShift = FVector3f::ZeroVector;
+	FVector3f MinVelocity = FVector3f::ZeroVector;
+	FVector3f MaxVelocity = FVector3f::ZeroVector;
+};
+
+/**
+ * Paddle position (distance into the box) at Time seconds after the wave maker started. Regular: Stroke * (1 - cos(wt)) / 2,
+ * so it starts at the face at rest. Irregular: a weighted mix of three such motions (periods x1, x0.707, x1.382, weights
+ * summing to 1), never outside [0, Stroke]. Times the start-up ramp (smoothstep over StartUpTime).
+ */
+inline float FluidWaveMakerOffset(const FFluidWaveMakerGPU& W, double Time)
+{
+	if (!W.IsActive() || Time <= 0.0) return 0.f;
+	const double I = FMath::Clamp(double(W.Irregularity), 0.0, 1.0);
+	const double Ratios[3] = { 1.0, 0.7071, 1.382 };
+	const double Weights[3] = { 1.0 - 0.55 * I, 0.3 * I, 0.25 * I };
+	double Sum = 0.0;
+	for (int32 i = 0; i < 3; i++)
+	{
+		if (Weights[i] > 0.0)
+		{
+			Sum += Weights[i] * 0.5 * (1.0 - FMath::Cos(UE_DOUBLE_TWO_PI * Time / (double(W.Period) * Ratios[i])));
+		}
+	}
+	const double X = W.StartUpTime > 0.f ? FMath::Clamp(Time / double(W.StartUpTime), 0.0, 1.0) : 1.0;
+	const double Ramp = X * X * (3.0 - 2.0 * X);
+	return float(double(W.Stroke) * Ramp * Sum);
+}
+
+/**
+ * Advances the wave maker by one step (or speed-substep part) of Dt seconds and returns the walls for it: the paddle
+ * position at the end of the step and its mean velocity over the step. The paddle never moves faster than 1.5x the fastest
+ * the motion needs, so a setting changed while playing (stroke, period, face, on/off) moves it there smoothly instead of
+ * jumping into the fluid. Shared by the GPU path (FParticleBuffers, render thread) and the CPU reference solver.
+ */
+inline FFluidWallMotion FluidAdvanceWaveMaker(const FFluidWaveMakerGPU& W, uint32& LastFace, FFluidWaveMakerState& State, float Dt)
+{
+	FFluidWallMotion Motion;
+	if (!W.IsActive())
+	{
+		// Off: the paddle snaps back to the face (moving away from the fluid is always safe).
+		State = FFluidWaveMakerState();
+		LastFace = FluidWaveFaceNone;
+		return Motion;
+	}
+	if (LastFace != W.Face)
+	{
+		State = FFluidWaveMakerState(); // another face: start there from the face
+		LastFace = W.Face;
+	}
+	if (Dt <= 0.f) return Motion;
+	State.Time += Dt;
+	const float Target = FluidWaveMakerOffset(W, State.Time);
+	const float MaxStep = 1.5f * UE_PI * W.Stroke / (0.7071f * W.Period) * Dt + (W.StartUpTime > 0.f ? 1.5f * W.Stroke / W.StartUpTime * Dt : 0.f);
+	const float Offset = FMath::Clamp(Target, State.Offset - MaxStep, State.Offset + MaxStep);
+	const float Speed = (Offset - State.Offset) / Dt;
+	State.Offset = Offset;
+	const int32 Axis = int32(W.Face / 2u);
+	if (W.Face % 2u == 0u)
+	{
+		Motion.MaxShift[Axis] = -Offset;
+		Motion.MaxVelocity[Axis] = -Speed;
+	}
+	else
+	{
+		Motion.MinShift[Axis] = Offset;
+		Motion.MinVelocity[Axis] = Speed;
+	}
+	return Motion;
+}
+
 /** Integer hash (lowbias32). Same as FluidHash in FluidMath.usf and FluidSimulationSystem.cpp. */
 inline uint32 FluidHashU32(uint32 X)
 {
@@ -315,6 +425,23 @@ inline uint32 FluidSpeedSubsteps(float MaxSpeed, float SmoothingRadius)
 inline float FluidSpeedLimit(float SmoothingRadius)
 {
 	return 1.25f * FluidCourantNumber * SmoothingRadius * float(FluidMaxSpeedSubsteps) / FluidFixedTimeStep;
+}
+
+/**
+ * Pressure stability (B-056). The pressure waves of the fluid travel at c = sqrt(Pressure Amplifier) (local units/s, with
+ * pressure = PressureAmplifier * (density - TargetDensity) and acceleration = grad(pressure) / density), whatever the
+ * Target Density. An explicit step stays stable while a pressure wave crosses less than a fixed fraction of the smoothing
+ * radius per step, so the stiffest usable Pressure Amplifier grows with SmoothingRadius^2 at the fixed 1/60 s step: the
+ * default 20000 is fine at radius 4 but exploded at radius 1 (water and honey); 1250 (= 20000 / 4^2) was calm there. Both
+ * solvers use min(PressureAmplifier, FluidMaxPressurePerRadiusSq * SmoothingRadius^2): no change at radius 4 and above for
+ * the presets, calm at small radii.
+ */
+static constexpr float FluidMaxPressurePerRadiusSq = 1875.f;
+
+/** Pressure Amplifier both solvers use: the setting, capped at what the fixed step can carry at this smoothing radius. */
+inline float FluidStablePressureAmplifier(float PressureAmplifier, float SmoothingRadius)
+{
+	return FMath::Min(FMath::Max(PressureAmplifier, 0.f), FluidMaxPressurePerRadiusSq * SmoothingRadius * SmoothingRadius);
 }
 
 /**
@@ -435,6 +562,18 @@ struct FFluidGPUSettings
 	FVector3f CrustColor = FVector3f(0.035f, 0.03f, 0.028f);
 	float FlowSpeed = 1.f;
 
+	// --- B-038 surface waves / B-058 flow ripples (render only, FFluidLookSettings::Waves / FlowRipples) ---
+	// Waves: lengths in local units, Direction in radians (from local X towards local Y, around the up axis). FlowRipples 0 = off
+	// (no flow map is built). Ignored by the Emissive shading model.
+	bool bWaves = false;
+	float WaveAmplitude = 0.4f;
+	float WaveLength = 24.f;
+	float WaveSpeed = 1.f;
+	float WaveDirection = 0.f;
+	float WaveChoppiness = 0.4f;
+	float FlowRipples = 0.f;
+	float FlowRippleSize = 3.f;
+
 	// --- Collisions (B-022) ---
 	// Colliders overlapping the volume this frame, in local simulation space (gathered on the game thread).
 	TArray<FFluidColliderGPU> Colliders;
@@ -458,6 +597,9 @@ struct FFluidGPUSettings
 	// UFluidSinkComponents whose region overlaps the volume, in local simulation space. StepBudgets are filled in by
 	// FFluidExtention (GPU clock) after MakeGPUSettings.
 	TArray<FFluidSinkGPU> Sinks;
+
+	// --- Wave maker (B-057) --- the paddle's clock runs per solver (FParticleBuffers on the render thread).
+	FFluidWaveMakerGPU WaveMaker;
 
 	/** True when particles can be removed (open faces or sinks): the counting sort then compacts the pool every step. */
 	bool CanKillParticles() const { return OpenFaces != 0 || Sinks.Num() > 0; }

@@ -27,6 +27,7 @@ namespace Shaders
     // Implementations ... 
     IMPLEMENT_GLOBAL_SHADER(FRenderPrepShader,                          "/Shaders/Compute/RenderPrep.usf", "Compute", SF_Compute);
     IMPLEMENT_GLOBAL_SHADER(FFluidMarchShader,                          "/Shaders/Compute/FluidMarch.usf", "Compute", SF_Compute);
+    IMPLEMENT_GLOBAL_SHADER(FRenderFlowShader,                          "/Shaders/Compute/RenderPrep.usf", "ComputeFlow", SF_Compute); // B-058
     IMPLEMENT_GLOBAL_SHADER(FDensityBlurShader,                         "/Shaders/Compute/RenderPrep.usf", "Blur", SF_Compute);
     IMPLEMENT_GLOBAL_SHADER(FRenderBrickMarkShader,                     "/Shaders/Compute/RenderPrep.usf", "MarkBricks", SF_Compute);
     IMPLEMENT_GLOBAL_SHADER(FFluidRegionShader,                         "/Shaders/Compute/RenderPrep.usf", "BuildFluidRegion", SF_Compute);
@@ -66,6 +67,16 @@ namespace RenderDispatch
         // B-039: one thread per alive particle, from the simulation's indirect arguments (groups of 32).
         return FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Atlas MarkDensityBricks"), ERDGPassFlags::Compute,
             ComputeShader, PassParameters, Params.IndirectArgs.GetBuffer(), 0);
+    }
+
+    FRDGPassRef GenerateFlowMap(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FRenderFlowParams& Params)
+    {
+        using ShaderType = Shaders::FRenderFlowShader;
+        ShaderType::FParameters* PassParameters = GraphBuilder.AllocParameters<ShaderType::FParameters>();
+        *PassParameters = Params;
+        TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap);
+        return FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Atlas FlowMap %ux%ux%u", Params.FlowMapSize.X, Params.FlowMapSize.Y, Params.FlowMapSize.Z),
+            ERDGPassFlags::Compute, ComputeShader, PassParameters, FComputeShaderUtils::GetGroupCount(FIntVector(Params.FlowMapSize), 8));
     }
 
     FRDGPassRef BuildFluidRegion(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidRegionParams& Params)

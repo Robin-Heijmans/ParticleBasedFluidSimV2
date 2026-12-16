@@ -83,8 +83,9 @@ private:
 	// or the density settings changed since the last build (B-031). Recreates the texture when the resolution changed.
 	// B-048: for the Emissive shading model also updates the heat map (OutHeatMap, else a black dummy); WorldTimeSeconds
 	// (the view family's world time) gives the time since the last update.
+	// B-058: with Flow Ripples (not Emissive) also the flow map (OutFlowMap: mean velocity per texel, else a black dummy).
 	void UpdateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, double WorldTimeSeconds, FRDGTextureRef& OutDensityMap,
-		FRDGBufferRef& OutFluidRegion, FRDGTextureRef& OutHeatMap);
+		FRDGBufferRef& OutFluidRegion, FRDGTextureRef& OutHeatMap, FRDGTextureRef& OutFlowMap);
 
 	// Render thread: counting sort of the particles by hash key (B-029): clear + count, prefix sum, reorder every
 	// particle buffer into key order. Needs the transient buffers in FluidMath (created by DispatchFluidMath).
@@ -113,6 +114,9 @@ private:
 	uint32 NumAllocatedParticles = 0;
 	// Smoothing radius the current spatial lookup was built with (< 0: no lookup yet).
 	float LookupSmoothingRadius = -1.f;
+	// B-057: wave maker paddle of the GPU solver (its own clock, advanced per simulated step part; FluidAdvanceWaveMaker).
+	FFluidWaveMakerState WaveState;
+	uint32 WaveFace = FluidWaveFaceNone;
 
 	// Graph the *Ref members below belong to (Register). Builder address + render frame, because builders live
 	// on the stack and can reuse the same address in a later frame.
@@ -156,6 +160,9 @@ private:
 	TRefCountPtr<IPooledRenderTarget> HeatMap;
 	// World time of the last heat update (< 0: none yet).
 	double LastHeatTime = -1.0;
+	// B-058: mean particle velocity per texel (RGBA16F, local units/s), half the size of DensityMap, rewritten with it. Only
+	// allocated while Flow Ripples is on (not Emissive).
+	TRefCountPtr<IPooledRenderTarget> FlowMap;
 
 	// B-031: bumped every time DispatchFluidMath changes the particle buffers (simulation step or lookup rebuild).
 	uint64 SimulationVersion = 0;
@@ -171,13 +178,15 @@ private:
 		float SurfaceSmoothing = 0.f;
 		FVector3f LocalExtent = FVector3f::ZeroVector;
 		bool bHeat = false; // B-048
+		bool bFlow = false; // B-058
+		uint32 OpenFaces = 0; // B-055: the wall correction depends on it
 		float SurfaceThreshold = 0.f; // B-049: the fluid region depends on it
 		float RenderRadius = 0.f;     // B-049: density map kernel radius (follows Target Density)
 		bool operator==(const FDensityMapKey& Other) const
 		{
 			return SimulationVersion == Other.SimulationVersion && Resolution == Other.Resolution && ParticleCapacity == Other.ParticleCapacity
 				&& SmoothingRadius == Other.SmoothingRadius && SurfaceSmoothing == Other.SurfaceSmoothing && LocalExtent == Other.LocalExtent
-				&& bHeat == Other.bHeat && SurfaceThreshold == Other.SurfaceThreshold && RenderRadius == Other.RenderRadius;
+				&& bHeat == Other.bHeat && bFlow == Other.bFlow && OpenFaces == Other.OpenFaces && SurfaceThreshold == Other.SurfaceThreshold && RenderRadius == Other.RenderRadius;
 		}
 	};
 	FDensityMapKey DensityMapKey;

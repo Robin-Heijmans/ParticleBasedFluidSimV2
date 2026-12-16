@@ -7,6 +7,7 @@
 #include "FluidSimulationSystem.h"
 #include "FluidGPUSettings.h"
 #include "FluidPreset.h"
+#include "FluidEmitterComponent.h" // EFluidVolumeFace (B-057 wave maker face)
 #include "Templates/UniquePtr.h"
 #include "Engine/TimerHandle.h"
 
@@ -95,6 +96,42 @@ struct PARTICLEBASEDFLUIDSIMULATION_API FFluidOpenFaces
 	}
 };
 
+/**
+ * Wave maker (B-057): a paddle that moves one face of the simulation box in and out, like the wave paddle of a test basin,
+ * so the simulation makes real waves (the particles move, unlike the render-only surface waves of the Look). The waves
+ * travel across the volume, reflect off closed walls, run up slopes and colliders, break when they get steep and wash out
+ * through open faces. Off by default; costs nothing when off.
+ */
+USTRUCT(BlueprintType)
+struct PARTICLEBASEDFLUIDSIMULATION_API FFluidWaveMakerSettings
+{
+	GENERATED_BODY()
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Wave Maker", meta=(DisplayName="Enabled",
+		ToolTip="Turn the wave maker on: the Face moves in and out (Stroke, Period) and pushes waves into the fluid. Works while playing (switching it off moves the paddle back to the face at once). Costs nothing when off."))
+	bool bEnabled = false;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Wave Maker", meta=(EditCondition="bEnabled",
+		ToolTip="Face of the volume box that acts as the paddle (in the volume's local axes, same names as the Open Faces). The waves travel away from it: -X sends them along +X. This face is always a wall (an Open Faces tick on it is ignored). Put the opposite face open, or a slope / beach collider in front of it, to let the waves wash out instead of reflecting."))
+	EFluidVolumeFace Face = EFluidVolumeFace::NegX;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Wave Maker", meta=(EditCondition="bEnabled", ClampMin="0", UIMin="0", UIMax="40",
+		ToolTip="How far the paddle travels (peak to peak) in unscaled local units (world units in Scale Mode = Extend Area): it moves between the face and this distance into the box. In shallow water the waves are about Stroke x 2 pi x depth / wave length high (smaller than the stroke); in deep water about as high as the stroke. Long strokes with short periods make steep waves that break. At most 40% of the box along the paddle's axis."))
+	float Stroke = 6.f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Wave Maker", meta=(EditCondition="bEnabled", ClampMin="0.1", UIMin="0.3", UIMax="10", Units="s",
+		ToolTip="Seconds per wave. Long periods make long, gentle swells (in shallow water about sqrt(gravity x depth) x Period long); short periods make short, choppy waves. Waves only look right when several fit in the volume."))
+	float Period = 2.f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Wave Maker", meta=(EditCondition="bEnabled", ClampMin="0", ClampMax="1", UIMin="0", UIMax="1",
+		ToolTip="0 = one regular train of equal waves. Higher values mix in two other periods (0.7x and 1.4x Period), so wave heights vary like a natural sea: groups of bigger waves with calmer moments between them. The stroke never exceeds Stroke."))
+	float Irregularity = 0.f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Wave Maker", meta=(EditCondition="bEnabled", ClampMin="0", UIMin="0", UIMax="10", Units="s",
+		ToolTip="Seconds over which the stroke grows from nothing to Stroke after the wave maker starts, so the fluid is not hit by a sudden push."))
+	float StartUpTime = 2.f;
+};
+
 // Details panel layout (B-012): the "Atlas" category is shown first, with the sub-categories Preset, Simulation,
 // Spawning, Rendering, Debug in the order of their first property below.
 UCLASS(ClassGroup=(Custom), meta=(BlueprintSpawnableComponent, DisplayName="Atlas Bounding Volume"), PrioritizeCategories=("Atlas"))
@@ -166,6 +203,11 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Simulation", meta = (DisplayName = "Open Faces",
 		ToolTip = "Faces of the simulation box that are open instead of walls (in the volume's local axes: +X = forward, +Z = up). Fluid that crosses an open face flows out and is removed, freeing room in the particle pool for Atlas Fluid Emitters to refill (e.g. a river: emitter at the upstream end, a Directional external force along the box, the downstream face open). The fluid near an open face is not slowed by it (no bounce, no wall friction). Edits apply to the running fluid right away. For a smaller drain inside the volume use an Atlas Fluid Sink."))
 	FFluidOpenFaces OpenFaces;
+
+	/** B-057: a moving face of the box that makes real (simulated) waves. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Waves", meta = (DisplayName = "Wave Maker",
+		ToolTip = "Simulated waves: one face of the box moves in and out like a wave paddle and pushes real waves through the fluid (they travel, reflect off closed walls, run up slopes and colliders, break when steep, and wash out through open faces). For a sea or lake: a wide, shallow volume, the paddle on one end, a beach (a tilted box collider) or an open face on the other. Off by default, costs nothing when off. Edits apply to the running fluid right away. The render-only surface waves of the Look are separate and can be combined with it."))
+	FFluidWaveMakerSettings WaveMaker;
 
 	/** B-044: what scaling the actor does. Scale Everything (default) = scaled copy; Extend Area = bigger box, same fluid. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Simulation", meta = (DisplayName = "Scale Mode",
@@ -342,6 +384,8 @@ public:
 	float GetRestSpacing() const;
 	/** B-040: enabled UFluidSinkComponents of this world whose region overlaps the volume, in the unscaled local simulation space (budgets not filled in). */
 	TArray<FFluidSinkGPU> GetLocalSinks() const;
+	/** B-057: WaveMaker in the unscaled local simulation space (Face = FluidWaveFaceNone when off), shared by the GPU and CPU solvers. */
+	FFluidWaveMakerGPU GetLocalWaveMaker() const;
 	/** A world-space acceleration in the unscaled local simulation space: rotated, and divided by the scale when bScaleGravityWithVolume (same rule as GetLocalGravity). */
 	FVector WorldToLocalAcceleration(const FVector& WorldAcceleration) const;
 	/** Settings.Gravity in the unscaled local simulation space: rotated into the volume, and divided by the scale when bScaleGravityWithVolume (B-025). */
@@ -435,6 +479,9 @@ private:
 	TMap<uint32, FFluidEmitterState> CPUEmitterStates;
 	// B-040: rate-limit state of the sinks for the CPU reference solver, keyed by FFluidSinkGPU::Id.
 	TMap<uint32, FFluidSinkState> CPUSinkStates;
+	// B-057: wave maker paddle of the CPU reference solver (its own clock). Reset on respawn.
+	FFluidWaveMakerState CPUWaveState;
+	uint32 CPUWaveFace = FluidWaveFaceNone;
 	// Particles the spawn box made at the last spawn (the CPU solver appends emitted particles after them).
 	int32 NumSpawnedParticles = 0;
 	/** Property values the current particles were spawned with (see SyncParticlesWithProperties). */

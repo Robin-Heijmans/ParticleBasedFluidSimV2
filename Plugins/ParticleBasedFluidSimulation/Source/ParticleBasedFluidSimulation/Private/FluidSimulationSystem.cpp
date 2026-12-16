@@ -73,7 +73,10 @@ namespace
         FVector3f MomentNear = FVector3f::ZeroVector;
     };
 
-    FBoxWallBoundary BoxWallBoundary(const FVector& Position, const FVector& MinBounds, const FVector& MaxBounds, uint32 OpenFaces, float SmoothingRadius)
+    // ColliderWalls (B-057 flow behaviour): the colliders within the smoothing radius as flat walls, xyz = outward unit normal,
+    // w = distance (FFluidSimulationSystem::GatherColliderWalls). Same as the collider loop in BoxWallBoundary in FluidMath.usf.
+    FBoxWallBoundary BoxWallBoundary(const FVector& Position, const FVector& MinBounds, const FVector& MaxBounds, uint32 OpenFaces, float SmoothingRadius,
+        TConstArrayView<FVector4f> ColliderWalls = TConstArrayView<FVector4f>())
     {
         static constexpr uint32 PosFace[3] = { FluidOpenFace_PosX, FluidOpenFace_PosY, FluidOpenFace_PosZ };
         static constexpr uint32 NegFace[3] = { FluidOpenFace_NegX, FluidOpenFace_NegY, FluidOpenFace_NegZ };
@@ -102,6 +105,26 @@ namespace
         for (int32 Axis = 0; Axis < 3; Axis++) {
             if (!(OpenFaces & NegFace[Axis])) AddBoxWall(P[Axis] - Min[Axis], Axis, 1.f);
             if (!(OpenFaces & PosFace[Axis])) AddBoxWall(Max[Axis] - P[Axis], Axis, -1.f);
+        }
+        // Collider walls along any normal (AddBoxWall in FluidMath.usf with an arbitrary normal; moment only on axis-aligned faces).
+        for (const FVector4f& Wall : ColliderWalls) {
+            const FVector3f Normal(Wall.X, Wall.Y, Wall.Z);
+            const float D = FMath::Max(Wall.W, 0.f);
+            const float S = FMath::Clamp(1.f - D / SmoothingRadius, 0.f, 1.f);
+            const float S2 = S * S;
+            const float S4 = S2 * S2;
+            const float KeepDensity = 1.f - S4 * (1.25f - 0.75f * S);
+            const float KeepNear = 1.f - S4 * S * (1.5f - S);
+            const float SlopeDensity = S2 * S * (5.f - 3.75f * S) / SmoothingRadius;
+            const float SlopeNear = S4 * (7.5f - 6.f * S) / SmoothingRadius;
+            W.InsideDensity *= KeepDensity;
+            W.InsideNear *= KeepNear;
+            W.PushDensity += Normal * (SlopeDensity / KeepDensity);
+            W.PushNear += Normal * (SlopeNear / KeepNear);
+            // Moment (the pressure gradient part) only for faces along the box axes, see AddBoxWall in FluidMath.usf.
+            const float Aligned = FMath::Clamp((Normal.GetAbs().GetMax() - 0.95f) / 0.05f, 0.f, 1.f);
+            W.MomentDensity += Normal * Normal * (Aligned * D * SlopeDensity / KeepDensity);
+            W.MomentNear += Normal * Normal * (Aligned * D * SlopeNear / KeepNear);
         }
         W.PushDensity *= W.InsideDensity;
         W.PushNear *= W.InsideNear;
@@ -144,15 +167,27 @@ void FFluidSimulationSystem::InitializeParticles(TArray<FParticle>& InParticles,
     Capacity = FMath::Max(InCapacity, Particles.Num());
     TableSize = static_cast<uint32>(FMath::Max(Capacity, 1));
 
-    MinBounds = MinB;
-    MaxBounds = MaxB;
+    MinBounds = BaseMinBounds = MinB;
+    MaxBounds = BaseMaxBounds = MaxB;
+    WallMinVelocity = WallMaxVelocity = FVector::ZeroVector;
 
     UpdateSpatialLookup(SmoothingRadius);
 }
 
 void FFluidSimulationSystem::SetVolumeBounds(FVector& MinB, FVector& MaxB) {
-    MinBounds = MinB;
-    MaxBounds = MaxB;
+    MinBounds = BaseMinBounds = MinB;
+    MaxBounds = BaseMaxBounds = MaxB;
+    WallMinVelocity = WallMaxVelocity = FVector::ZeroVector;
+}
+
+void FFluidSimulationSystem::SetWallMotion(const FFluidWallMotion& Motion) {
+    // B-057: mirrors WallMin / WallMax / WallMinVelocity / WallMaxVelocity in FluidMath.usf. Every wall rule (clamp, B-045
+    // mirror, wall friction ghosts, viscosity wall limit) reads MinBounds / MaxBounds; the paddle face is never open, so the
+    // open-face kill test (which also reads them) is not affected.
+    MinBounds = BaseMinBounds + FVector(Motion.MinShift);
+    MaxBounds = BaseMaxBounds + FVector(Motion.MaxShift);
+    WallMinVelocity = FVector(Motion.MinVelocity);
+    WallMaxVelocity = FVector(Motion.MaxVelocity);
 }
 
 void FFluidSimulationSystem::StepSimulation(float DeltaTime, const FVector& LocalGravity, uint32 Step, bool bFirstPart) {
@@ -198,7 +233,8 @@ void FFluidSimulationSystem::StepSimulation(float DeltaTime, const FVector& Loca
 
 void FFluidSimulationSystem::ApplySettings(FFluidSimSettings& settings) {
     Gravity = settings.Gravity;
-    PressureAmplifier = settings.PressureAmplifier;
+    // B-056: capped at what the fixed step can carry at this smoothing radius (same as MakeGPUSettings for the GPU).
+    PressureAmplifier = FluidStablePressureAmplifier(settings.PressureAmplifier, FMath::Max(settings.SmoothingRadius, UE_KINDA_SMALL_NUMBER));
     TargetDensity = settings.TargetDensity;
     NearPressureMultiplier = settings.NearPressureMultiplier;
     CollisionDampening = settings.CollisionDampening;
@@ -280,12 +316,13 @@ void FFluidSimulationSystem::ResolveCollisions(FParticle& particle, const int In
         if (particle.Position[Axis] < MinBounds[Axis]) {
             if (OpenFaces & NegFace[Axis]) continue;
             particle.Position[Axis] = MinBounds[Axis] + Inset;
-            particle.Velocity[Axis] = FMath::Abs(particle.Velocity[Axis]) * CollisionDampening;
+            // B-057: bounce relative to the wall (a wave maker paddle moves; resting walls: the old rule).
+            particle.Velocity[Axis] = WallMinVelocity[Axis] + FMath::Abs(particle.Velocity[Axis] - WallMinVelocity[Axis]) * CollisionDampening;
         }
         else if (particle.Position[Axis] > MaxBounds[Axis]) {
             if (OpenFaces & PosFace[Axis]) continue;
             particle.Position[Axis] = MaxBounds[Axis] - Inset;
-            particle.Velocity[Axis] = -FMath::Abs(particle.Velocity[Axis]) * CollisionDampening;
+            particle.Velocity[Axis] = WallMaxVelocity[Axis] - FMath::Abs(particle.Velocity[Axis] - WallMaxVelocity[Axis]) * CollisionDampening;
         }
     }
 }
@@ -380,8 +417,10 @@ void FFluidSimulationSystem::CalculateDensity(const FVector& Position, const int
             }
         }
     }
-    // B-045: mirrored liquid behind the closed walls (BoxWallBoundary).
-    const FBoxWallBoundary Wall = BoxWallBoundary(Position, MinBounds, MaxBounds, OpenFaces, SmoothingRadius);
+    // B-045: mirrored liquid behind the closed walls (BoxWallBoundary), and behind the colliders (B-057).
+    TArray<FVector4f, TInlineAllocator<8>> ColliderWalls;
+    GatherColliderWalls(Position, ColliderWalls);
+    const FBoxWallBoundary Wall = BoxWallBoundary(Position, MinBounds, MaxBounds, OpenFaces, SmoothingRadius, ColliderWalls);
     Particles[Index].Density = Density / Wall.InsideDensity;
     NearDensities[Index] = NearDensity / Wall.InsideNear;
 }
@@ -442,8 +481,10 @@ FVector FFluidSimulationSystem::CalculatePressureForce(const FVector& Position, 
         }
     }
 
-    // B-045: the mirrored liquid behind the closed walls pushes back (BoxWallPressureForce).
-    const FBoxWallBoundary Wall = BoxWallBoundary(Position, MinBounds, MaxBounds, OpenFaces, SmoothingRadius);
+    // B-045: the mirrored liquid behind the closed walls (and, B-057, the colliders) pushes back (BoxWallPressureForce).
+    TArray<FVector4f, TInlineAllocator<8>> ColliderWalls;
+    GatherColliderWalls(Position, ColliderWalls);
+    const FBoxWallBoundary Wall = BoxWallBoundary(Position, MinBounds, MaxBounds, OpenFaces, SmoothingRadius, ColliderWalls);
     PressureForce += FVector(BoxWallPressureForce(Pressure, PressureGradientSum, Wall.InsideDensity, Wall.PushDensity, Wall.MomentDensity, FluidWallGradientSupport));
     PressureForce += FVector(BoxWallPressureForce(NearPressure, NearPressureGradientSum, Wall.InsideNear, Wall.PushNear, Wall.MomentNear, 1.f));
 
@@ -605,6 +646,20 @@ void FFluidSimulationSystem::ColliderSurface(const FFluidCollider& Collider, con
     else {
         OutDistance = FVector3f(Collider.ShapeToLocal.TransformVector(DeltaShape)).Size();
         OutNormal = FVector(FVector3f(NormalMatrix.TransformVector(DeltaShape)).GetSafeNormal());
+    }
+}
+
+void FFluidSimulationSystem::GatherColliderWalls(const FVector& Position, TArray<FVector4f, TInlineAllocator<8>>& OutWalls) const {
+    // B-057: the colliders within the smoothing radius of Position as flat walls (see BoxWallBoundary). Mirrors the collider
+    // loop of BoxWallBoundary in FluidMath.usf.
+    OutWalls.Reset();
+    for (const FFluidCollider& Collider : FrameColliders) {
+        float Distance;
+        FVector Normal;
+        ColliderSurface(Collider, Position, Distance, Normal);
+        if (Distance < SmoothingRadius) {
+            OutWalls.Add(FVector4f(float(Normal.X), float(Normal.Y), float(Normal.Z), Distance));
+        }
     }
 }
 

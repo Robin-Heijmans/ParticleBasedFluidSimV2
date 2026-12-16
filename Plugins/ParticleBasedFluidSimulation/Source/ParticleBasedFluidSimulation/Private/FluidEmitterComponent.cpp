@@ -386,7 +386,12 @@ void FluidScheduleEmitters(const TArray<FFluidEmitterGPU>& Emitters, TMap<uint32
 			FadeRoom += double(E.Rate()) * (0.5 * E.FadeOutTime + 0.1 + Steps * Dt);
 		}
 	}
-	const bool bRoomLow = FadeRoom > 0.0 && double(FreeRoom) <= FadeRoom;
+	// B-054: the flow follows the room left instead of switching off below FadeRoom. Switched off, a full river never
+	// restarted: a thick liquid (or a calm pool) stops flowing out through its open face as soon as the inflow stops
+	// pushing, so the room never grew past FadeRoom again. Now the flow level is capped at FreeRoom / FadeRoom: the stream
+	// thins out as the pool fills, keeps a trickle while there is any room (which keeps a river moving and its outflow
+	// freeing slots), and is back at full flow once a sink or open face has freed FadeRoom slots.
+	const float RoomLevel = FadeRoom > 0.0 ? float(FMath::Clamp(double(FreeRoom) / FadeRoom, 0.0, 1.0)) : 1.f;
 
 	const FVector3f BoxMin = -LocalExtent + FVector3f(Inset);
 	const FVector3f BoxMax = LocalExtent - FVector3f(Inset);
@@ -411,11 +416,13 @@ void FluidScheduleEmitters(const TArray<FFluidEmitterGPU>& Emitters, TMap<uint32
 				const double Lead = double(Rate) * 0.5 * E.FadeOutTime;
 				bOn = double(State.Emitted) + Lead < double(E.MaxCount);
 			}
-			if (bOn && bRoomLow && E.FadeOutTime > 0.f) bOn = false;
-			const float FadeTime = bOn ? E.FadeInTime : E.FadeOutTime;
+			// Target flow level: full while on, capped by the room left (fading emitters only, see RoomLevel), 0 when off.
+			const float Target = bOn ? (E.FadeOutTime > 0.f ? RoomLevel : 1.f) : 0.f;
+			const bool bRise = Target > State.Level;
+			const float FadeTime = bRise ? E.FadeInTime : E.FadeOutTime;
 			State.Level = FadeTime > 0.f
-				? FMath::Clamp(State.Level + (bOn ? 1.f : -1.f) * float(Dt) / FadeTime, 0.f, 1.f)
-				: (bOn ? 1.f : 0.f);
+				? (bRise ? FMath::Min(State.Level + float(Dt) / FadeTime, Target) : FMath::Max(State.Level - float(Dt) / FadeTime, Target))
+				: Target;
 			if (E.Period <= 0.f || State.Level <= 0.f)
 			{
 				// Off: nothing to spawn. The clock restarts with the next emission (no burst of saved-up particles).

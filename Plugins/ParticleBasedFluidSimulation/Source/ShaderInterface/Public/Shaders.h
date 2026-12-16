@@ -149,6 +149,14 @@ BEGIN_SHADER_PARAMETER_STRUCT(FFluidMathParams, )
     SHADER_PARAMETER(uint32, SinkStep)
     SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, SinkKillCounts)
 
+    // Wave maker (B-057): the box walls of this step (FluidBounds, except the paddle face moved in by its stroke) and the
+    // velocity of the min / max wall of each axis along it (FFluidWallMotion). Used by every wall rule; the open faces and
+    // the kill test keep FluidBounds.
+    SHADER_PARAMETER(FVector3f, WallMin)
+    SHADER_PARAMETER(FVector3f, WallMax)
+    SHADER_PARAMETER(FVector3f, WallMinVelocity)
+    SHADER_PARAMETER(FVector3f, WallMaxVelocity)
+
     // Speed substeps (FluidSpeedSubsteps): UpdatePositions caps the speed at SpeedLimit and keeps the largest squared speed
     // of the frame in MaxSpeedSq[0] (float bits), read back for the next frames' substep count.
     SHADER_PARAMETER(float, SpeedLimit)
@@ -188,6 +196,8 @@ BEGIN_SHADER_PARAMETER_STRUCT(FFluidViscosityParams, )
     SHADER_PARAMETER(uint32, ViscosityPrepare)  // 1 = implicit prepare pass: wall-admissible velocities + ViscosityExcess
     SHADER_PARAMETER(uint32, ViscosityLastPass) // 1 in the last pass of the step (implicit: adds ViscosityExcess back)
     SHADER_PARAMETER(uint32, OpenFaces)         // B-040: open faces are no walls (no ghosts, no wall limit)
+    SHADER_PARAMETER(FVector3f, WallMin)        // B-057: box walls of this step (wave maker paddle moved in), see FFluidMathParams
+    SHADER_PARAMETER(FVector3f, WallMax)
 END_SHADER_PARAMETER_STRUCT()
 
 // FluidMath.usf ReorderParticles (B-029): particle i -> sorted slot. Inputs are SRVs: with them as UAVs the
@@ -293,6 +303,32 @@ BEGIN_SHADER_PARAMETER_STRUCT(FRenderPrepParams, )
     SHADER_PARAMETER(float, HeatDeltaTime)
     SHADER_PARAMETER(float, HeatRiseTime)
     SHADER_PARAMETER(float, HeatCoolTime)
+
+    // B-055: EFluidOpenFace bits. The density is divided by the part of the kernel inside the closed walls (as the
+    // simulation does since B-045), so the drawn surface does not droop at walls and corners.
+    SHADER_PARAMETER(uint32, OpenFaces)
+END_SHADER_PARAMETER_STRUCT()
+
+// RenderPrep.usf "ComputeFlow" (B-058, Flow Ripples > 0 and not Emissive): density-weighted mean particle velocity
+// (local units/s in xyz) at every texel of the flow map, a half-resolution companion of the density map (RGBA16F). The
+// velocity field is smooth, so half resolution is plenty and costs about 1/8 of the density gather. Texels whose density
+// map brick no particle reaches are written 0 (BrickOccupancy from MarkBricks).
+BEGIN_SHADER_PARAMETER_STRUCT(FRenderFlowParams, )
+    SHADER_PARAMETER_STRUCT_REF(FFluidVolumeLocal, FluidBounds)
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float3>, PredictedPositions) // sorted by hash key
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float3>, Velocities)         // same order
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, SpatialOffsets)
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, BrickOccupancy)
+    SHADER_PARAMETER(uint32, ParticleCapacity)
+    SHADER_PARAMETER(float, SmoothingRadius)
+    SHADER_PARAMETER(float, RenderRadius)
+    SHADER_PARAMETER(FUintVector3, BrickCount)
+    SHADER_PARAMETER(FUintVector3, DensityMapSize)
+    SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<float4>, FlowMap)
+    SHADER_PARAMETER(FUintVector3, FlowMapSize)
+    // The density map before the blur and the surface level: texels deep inside the fluid skip the gather (never read).
+    SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture3D<float>, FlowDensity)
+    SHADER_PARAMETER(float, FlowSurfaceThreshold)
 END_SHADER_PARAMETER_STRUCT()
 
 // RenderPrep.usf "BuildFluidRegion" (B-031): one thread per AtlasRegionBrickSize^3 texels of the final (blurred)
@@ -359,6 +395,27 @@ BEGIN_SHADER_PARAMETER_STRUCT(FFluidMarchParams, )
     SHADER_PARAMETER(float, CrustScale)
     SHADER_PARAMETER(FVector3f, CrustColor)
     SHADER_PARAMETER(float, FlowSpeed)
+
+    // B-038 surface waves (render only, FFluidLookSettings::Waves). Gerstner waves in the plane at right angles to gravity
+    // (WaveTangent, WaveBitangent, WaveUp: unit vectors in local space). Lengths in local units, WaveGravity = |gravity|
+    // in local units/s^2 (deep-water dispersion), WaveDirection = unit direction in (WaveTangent, WaveBitangent).
+    SHADER_PARAMETER(uint32, WavesEnabled)
+    SHADER_PARAMETER(float, WaveAmplitude)
+    SHADER_PARAMETER(float, WaveLength)
+    SHADER_PARAMETER(float, WaveSpeed)
+    SHADER_PARAMETER(FVector2f, WaveDirection)
+    SHADER_PARAMETER(float, WaveChoppiness)
+    SHADER_PARAMETER(float, WaveGravity)
+    SHADER_PARAMETER(FVector3f, WaveUp)
+    SHADER_PARAMETER(FVector3f, WaveTangent)
+    SHADER_PARAMETER(FVector3f, WaveBitangent)
+    SHADER_PARAMETER(uint32, OpenFaces) // EFluidOpenFace bits: waves are not faded out at open faces
+    // B-058 flow ripples: strength (0 = off), feature size (local units), speed range (local units/s) over which they
+    // fade in, and the flow map (mean velocity per texel; a black dummy when off).
+    SHADER_PARAMETER(float, FlowRipples)
+    SHADER_PARAMETER(float, FlowRippleSize)
+    SHADER_PARAMETER(FVector2f, FlowSpeedRange)
+    SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture3D<float4>, FlowMap)
 END_SHADER_PARAMETER_STRUCT()
 
 // FluidMarch.usf "CopyDepth" (B-032): opaque scene depth -> R32F fluid depth texture (view rect), the start of the
@@ -377,6 +434,8 @@ namespace RenderDispatch
     FRDGPassRef MarkDensityBricks(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FRenderBrickMarkParams& Params);
     // bHeat: ATLAS_RENDERPREP_HEAT (B-048); Velocities and HeatMap must be bound.
     FRDGPassRef GenerateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FRenderPrepParams Params, bool bHeat = false);
+    // B-058: the half-resolution flow map (mean particle velocity per texel).
+    FRDGPassRef GenerateFlowMap(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FRenderFlowParams& Params);
     FRDGPassRef BlurDensityMap(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FDensityBlurParams Params);
     FRDGPassRef BuildFluidRegion(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidRegionParams& Params);
     // bWriteFluidDepth: write FluidDepthOut (another volume is drawn after this one).
@@ -678,6 +737,30 @@ namespace Shaders
     		OutEnvironment.SetDefine(TEXT("THREADS_Z"), 8);
     		OutEnvironment.SetDefine(TEXT("RENDERPREP_BRICK"), AtlasRenderPrepBrickSize);
     		OutEnvironment.SetDefine(TEXT("REGION_BRICK"), AtlasRegionBrickSize);
+    	}
+    };
+
+    // B-058: RenderPrep.usf "ComputeFlow" (ATLAS_RENDERPREP_FLOW = 1).
+    class FRenderFlowShader : public FGlobalShader
+    {
+    public:
+    	DECLARE_GLOBAL_SHADER(FRenderFlowShader);
+    	SHADER_USE_PARAMETER_STRUCT(FRenderFlowShader, FGlobalShader);
+
+    	using FParameters = FRenderFlowParams;
+
+        static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) {
+            return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+        }
+
+    	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+    	{
+    		OutEnvironment.SetDefine(TEXT("THREADS_X"), 8);
+    		OutEnvironment.SetDefine(TEXT("THREADS_Y"), 8);
+    		OutEnvironment.SetDefine(TEXT("THREADS_Z"), 8);
+    		OutEnvironment.SetDefine(TEXT("RENDERPREP_BRICK"), AtlasRenderPrepBrickSize);
+    		OutEnvironment.SetDefine(TEXT("REGION_BRICK"), AtlasRegionBrickSize);
+    		OutEnvironment.SetDefine(TEXT("ATLAS_RENDERPREP_FLOW"), 1);
     	}
     };
 

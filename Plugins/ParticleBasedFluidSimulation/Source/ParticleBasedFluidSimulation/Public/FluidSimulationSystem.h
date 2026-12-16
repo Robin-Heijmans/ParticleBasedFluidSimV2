@@ -4,6 +4,7 @@
 #include "FluidParticle.h"
 #include "SpatialLookup.h"
 #include "FluidGPUSettings.h"
+#include "FluidSurfaceWaves.h" // B-038 FFluidWaveSettings
 
 #include "FluidSimulationSystem.generated.h"
 
@@ -166,6 +167,19 @@ struct PARTICLEBASEDFLUIDSIMULATION_API FFluidLookSettings
         ToolTip="Emissive only. Strength of a point light the volume adds so the glowing fluid lights its surroundings (also through Lumen global illumination). 1 = about as much light as a pool of this glow covering the volume's floor gives off; it follows Emissive Intensity and the volume size. Coloured by Emissive Color. 0 = no light. The light sits in the lower half of the volume."))
     float GlowLightStrength = 0.f;
 
+    // ---- B-038 / B-058 (M7): surface motion detail (render only) ----
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(
+        ToolTip="Animated waves on the top surface (sea, lake, pool). Visual only: the particles do not move. Off by default; no cost when off."))
+    FFluidWaveSettings Waves;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(EditCondition="ShadingModel != EFluidShadingModel::Emissive", ClampMin="0", UIMin="0", UIMax="2",
+        ToolTip="Transparent and Scattering only. Small ripples and streaks on the surface of MOVING fluid, stretched along and carried by the local flow, so a river, a jet or a stirred pool reads as flowing instead of as still glass. Still fluid stays smooth. 0 = off (saves a little GPU time); 1 = water; lower for thick liquids."))
+    float FlowRipples = 1.f;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(EditCondition="ShadingModel != EFluidShadingModel::Emissive && FlowRipples > 0", ClampMin="0.1", UIMin="0.5", UIMax="20",
+        ToolTip="Size of the flow ripples across the flow, in the volume's local units (they are about 3 times longer along the flow). Scales with the actor, like the fluid."))
+    float FlowRippleSize = 3.f;
+
     // ---- Deprecated (B-035) ----
     // Before M6 the absorption was per LOCAL unit of raw density (ExtinctionCoeff * DensityMultiplier * density * local
     // distance). Values saved under those names load here (UHT strips "_DEPRECATED"); MigrateLegacyAbsorption converts
@@ -192,7 +206,8 @@ struct PARTICLEBASEDFLUIDSIMULATION_API FFluidLookSettings
             && EmissiveColor == Other.EmissiveColor && EmissiveIntensity == Other.EmissiveIntensity
             && EmissiveExposureIndependence == Other.EmissiveExposureIndependence && CrustAmount == Other.CrustAmount
             && CrustScale == Other.CrustScale && CrustColor == Other.CrustColor && FlowSpeed == Other.FlowSpeed
-            && GlowLightStrength == Other.GlowLightStrength;
+            && GlowLightStrength == Other.GlowLightStrength
+            && Waves == Other.Waves && FlowRipples == Other.FlowRipples && FlowRippleSize == Other.FlowRippleSize; // B-038 / B-058
     }
     bool operator!=(const FFluidLookSettings& Other) const { return !(*this == Other); }
 };
@@ -283,6 +298,8 @@ public:
     void SetFrameInputs(const TArray<FFluidCollider>& InColliders, const TArray<FFluidForceGPU>& InForces, const TArray<FFluidSinkGPU>& InSinks = TArray<FFluidSinkGPU>());
     /** B-040: open faces of the box (EFluidOpenFace bits): no bounce, no wall friction / wall limit, crossing particles are removed. */
     void SetOpenFaces(uint32 InOpenFaces) { OpenFaces = InOpenFaces; }
+    /** B-057: walls of the next step (wave maker paddle): MinBounds / MaxBounds = the volume bounds moved by Motion's shifts, and the walls' velocities for the bounce. */
+    void SetWallMotion(const FFluidWallMotion& Motion);
     /** Pushes particles out of the given colliders (local space, see FFluidCollider). Same maths as ResolveCollider in FluidMath.usf. */
     void ResolveColliders(const TArray<FFluidCollider>& Colliders);
 
@@ -322,6 +339,8 @@ private:
      * (FluidMath.usf ColliderSurface).
      */
     static void ColliderSurface(const FFluidCollider& Collider, const FVector& Position, float& OutDistance, FVector& OutNormal);
+    /** B-057: this frame's colliders within the smoothing radius of Position as flat mirror walls (xyz = outward normal, w = distance), for the B-045 wall boundary. */
+    void GatherColliderWalls(const FVector& Position, TArray<FVector4f, TInlineAllocator<8>>& OutWalls) const;
     /**
      * Ghost wall particles of the box walls and colliders near Position (wall friction, FluidMath.usf AddBoundaryGhosts):
      * adds their weight (scaled by how much the surface faces up against LocalGravity) to Weight and their weighted
@@ -353,6 +372,12 @@ private:
     TArray<uint32> StartIndices;
     FVector MinBounds = FVector::ZeroVector;
     FVector MaxBounds = FVector::ZeroVector;
+    // B-057: the volume bounds without the wave maker (MinBounds / MaxBounds = these moved by SetWallMotion), and the velocity
+    // of the min / max wall of each axis along it (0 = resting walls).
+    FVector BaseMinBounds = FVector::ZeroVector;
+    FVector BaseMaxBounds = FVector::ZeroVector;
+    FVector WallMinVelocity = FVector::ZeroVector;
+    FVector WallMaxVelocity = FVector::ZeroVector;
 
     // Simulation Settings
     FVector Gravity = FVector(0.0f, 0.0f, -98.1f);
