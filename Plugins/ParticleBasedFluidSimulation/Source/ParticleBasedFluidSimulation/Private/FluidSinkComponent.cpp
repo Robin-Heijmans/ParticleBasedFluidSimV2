@@ -10,7 +10,7 @@ namespace
 
 	const FColor SinkHelperColor(230, 50, 40);
 
-	void SetupHelperShape(UShapeComponent* Shape)
+	void SetupSinkHelperShape(UShapeComponent* Shape)
 	{
 		Shape->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 		Shape->SetCollisionProfileName(UCollisionProfile::NoCollision_ProfileName);
@@ -36,11 +36,11 @@ UFluidSinkComponent::UFluidSinkComponent()
 
 	KillBoxShape = CreateDefaultSubobject<UBoxComponent>(TEXT("KillBoxShape"));
 	KillBoxShape->SetupAttachment(this);
-	SetupHelperShape(KillBoxShape);
+	SetupSinkHelperShape(KillBoxShape);
 
 	KillSphereShape = CreateDefaultSubobject<USphereComponent>(TEXT("KillSphereShape"));
 	KillSphereShape->SetupAttachment(this);
-	SetupHelperShape(KillSphereShape);
+	SetupSinkHelperShape(KillSphereShape);
 }
 
 void UFluidSinkComponent::FixSubobjectAttachment(USceneComponent* Child)
