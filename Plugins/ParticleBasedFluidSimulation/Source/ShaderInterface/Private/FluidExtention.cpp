@@ -38,9 +38,64 @@ namespace
 		TEXT(" 1: ON."),
 		ECVF_RenderThreadSafe);
 
+	TAutoConsoleVariable<int32> CVarSleep(
+		TEXT("Atlas.Sleep"),
+		1,
+		TEXT("B-061: let settled fluid volumes sleep (skip their GPU simulation until something changes), for volumes with ")
+		TEXT("Sleep When Settled on.\n")
+		TEXT(" 0: never sleep (every volume is simulated every frame);")
+		TEXT(" 1: sleep (default)."),
+		ECVF_Default);
+
 	FString GetVolumeName(const UFluidBoundingVolumeComponent* FluidComp)
 	{
 		return FluidComp->GetOwner() ? FluidComp->GetOwner()->GetActorNameOrLabel() : FluidComp->GetName();
+	}
+
+	// B-061: the fluid counts as calm while its mean particle speed (GPU readback) is below AtlasSleepMeanRadii smoothing
+	// radii per second and no particle is faster than AtlasSleepMaxRadii radii/s. A settled pool keeps a few jittering
+	// surface particles (B-060: the fastest stays around 3 radii/s forever), so the mean is the main test; the max only
+	// stops a volume from sleeping in the middle of a splash. See Docs/Performance.md.
+	constexpr float AtlasSleepMeanRadii = 0.3f;
+	constexpr float AtlasSleepMaxRadii = 8.0f;
+	// Simulated seconds the fluid has to stay calm (with nothing active) before it sleeps.
+	constexpr float AtlasSleepDelay = 1.0f;
+
+	// B-061: hash of everything in the settings that can stir the fluid: the volume's transform and box, the fluid settings,
+	// open faces and every collider in the box (order independent: the overlap query does not keep the order).
+	uint32 AtlasSleepFingerprint(const FFluidGPUSettings& Settings)
+	{
+		struct FSimKey
+		{
+			FMatrix44f LocalToWorld;
+			FVector3f LocalExtent;
+			FVector3f GravityLocal;
+			float Values[11];
+			uint32 ParticleCapacity;
+			uint32 OpenFaces;
+		};
+		FSimKey Key;
+		FMemory::Memzero(Key);
+		Key.LocalToWorld = Settings.LocalToWorld;
+		Key.LocalExtent = Settings.LocalExtent;
+		Key.GravityLocal = Settings.GravityLocal;
+		const float Values[11] = { Settings.PressureAmplifier, Settings.TargetDensity, Settings.NearPressureMultiplier, Settings.ViscosityStrength,
+			Settings.CollisionDampening, Settings.SmoothingRadius, Settings.PenetrationStrength, Settings.WallFriction, Settings.YieldStrength,
+			Settings.SurfaceTension, float(Settings.MaxSubsteps) };
+		FMemory::Memcpy(Key.Values, Values, sizeof(Values));
+		Key.ParticleCapacity = Settings.ParticleCapacity;
+		Key.OpenFaces = Settings.OpenFaces;
+		uint32 Hash = FCrc::MemCrc32(&Key, sizeof(Key));
+		for (const FFluidColliderGPU& Collider : Settings.Colliders)
+		{
+			struct FColliderKey { FMatrix44f ShapeToLocal; FVector3f Extent; uint32 Shape; } ColliderKey;
+			FMemory::Memzero(ColliderKey);
+			ColliderKey.ShapeToLocal = Collider.ShapeToLocal;
+			ColliderKey.Extent = Collider.Extent;
+			ColliderKey.Shape = static_cast<uint32>(Collider.Shape);
+			Hash += FCrc::MemCrc32(&ColliderKey, sizeof(ColliderKey)) * 2654435761u; // sum: the same for any order
+		}
+		return Hash;
 	}
 }
 
@@ -73,6 +128,7 @@ void FFluidExtention::BeginRenderViewFamily(FSceneViewFamily& InViewFamily)
 	{
 		LastSweepFrame = GFrameCounter;
 		SweepStaleVolumes();
+		UpdateRenderQuality();
 	}
 
 	// Volumes of the world this family renders. Every volume has its own GPU buffers, clock and settings.
@@ -124,7 +180,14 @@ void FFluidExtention::UpdateVolume(UFluidBoundingVolumeComponent* FluidComp, UWo
 
 	// Push this frame's settings (B-009 contract). Render-thread code reads only this copy, never the component.
 	FFluidGPUSettings Settings = FluidComp->MakeGPUSettings();
+	AtlasRenderQuality::ApplyToSettings(Settings, Quality); // B-064: render-only fields
 	Settings.NumSubsteps = AdvanceClock(*Entry, World, Settings.MaxSubsteps);
+	// B-061: a settled volume skips its steps (its clock keeps running, so no time piles up for the wake-up). The persistent
+	// buffers stay as they are, so the density map is not rebuilt and the fluid is drawn exactly as it came to rest.
+	if (UpdateSleep(*Entry, *FluidComp, Settings))
+	{
+		Settings.NumSubsteps = 0;
+	}
 	Settings.DeltaTime = Settings.NumSubsteps > 0 ? FluidFixedTimeStep : 0.f;
 	// B-039: this frame's new particles on the GPU solver's own clock (the CPU reference solver keeps its own). More than
 	// the pool can never be spawned in one step; particles that do not fit any more are dropped on the GPU. The free room
@@ -134,6 +197,11 @@ void FFluidExtention::UpdateVolume(UFluidBoundingVolumeComponent* FluidComp, UWo
 		const int64 Alive = FMath::Max(FluidComp->GetGPUAliveParticleCount(), 0);
 		FluidScheduleEmitters(Settings.Emitters, Entry->EmitterStates, Settings.NumSubsteps, static_cast<uint32>(FMath::Clamp(Entry->Capacity, 0, 65536)),
 			int64(Entry->Capacity) - Alive, Settings.LocalExtent, Settings.SmoothingRadius * FluidWallInset, Settings.Spawns);
+		// B-061: an emitter still fading out (no longer "emitting") keeps the volume awake until its last particle is out.
+		if (Settings.Spawns.Particles.Num() > 0)
+		{
+			Entry->CalmTime = 0.f;
+		}
 	}
 	// Speed substeps: from the fastest particle read back from the GPU a few frames ago and the fastest emitter (whose
 	// particles start at their exit speed right away).
@@ -159,10 +227,12 @@ void FFluidExtention::UpdateVolume(UFluidBoundingVolumeComponent* FluidComp, UWo
 			: FString();
 		GEngine->AddOnScreenDebugMessage(static_cast<uint64>(0x41544C4100000000ull | Entry->Id), 0.5f,
 			Settings.NumUnsupportedColliders > 0 ? FColor::Orange : FColor::Cyan,
-			FString::Printf(TEXT("Atlas: %s (%s): %d / %d particles, %d collider(s), %d force(s), %d emitter(s), %d sink(s), open faces 0x%02x%s"),
+			FString::Printf(TEXT("Atlas: %s (%s): %d / %d particles, %d collider(s), %d force(s), %d emitter(s), %d sink(s), open faces 0x%02x, %.1f MB%s%s"),
 				*GetVolumeName(FluidComp), World->IsGameWorld() ? TEXT("game") : TEXT("editor"),
 				FluidComp->GetGPUAliveParticleCount(), Entry->Capacity, Settings.Colliders.Num(), Settings.Forces.Num(),
-				Settings.Emitters.Num(), Settings.Sinks.Num(), Settings.OpenFaces, *Unsupported));
+				Settings.Emitters.Num(), Settings.Sinks.Num(), Settings.OpenFaces,
+				FluidComp->GPUStats ? double(FluidComp->GPUStats->GPUMemoryBytes.load()) / (1024.0 * 1024.0) : 0.0,
+				Entry->bSleeping ? TEXT(", SLEEPING") : TEXT(""), *Unsupported));
 	}
 
 	ENQUEUE_RENDER_COMMAND(AtlasUpdateGPUSettings)(
@@ -188,6 +258,76 @@ uint32 FFluidExtention::AdvanceClock(FVolumeEntry& Entry, const UWorld* World, u
 	// The remainder below one step is carried to the next frame; time beyond MaxSubsteps steps is dropped.
 	// Same clock as the CPU reference solver (UFluidBoundingVolumeComponent::TickComponent).
 	return FluidAdvanceFixedStepClock(Entry.Accumulator, FrameSeconds, MaxSubsteps);
+}
+
+bool FFluidExtention::UpdateSleep(FVolumeEntry& Entry, const UFluidBoundingVolumeComponent& FluidComp, const FFluidGPUSettings& Settings)
+{
+	// Any change to the box, the fluid settings or a collider since last frame wakes the volume (and restarts the calm time).
+	const uint32 Fingerprint = AtlasSleepFingerprint(Settings);
+	const bool bChanged = Fingerprint != Entry.SleepFingerprint;
+	Entry.SleepFingerprint = Fingerprint;
+
+	// Things that keep stirring the fluid while they exist: the volume never sleeps with them.
+	const TCHAR* Active = nullptr;
+	if (Settings.Forces.Num() > 0) Active = TEXT("external force");
+	else if (Settings.Sinks.Num() > 0) Active = TEXT("sink");
+	else if (Settings.WaveMaker.IsActive()) Active = TEXT("wave maker");
+	for (const FFluidEmitterGPU& Emitter : Settings.Emitters)
+	{
+		if (Emitter.bEmitting) Active = TEXT("emitter");
+	}
+
+	const bool bAllowed = FluidComp.bSleepWhenSettled && CVarSleep.GetValueOnGameThread() != 0;
+	const TCHAR* WakeReason = !bAllowed ? TEXT("sleep switched off") : (Active ? Active : (bChanged ? TEXT("volume, setting or collider changed") : nullptr));
+	if (WakeReason)
+	{
+		if (Entry.bSleeping)
+		{
+			UE_LOG(LogTemp, Log, TEXT("Atlas: %s: woke up (%s)"), *GetVolumeName(&FluidComp), WakeReason);
+		}
+		Entry.bSleeping = false;
+		Entry.CalmTime = 0.f;
+	}
+	else if (!Entry.bSleeping)
+	{
+		// Calm: the mean and fastest speed of a recent step (read back a few frames late) are low. Only simulated time counts.
+		const float MaxSpeed = FluidComp.GPUStats ? FluidComp.GPUStats->MaxSpeed.load() : TNumericLimits<float>::Max();
+		const float MeanSpeed = FluidComp.GPUStats ? FluidComp.GPUStats->MeanSpeed.load() : -1.f;
+		const bool bCalm = FluidComp.GetGPUAliveParticleCount() >= 0 && MeanSpeed >= 0.f
+			&& MeanSpeed < AtlasSleepMeanRadii * Settings.SmoothingRadius && MaxSpeed < AtlasSleepMaxRadii * Settings.SmoothingRadius;
+		Entry.CalmTime = bCalm ? Entry.CalmTime + float(Settings.NumSubsteps) * FluidFixedTimeStep : 0.f;
+		if (Entry.CalmTime >= AtlasSleepDelay)
+		{
+			Entry.bSleeping = true;
+			UE_LOG(LogTemp, Log, TEXT("Atlas: %s: settled, simulation sleeps (mean speed %.2f, fastest particle %.2f units/s)"), *GetVolumeName(&FluidComp), MeanSpeed, MaxSpeed);
+		}
+	}
+	if (FluidComp.GPUStats)
+	{
+		FluidComp.GPUStats->bSleeping = Entry.bSleeping;
+	}
+	return Entry.bSleeping;
+}
+
+void FFluidExtention::UpdateRenderQuality()
+{
+	// B-064: Atlas.Quality, or the engine's Effects scalability while it is -1. A change only alters per-frame values (and
+	// the density map size, which UpdateDensityMap recreates on its own): no GPU buffers are released or recreated.
+	bool bFromScalability = false;
+	const int32 Level = AtlasRenderQuality::GetLevel_GameThread(&bFromScalability);
+	const int32 DownsampleOverride = AtlasRenderQuality::GetDownsampleOverride_GameThread();
+	if (Level == PushedQualityLevel && DownsampleOverride == PushedDownsampleOverride) return;
+	PushedQualityLevel = Level;
+	PushedDownsampleOverride = DownsampleOverride;
+	Quality = FAtlasRenderQuality::ForLevel(Level);
+	if (DownsampleOverride > 0) Quality.Downsample = DownsampleOverride;
+	UE_LOG(LogTemp, Log, TEXT("Atlas: render quality %s (%d, %s), raymarch at 1/%d resolution"), FAtlasRenderQuality::LevelName(Level), Level,
+		bFromScalability ? TEXT("from sg.EffectsQuality") : TEXT("Atlas.Quality"), Quality.Downsample);
+	ENQUEUE_RENDER_COMMAND(AtlasSetRenderQuality)(
+	[Registry = RenderRegistry, NewQuality = Quality](FRHICommandListImmediate& RHICmdList)
+	{
+		Registry->Quality = NewQuality;
+	});
 }
 
 FFluidExtention::FVolumeEntry* FFluidExtention::CreateRenderVolume(UFluidBoundingVolumeComponent* FluidComp, UWorld* World)
@@ -220,6 +360,7 @@ FFluidExtention::FVolumeEntry* FFluidExtention::CreateRenderVolume(UFluidBoundin
 		}
 	}
 	InitData.Settings = FluidComp->MakeGPUSettings();
+	AtlasRenderQuality::ApplyToSettings(InitData.Settings, Quality); // B-064
 	InitData.Settings.ParticleCapacity = static_cast<uint32>(Capacity);
 	// B-039: fresh stats object per GPU generation, so a late readback of old buffers never reaches the new ones.
 	FluidComp->GPUStats = MakeShared<FFluidGPUStats, ESPMode::ThreadSafe>();
@@ -430,7 +571,8 @@ void FFluidExtention::PrePostProcessPass_RenderThread(FRDGBuilder& GraphBuilder,
 			AddCopyTexturePass(GraphBuilder, DepthA, DepthB, ViewRectCopy);
 			DepthOut = DepthB;
 		}
-		Visible[Index].Buffers->DispatchFluidRender(GraphBuilder, GlobalShaderMap, SceneColor, SceneDepth, DepthA, DepthOut, InView, Visible[Index].PixelRect);
+		Visible[Index].Buffers->DispatchFluidRender(GraphBuilder, GlobalShaderMap, SceneColor, SceneDepth, DepthA, DepthOut, InView, Visible[Index].PixelRect,
+			RenderRegistry->Quality);
 		if (!bLast)
 		{
 			Swap(DepthA, DepthB);

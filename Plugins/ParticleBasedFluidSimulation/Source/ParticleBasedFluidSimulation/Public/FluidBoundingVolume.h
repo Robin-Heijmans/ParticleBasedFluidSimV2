@@ -223,6 +223,15 @@ public:
 		ToolTip = "Most simulation steps (of 1/60 s each) per frame. The fluid moves at real-time speed down to 60 / MaxSubsteps fps (3 = 20 fps); below that it slows down instead of costing ever more GPU time. Each extra step costs about one more simulation's worth of GPU time in that frame. 1 = old behaviour (slow motion below 60 fps)."))
 	int32 MaxSubsteps = 3;
 
+	/** B-061: skip the GPU simulation of fluid that has come to rest, and wake it up on any change. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Simulation", meta = (DisplayName = "Sleep When Settled",
+		ToolTip = "On (default): once the fluid has come to rest (no particle faster than a small fraction of the smoothing radius per second for about a second) and nothing can stir it (no emitter emitting, no sink, no external force, no wave maker, no collider moving inside the box), the GPU simulation of this volume is skipped and the fluid keeps being drawn as it is, at almost no GPU cost. It wakes up by itself, with no jump, as soon as anything changes: a collider or force moves in, an emitter starts, the volume moves or rotates, or a Fluid Setting changes. Off: the volume is simulated every frame (needed only if you want the tiny resting motion of the particles to keep going)."))
+	bool bSleepWhenSettled = true;
+
+	/** B-061: true while the GPU simulation of this volume sleeps (settled, see Sleep When Settled). */
+	UFUNCTION(BlueprintPure, Category = "Atlas/Simulation", meta = (ToolTip = "True while the fluid has settled and its GPU simulation is skipped (Sleep When Settled). It wakes up by itself when anything changes."))
+	bool IsFluidSleeping() const;
+
 	/** B-025: apply Gravity in world units instead of the volume's local units (off = the fluid behaves the same at any scale). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Atlas/Simulation", meta = (DisplayName = "Scale Gravity With Volume", EditCondition = "ScaleMode == EFluidScaleMode::ScaleEverything",
 		ToolTip = "Off (default): the fluid behaves exactly the same at any actor scale, like a scaled copy (Gravity is in the volume's local units, so in the world it looks Scale times stronger). On: Gravity is in world units, so inside the volume it is divided by the actor scale: a volume scaled 4x falls and sloshes like a 4x bigger body of liquid (slower relative to its size, as in real life). Non-uniform scale divides each axis by its own scale. Only used with Scale Mode = Scale Everything (in Extend Area the simulation runs in world units already)."))

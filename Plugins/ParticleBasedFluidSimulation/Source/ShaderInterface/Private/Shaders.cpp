@@ -32,6 +32,7 @@ namespace Shaders
     IMPLEMENT_GLOBAL_SHADER(FRenderBrickMarkShader,                     "/Shaders/Compute/RenderPrep.usf", "MarkBricks", SF_Compute);
     IMPLEMENT_GLOBAL_SHADER(FFluidRegionShader,                         "/Shaders/Compute/RenderPrep.usf", "BuildFluidRegion", SF_Compute);
     IMPLEMENT_GLOBAL_SHADER(FFluidCopyDepthShader,                      "/Shaders/Compute/FluidMarch.usf", "CopyDepth", SF_Compute);
+    IMPLEMENT_GLOBAL_SHADER(FFluidUpsampleShader,                       "/Shaders/Compute/FluidMarch.usf", "Upsample", SF_Compute); // B-064
 
     // Fluid Math Kernels
     IMPLEMENT_GLOBAL_SHADER(FFluidMathEmitParticles,                    "/Shaders/Compute/FluidMath.usf", "EmitParticles", SF_Compute);
@@ -89,6 +90,18 @@ namespace RenderDispatch
             ERDGPassFlags::Compute, ComputeShader, PassParameters, FComputeShaderUtils::GetGroupCount(FIntVector(Params.RegionBrickCount), 4));
     }
 
+    FRDGPassRef Upsample(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidUpsampleParams& Params, bool bWriteFluidDepth)
+    {
+        using ShaderType = Shaders::FFluidUpsampleShader;
+        ShaderType::FParameters* PassParameters = GraphBuilder.AllocParameters<ShaderType::FParameters>();
+        *PassParameters = Params;
+        ShaderType::FPermutationDomain Permutation;
+        Permutation.Set<ShaderType::FWriteFluidDepth>(bWriteFluidDepth);
+        TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap, Permutation);
+        const FIntPoint DispatchSize = Params.DispatchMax - Params.DispatchMin;
+        return FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Atlas Upsample x%d %dx%d", Params.Downsample, DispatchSize.X, DispatchSize.Y),
+            ERDGPassFlags::Compute, ComputeShader, PassParameters, FComputeShaderUtils::GetGroupCount(DispatchSize, 8));
+    }
     FRDGPassRef CopyDepth(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidCopyDepthParams& Params)
     {
         using ShaderType = Shaders::FFluidCopyDepthShader;
@@ -143,7 +156,8 @@ namespace RenderDispatch
         FRDGBuilder& GraphBuilder, 
         FGlobalShaderMap* GlobalShaderMap, 
         FFluidMarchParams Params,
-        bool bWriteFluidDepth)  
+        bool bWriteFluidDepth,
+        bool bLowRes)
     {
         RDG_EVENT_SCOPE(GraphBuilder, "Atlas FluidMarch");
     
@@ -153,16 +167,18 @@ namespace RenderDispatch
         //DensityMap Input
         *PassParameters = Params;
 
-        // Only the pixels the volume's box can cover (B-031), not the whole scene colour texture.
-        const FIntPoint DispatchSize = Params.DispatchMax - Params.DispatchMin;
+        // Only the pixels the volume's box can cover (B-031), not the whole scene colour texture. B-064 low resolution: one
+        // thread per Downsample x Downsample block.
+        const FIntPoint DispatchSize = bLowRes ? FIntPoint(Params.LowResSize.X, Params.LowResSize.Y) : Params.DispatchMax - Params.DispatchMin;
         const FIntVector DispatchCount = FComputeShaderUtils::GetGroupCount(DispatchSize, 8);
         ShaderType::FPermutationDomain Permutation;
-        Permutation.Set<ShaderType::FWriteFluidDepth>(bWriteFluidDepth);
+        Permutation.Set<ShaderType::FWriteFluidDepth>(bWriteFluidDepth && !bLowRes);
+        Permutation.Set<ShaderType::FLowRes>(bLowRes);
         TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap, Permutation);
 
         return FComputeShaderUtils::AddPass(
             GraphBuilder,
-            RDG_EVENT_NAME("Execute Atlas FluidMarch %dx%d%s", DispatchSize.X, DispatchSize.Y, bWriteFluidDepth ? TEXT(" +depth") : TEXT("")),
+            RDG_EVENT_NAME("Execute Atlas FluidMarch %dx%d%s%s", DispatchSize.X, DispatchSize.Y, bWriteFluidDepth ? TEXT(" +depth") : TEXT(""), bLowRes ? TEXT(" (low res)") : TEXT("")),
             ERDGPassFlags::Compute,
             ComputeShader,
             PassParameters,
@@ -182,11 +198,12 @@ namespace FluidMathDispatch
         // One thread per ALIVE particle (B-039): indirect dispatch, the group count (ParticleGroupSize threads each) comes
         // from the GPU-side alive count (FinalizeParticleCount), so nothing waits for the GPU and an empty pool costs nothing.
         template <typename ShaderType>
-        FRDGPassRef AddParticlePass(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const typename ShaderType::FParameters& Params, FRDGEventName&& PassName)
+        FRDGPassRef AddParticlePass(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const typename ShaderType::FParameters& Params, FRDGEventName&& PassName,
+            const typename ShaderType::FPermutationDomain& Permutation = typename ShaderType::FPermutationDomain())
         {
             typename ShaderType::FParameters* PassParameters = GraphBuilder.AllocParameters<typename ShaderType::FParameters>();
             *PassParameters = Params;
-            TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap);
+            TShaderMapRef<ShaderType> ComputeShader(GlobalShaderMap, Permutation);
 
             return FComputeShaderUtils::AddPass(
                 GraphBuilder,
@@ -286,9 +303,13 @@ namespace FluidMathDispatch
         return AddParticlePass<Shaders::FFluidMathCalculateDensity>(GraphBuilder, GlobalShaderMap, Params, RDG_EVENT_NAME("Atlas CalculateDensity"));
     }
 
-    FRDGPassRef CalculatePressureForce(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params)
+    FRDGPassRef CalculatePressureForce(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params, bool bSurfaceTension)
     {
-        return AddParticlePass<Shaders::FFluidMathCalculatePressureForce>(GraphBuilder, GlobalShaderMap, Params, RDG_EVENT_NAME("Atlas CalculatePressureForce"));
+        using ShaderType = Shaders::FFluidMathCalculatePressureForce;
+        ShaderType::FPermutationDomain Permutation;
+        Permutation.Set<ShaderType::FSurfaceTension>(bSurfaceTension);
+        return AddParticlePass<ShaderType>(GraphBuilder, GlobalShaderMap, Params,
+            RDG_EVENT_NAME("Atlas CalculatePressureForce%s", bSurfaceTension ? TEXT(" + surface tension") : TEXT("")), Permutation);
     }
 
     FRDGPassRef ViscosityIteration(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidViscosityParams& Params, uint32 Iteration, uint32 NumIterations)

@@ -299,7 +299,7 @@ void UFluidBoundingVolumeComponent::OnFluidValuesChanged()
 void UFluidBoundingVolumeComponent::UpdateGlowLight()
 {
     UWorld* World = GetWorld();
-    const bool bGlows = Look.ShadingModel == EFluidShadingModel::Emissive && Look.GlowLightStrength > 0.f && Look.EmissiveIntensity > 0.f;
+    const bool bGlows = (Look.ShadingModel == EFluidShadingModel::Emissive || Look.ShadingModel == EFluidShadingModel::Metal) && Look.GlowLightStrength > 0.f && Look.EmissiveIntensity > 0.f;
     if (IsTemplate() || !IsRegistered() || !World || !Bounds || !bGlows)
     {
         DestroyGlowLight();
@@ -1271,6 +1271,11 @@ int32 UFluidBoundingVolumeComponent::GetParticleCapacity() const
 int32 UFluidBoundingVolumeComponent::GetGPUAliveParticleCount() const
 {
     return GPUStats.IsValid() && State == EAtlasVolumeState::SIMULATE ? GPUStats->AliveParticles.load(std::memory_order_relaxed) : -1;
+}
+
+bool UFluidBoundingVolumeComponent::IsFluidSleeping() const
+{
+    return GPUStats.IsValid() && State == EAtlasVolumeState::SIMULATE && GPUStats->bSleeping.load(std::memory_order_relaxed);
 }
 
 int32 UFluidBoundingVolumeComponent::GetCPUParticleCount() const

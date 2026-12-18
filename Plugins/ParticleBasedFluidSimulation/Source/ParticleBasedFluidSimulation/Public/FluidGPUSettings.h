@@ -402,6 +402,14 @@ struct FFluidGPUStats
 	std::atomic<int32> AliveParticles { -1 }; // -1 = not read back yet
 	std::atomic<int32> Capacity { 0 };
 	std::atomic<float> MaxSpeed { 0.f };       // fastest particle of a recent frame (local units/s), for the speed substeps
+	// B-061: mean particle speed of a recent frame (local units/s), the "settled" test of Sleep When Settled. -1 = not read back.
+	// Settled fluid keeps a few jittering surface particles (MaxSpeed stays around 3 smoothing radii/s), the mean drops low.
+	std::atomic<float> MeanSpeed { -1.f };
+	// B-060: GPU memory of the volume's persistent resources (particle buffers, lookup, density / heat / flow maps), bytes.
+	// Written by the render thread whenever a resource is (re)created. Excludes per-frame transient buffers.
+	std::atomic<int64> GPUMemoryBytes { 0 };
+	// B-061: true while the volume sleeps (settled, simulation skipped). Written by the game thread (FFluidExtention).
+	std::atomic<bool> bSleeping { false };
 };
 
 // ---------
@@ -442,6 +450,23 @@ static constexpr float FluidMaxPressurePerRadiusSq = 1875.f;
 inline float FluidStablePressureAmplifier(float PressureAmplifier, float SmoothingRadius)
 {
 	return FMath::Min(FMath::Max(PressureAmplifier, 0.f), FluidMaxPressurePerRadiusSq * SmoothingRadius * SmoothingRadius);
+}
+
+/**
+ * Surface tension stability (B-077). The surface tension makes capillary waves at the particle scale: with the pull
+ * SurfaceTension acting over a surface layer about a third of a smoothing radius deep, sigma / rho ~ 0.3 * SurfaceTension * h
+ * and the shortest wave (wavelength 2h) has omega^2 ~ 9 * SurfaceTension / h^2. The explicit 1/60 s step only carries it
+ * while omega * dt stays below about 1, so the stiffest usable value grows with SmoothingRadius^2, like the pressure (B-056).
+ * Both solvers use min(SurfaceTension, FluidMaxSurfaceTensionPerRadiusSq * SmoothingRadius^2). Measured headless (h = 3,
+ * 4096 particles dropped as a block): clean single body up to 2500 (~280 h^2); from 3000 the surface keeps throwing off
+ * small droplets (10-20 particle clusters flying up to 30 units high), so the cap is 275 h^2 (2475 at h = 3).
+ */
+static constexpr float FluidMaxSurfaceTensionPerRadiusSq = 275.f;
+
+/** Surface Tension both solvers use: the setting, capped at what the fixed step can carry at this smoothing radius. */
+inline float FluidStableSurfaceTension(float SurfaceTension, float SmoothingRadius)
+{
+	return FMath::Min(FMath::Max(SurfaceTension, 0.f), FluidMaxSurfaceTensionPerRadiusSq * SmoothingRadius * SmoothingRadius);
 }
 
 /**
@@ -522,6 +547,8 @@ struct FFluidGPUSettings
 	float WallFriction = 0.f;
 	// Settings.YieldStrength (B-034 lava): local units/s^2, 0 = off.
 	float YieldStrength = 0.f;
+	// Settings.SurfaceTension (B-077) after FluidStableSurfaceTension: local units/s^2, 0 = off (no extra work).
+	float SurfaceTension = 0.f;
 	// B-039: size of the particle pool (GPU buffers, hash table). Alive particles live in [0, AliveCount) of it; the
 	// alive count itself is GPU-side only. Fixed at allocation (FParticleBuffers forces it to the allocated size).
 	uint32 ParticleCapacity = 0;
@@ -549,7 +576,7 @@ struct FFluidGPUSettings
 	uint32 DensityMapResolution = 128;
 	// Gaussian blur of the density map (sigma, local units). 0 = off.
 	float SurfaceSmoothing = 1.5f;
-	// B-036 material look (FFluidLookSettings). ShadingModel: 0 = Transparent, 1 = Scattering, 2 = Emissive
+	// B-036 material look (FFluidLookSettings). ShadingModel: 0 = Transparent, 1 = Scattering, 2 = Emissive, 3 = Metal (B-053)
 	// (EFluidShadingModel; FluidMarch.usf SHADING_* constants).
 	uint32 ShadingModel = 0;
 	float Roughness = 0.07f;
@@ -561,6 +588,9 @@ struct FFluidGPUSettings
 	float CrustScale = 8.f;                                   // local units
 	FVector3f CrustColor = FVector3f(0.035f, 0.03f, 0.028f);
 	float FlowSpeed = 1.f;
+	// B-053 Metal: specular colour (F0) and thin-film oxide strength. Metal also uses the Emissive and Crust values above.
+	FVector3f MetalReflectance = FVector3f(0.6f, 0.58f, 0.55f);
+	float Iridescence = 0.f;
 
 	// --- B-038 surface waves / B-058 flow ripples (render only, FFluidLookSettings::Waves / FlowRipples) ---
 	// Waves: lengths in local units, Direction in radians (from local X towards local Y, around the up axis). FlowRipples 0 = off

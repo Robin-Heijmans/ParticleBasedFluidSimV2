@@ -55,19 +55,17 @@ RWStructuredBuffer<float3> Velocities;
 RWStructuredBuffer<float> Densities;
 RWStructuredBuffer<float> NearDensities;
 // Spatial lookup (B-029: counting sort, see CountingSort.usf and FParticleBuffers::BuildSpatialLookup).
-// After ReorderParticles all particle buffers are sorted by key: SpatialIndices[i] = uint3(i, hash, key) and the
-// particles of key K are i in [SpatialOffsets[K], SpatialOffsets[K + 1]). B-039/B-040: SpatialOffsets has ParticleCapacity + 2
+// After ReorderParticles all particle buffers are sorted by key: the particles of key K are i in
+// [SpatialOffsets[K], SpatialOffsets[K + 1]). B-039/B-040: SpatialOffsets has ParticleCapacity + 2
 // entries (one per hash key, the "dead" key ParticleCapacity of removed particles, and the end), so after the scan
 // SpatialOffsets[ParticleCapacity] = the alive count and K + 1 is always valid.
-// RenderPrep.usf still walks SpatialIndices from SpatialOffsets[K] until the key changes; both layouts agree.
-RWStructuredBuffer<uint3> SpatialIndices; //uint3(index, hash, key)
 RWStructuredBuffer<uint> SpatialOffsets;  // per key (+ 1 end entry): particle count while building, then start index (exclusive prefix sum)
-RWStructuredBuffer<uint3> ParticleCells;  // per (unsorted) particle: uint3(hash, key, rank within key). Transient.
+RWStructuredBuffer<uint2> ParticleCells;  // per (unsorted) particle: uint2(key, rank within key). Transient.
 // ReorderParticles only (FFluidReorderParams): inputs as SRVs, so the pass stays within the 8 UAVs of SM5.
 StructuredBuffer<float3> SrcPositions;
 StructuredBuffer<float3> SrcPredictedPositions;
 StructuredBuffer<float3> SrcVelocities;
-StructuredBuffer<uint3> SrcParticleCells;
+StructuredBuffer<uint2> SrcParticleCells;
 StructuredBuffer<uint> SrcSpatialOffsets;
 RWStructuredBuffer<float3> SortedPositions;          // ReorderParticles targets (transient, copied back by C++)
 RWStructuredBuffer<float3> SortedPredictedPositions;
@@ -129,6 +127,13 @@ uint ViscosityExplicit;
 uint ViscosityApplyYield;
 uint ViscosityPrepare;                              // 1: the prepare pass of the implicit path (see ViscosityIteration)
 uint ViscosityLastPass;                             // 1: the last viscosity pass of this step
+
+// Surface tension (B-077, molten metals B-053), see the section "Surface tension" below. ATLAS_SURFACE_TENSION is a
+// permutation of CalculatePressureForce (0 = off: no extra work).
+#ifndef ATLAS_SURFACE_TENSION
+#define ATLAS_SURFACE_TENSION 0
+#endif
+float SurfaceTension;                               // pull on a particle at a flat free surface (local units/s^2), after FluidStableSurfaceTension
 
 // Never negative: below the target density particles do not pull each other in (tensile instability / clumping).
 float ConvertDensityToPressure(float Density) {
@@ -461,10 +466,82 @@ float3 BoxWallPressureForce(float Pressure, float3 GradientSum, float Inside, fl
     return Push * Pressure + 0.5f * GradientScale * Ratio * GradientSum;
 }
 
+// ---------
+// Surface tension (B-077, for the molten metals of B-053). A pairwise cohesion force between neighbours (as in Akinci et al.
+// 2013, "Versatile Surface Tension and Adhesion for SPH Fluids", with their K_ij = 2 rho0 / (rho_i + rho_j), stronger in the
+// thin surface layer). A particle inside the liquid is pulled equally from all sides; at the surface only inwards, so the
+// liquid minimises its surface: puddles keep a rounded, thick edge, a stream stays a rounded rivulet with a rounded front,
+// splashes fly as round blobs. With mass 1 and volume 1 / TargetDensity:
+//   a_i += SurfaceTension / (pi h^3 rho0 G0) * sum_j K_ij f(r_ij / h) Dir_ij
+// Dir = unit vector towards the neighbour. The kernel only attracts beyond the rest spacing s0 = TargetDensity^(-1/3):
+// f(x) = (x - x0) (1 - x)^2 for x0 = s0 / h < x < 1, else 0. The pressure alone keeps neighbours apart; the cohesion only pulls
+// on stretched bonds at the surface and in thinning necks. (Akinci's kernel attracts down to 0.28 h, well inside the rest
+// spacing here (0.4-0.6 h): it fought the pressure and pulled the liquid into small clumps, even in zero gravity. Their
+// curvature term made the surface wobble and grow lumps above SurfaceTension ~300 at the fixed step, so it is not used.)
+// G0 = integral over [x0, 1] of f(x) x^2 dx normalises it: a particle exactly at a flat free surface of liquid at rest density
+// is pulled in with SurfaceTension (local units/s^2, compare with gravity 98.1). Part of that only cancels the outward push
+// of the near pressure at a free surface (about NearPressureMultiplier / h), so visible beading starts at several hundred.
+// Walls and colliders do not attract the liquid (no adhesion, no mirrored cohesion): it does not wet them (contact angle near
+// 180 degrees), like molten metal on a mould or on rock: a puddle pulls away from the walls into one rounded body instead of
+// clinging to them or spreading into a film. (A full mirror, contact angle 90 degrees, was tried: the liquid then gathered
+// along the walls into a ring.) The B-045 density / pressure mirror is unchanged. Mirrors the CPU
+// FFluidSimulationSystem::CalculatePressureForce.
+// ---------
+// K_ij is capped at 2 (pairs of nearly isolated particles in a splash; FluidCohesionKMax on the CPU).
+#define COHESION_K_MAX 2.0f
+
+// x0 = rest spacing / h, where the cohesion starts (FluidCohesionStart on the CPU).
+float CohesionStart() {
+    return clamp(pow(max(TargetDensity, MIN_DENSITY_ABSOLUTE), -1.0f / 3.0f) / SmoothingRadius, 0.2f, 0.8f);
+}
+
+// Cohesion kernel shape, x = r / h.
+float CohesionShape(float x, float x0) {
+    float s = 1.0f - x;
+    return x > x0 && x < 1.0f ? (x - x0) * s * s : 0.0f;
+}
+
+// G0 = integral from x0 to 1 of f(r) r^2 dr, f(r) = -x0 + (1 + 2 x0) r - (2 + x0) r^2 + r^3 (FluidCohesionFlatPull on the CPU).
+float CohesionFlatPull(float x0) {
+    float F1 = -x0 / 3.0f + (1.0f + 2.0f * x0) / 4.0f - (2.0f + x0) / 5.0f + 1.0f / 6.0f;
+    float F0 = x0 * x0 * x0 * (-x0 / 3.0f + x0 * ((1.0f + 2.0f * x0) / 4.0f + x0 * (-(2.0f + x0) / 5.0f + x0 / 6.0f)));
+    return max(F1 - F0, 1e-8f);
+}
+
 // Particles of one hash key, as an index range of the (sorted) particle buffers.
 void GetKeyRange(uint Key, out uint Start, out uint End) {
     Start = SpatialOffsets[Key];
     End = SpatialOffsets[Key + 1u]; // B-039: end entry at [ParticleCapacity] = alive count
+}
+
+// B-063: the 27 neighbour cells walked as 9 rows of 3 cells along x. HashKey1 = 1 (SpatialHash3D.ush), so the cells x-1,
+// x and x+1 of a row normally get 3 consecutive keys, and their particles are one contiguous range of the sorted buffers,
+// [SpatialOffsets[k0], SpatialOffsets[k0 + 3]). Where the keys wrap around the table (k2 != k0 + 2) the row falls back to
+// its 3 per-cell ranges. Finds the same neighbours as the 27-cell loop (and the CPU reference) with a third of the offset
+// lookups and inner loops.
+struct FNeighbourRow {
+    uint3 Start;
+    uint3 End;
+    uint Count; // 1 (one merged range in .x) or 3
+};
+FNeighbourRow GetNeighbourRow(int3 CentreCoords, uint Row) {
+    int3 First = CentreCoords + int3(-1, int(Row / 3u) - 1, int(Row % 3u) - 1);
+    uint K0 = GetKeyFromHash(HashCell(First), ParticleCapacity);
+    uint K2 = GetKeyFromHash(HashCell(First + int3(2, 0, 0)), ParticleCapacity);
+    FNeighbourRow R;
+    if (K2 == K0 + 2u) {
+        // K0 + 3 <= ParticleCapacity: SpatialOffsets[ParticleCapacity] (start of the dead key) ends the last key.
+        R.Count = 1u;
+        R.Start = SpatialOffsets[K0].xxx;
+        R.End = SpatialOffsets[K0 + 3u].xxx;
+    }
+    else {
+        uint K1 = GetKeyFromHash(HashCell(First + int3(1, 0, 0)), ParticleCapacity);
+        R.Count = 3u;
+        R.Start = uint3(SpatialOffsets[K0], SpatialOffsets[K1], SpatialOffsets[K2]);
+        R.End = uint3(SpatialOffsets[K0 + 1u], SpatialOffsets[K1 + 1u], SpatialOffsets[K2 + 1u]);
+    }
+    return R;
 }
 
 // Acceleration of all external forces at Pos for a particle moving with Vel (B-006).
@@ -586,7 +663,7 @@ void UpdateSpatialLookup (uint3 id : SV_DispatchThreadID) {
     if ((OpenFaces != 0u || NumSinks != 0u) && IsKilled(Positions[index])) key = ParticleCapacity;
     uint rank;
     InterlockedAdd(SpatialOffsets[key], 1u, rank);
-    ParticleCells[index] = uint3(hash, key, rank);
+    ParticleCells[index] = uint2(key, rank);
 }
 
 // Counting sort, last step (after the prefix sum turned the counts into start indices): move every particle to its
@@ -596,13 +673,12 @@ void UpdateSpatialLookup (uint3 id : SV_DispatchThreadID) {
 void ReorderParticles (uint3 id : SV_DispatchThreadID) {
     if (id.x >= AliveCount()) return;
 
-    uint3 cellData = SrcParticleCells[id.x]; // (hash, key, rank)
-    if (cellData.y >= ParticleCapacity) return; // B-040: removed (dead key), its slot is dropped
-    uint dst = SrcSpatialOffsets[cellData.y] + cellData.z;
+    uint2 cellData = SrcParticleCells[id.x]; // (key, rank)
+    if (cellData.x >= ParticleCapacity) return; // B-040: removed (dead key), its slot is dropped
+    uint dst = SrcSpatialOffsets[cellData.x] + cellData.y;
     SortedPositions[dst] = SrcPositions[id.x];
     SortedPredictedPositions[dst] = SrcPredictedPositions[id.x];
     SortedVelocities[dst] = SrcVelocities[id.x];
-    SpatialIndices[dst] = uint3(dst, cellData.x, cellData.y);
 }
 
 [numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
@@ -617,19 +693,20 @@ void CalculateDensity (uint3 id : SV_DispatchThreadID) {
     float density = 0.0f;
     float nearDensity = 0.0f;
 
-    for (int cellOffset = 0; cellOffset < 27; cellOffset++) {
-        uint hash = HashCell(centreCoords + offsets3D[cellOffset]);
-        uint key = GetKeyFromHash(hash, ParticleCapacity);
-        uint start, end;
-        GetKeyRange(key, start, end);
+    for (uint row = 0u; row < 9u; row++) { // B-063: 9 rows of 3 cells (GetNeighbourRow)
+        FNeighbourRow neighbourRow = GetNeighbourRow(centreCoords, row);
+        for (uint segment = 0u; segment < neighbourRow.Count; segment++) {
+            uint start = neighbourRow.Start[segment];
+            uint end = neighbourRow.End[segment];
 
-        for (uint particleIndex = start; particleIndex < end; particleIndex++) {
-            float3 offset = PredictedPositions[particleIndex] - pos;
-            float sqrDistance = dot(offset, offset);
-            if (sqrDistance <= sqrRadius) {
-                float distance = sqrt(sqrDistance);
-                density += SmoothingKernel(distance, SmoothingRadius); // assuming mass = 1.0f
-                nearDensity += NearDensityKernel(distance, SmoothingRadius);
+            for (uint particleIndex = start; particleIndex < end; particleIndex++) {
+                float3 offset = PredictedPositions[particleIndex] - pos;
+                float sqrDistance = dot(offset, offset);
+                if (sqrDistance <= sqrRadius) {
+                    float distance = sqrt(sqrDistance);
+                    density += SmoothingKernel(distance, SmoothingRadius); // assuming mass = 1.0f
+                    nearDensity += NearDensityKernel(distance, SmoothingRadius);
+                }
             }
         }
     }
@@ -660,34 +737,44 @@ void CalculatePressureForce (uint3 id : SV_DispatchThreadID) {
     // B-045: pressure gradient sums for the mirrored liquid behind the walls (BoxWallPressureForce).
     float3 pressureGradientSum = float3(0.0f, 0.0f, 0.0f);
     float3 nearPressureGradientSum = float3(0.0f, 0.0f, 0.0f);
+#if ATLAS_SURFACE_TENSION
+    // Surface tension (B-077): sum of K_ij f(r / h) Dir over the neighbours (see "Surface tension").
+    float cohesionStart = CohesionStart();
+    float3 cohesionSum = float3(0.0f, 0.0f, 0.0f);
+#endif
 
-    for (int cellOffset = 0; cellOffset < 27; cellOffset++) {
-        uint hash = HashCell(centreCoords + offsets3D[cellOffset]);
-        uint key = GetKeyFromHash(hash, ParticleCapacity);
-        uint start, end;
-        GetKeyRange(key, start, end);
+    for (uint row = 0u; row < 9u; row++) { // B-063: 9 rows of 3 cells (GetNeighbourRow)
+        FNeighbourRow neighbourRow = GetNeighbourRow(centreCoords, row);
+        for (uint segment = 0u; segment < neighbourRow.Count; segment++) {
+            uint start = neighbourRow.Start[segment];
+            uint end = neighbourRow.End[segment];
 
-        for (uint particleIndex = start; particleIndex < end; particleIndex++) {
-            if (particleIndex == id.x) continue;
-            float3 offset = PredictedPositions[particleIndex] - pos;
-            float sqrDistance = dot(offset, offset);
-            if (sqrDistance <= sqrRadius) {
-                float distance = sqrt(sqrDistance);
-                // Unit vector towards the neighbour; the kernel slopes are negative, so positive pressure pushes away.
-                float3 direction = distance > COINCIDENT_DISTANCE * SmoothingRadius ? offset / distance : CoincidentDirection(id.x, particleIndex);
-                float neighbourDensity = Densities[particleIndex];
-                float neighbourNearDensity = NearDensities[particleIndex];
-                float sharedPressure = (ConvertDensityToPressure(neighbourDensity) + pressure) * 0.5f;
-                float sharedNearPressure = (ConvertNearDensityToNearPressure(neighbourNearDensity) + nearPressure) * 0.5f;
-                pressureForce += direction * (SmoothingKernelDerivative(distance, SmoothingRadius) * sharedPressure / max(neighbourDensity, minDensity));
-                pressureForce += direction * (NearDensityKernelDerivative(distance, SmoothingRadius) * sharedNearPressure / max(neighbourNearDensity, MIN_DENSITY_ABSOLUTE));
-                pressureGradientSum += direction * (SmoothingKernelDerivative(distance, SmoothingRadius) * (ConvertDensityToPressure(neighbourDensity) - pressure) / max(neighbourDensity, minDensity));
-                nearPressureGradientSum += direction * (NearDensityKernelDerivative(distance, SmoothingRadius) * (ConvertNearDensityToNearPressure(neighbourNearDensity) - nearPressure) / max(neighbourNearDensity, MIN_DENSITY_ABSOLUTE));
-                float approach = dot((PredictedPositions[particleIndex] - Positions[particleIndex]) / LOOK_AHEAD_TIME - velocity, direction);
-                if (approach < 0.0f) {
-                    float mu = SmoothingRadius * approach * distance / (sqrDistance + 0.01f * sqrRadius);
-                    float meanDensity = max(0.5f * (density + neighbourDensity), minDensity);
-                    impactAcceleration -= direction * (impactScale * mu / meanDensity * SmoothingKernelDerivative(distance, SmoothingRadius));
+            for (uint particleIndex = start; particleIndex < end; particleIndex++) {
+                if (particleIndex == id.x) continue;
+                float3 offset = PredictedPositions[particleIndex] - pos;
+                float sqrDistance = dot(offset, offset);
+                if (sqrDistance <= sqrRadius) {
+                    float distance = sqrt(sqrDistance);
+                    // Unit vector towards the neighbour; the kernel slopes are negative, so positive pressure pushes away.
+                    float3 direction = distance > COINCIDENT_DISTANCE * SmoothingRadius ? offset / distance : CoincidentDirection(id.x, particleIndex);
+                    float neighbourDensity = Densities[particleIndex];
+                    float neighbourNearDensity = NearDensities[particleIndex];
+                    float sharedPressure = (ConvertDensityToPressure(neighbourDensity) + pressure) * 0.5f;
+                    float sharedNearPressure = (ConvertNearDensityToNearPressure(neighbourNearDensity) + nearPressure) * 0.5f;
+                    pressureForce += direction * (SmoothingKernelDerivative(distance, SmoothingRadius) * sharedPressure / max(neighbourDensity, minDensity));
+                    pressureForce += direction * (NearDensityKernelDerivative(distance, SmoothingRadius) * sharedNearPressure / max(neighbourNearDensity, MIN_DENSITY_ABSOLUTE));
+                    pressureGradientSum += direction * (SmoothingKernelDerivative(distance, SmoothingRadius) * (ConvertDensityToPressure(neighbourDensity) - pressure) / max(neighbourDensity, minDensity));
+                    nearPressureGradientSum += direction * (NearDensityKernelDerivative(distance, SmoothingRadius) * (ConvertNearDensityToNearPressure(neighbourNearDensity) - nearPressure) / max(neighbourNearDensity, MIN_DENSITY_ABSOLUTE));
+                    float approach = dot((PredictedPositions[particleIndex] - Positions[particleIndex]) / LOOK_AHEAD_TIME - velocity, direction);
+                    if (approach < 0.0f) {
+                        float mu = SmoothingRadius * approach * distance / (sqrDistance + 0.01f * sqrRadius);
+                        float meanDensity = max(0.5f * (density + neighbourDensity), minDensity);
+                        impactAcceleration -= direction * (impactScale * mu / meanDensity * SmoothingKernelDerivative(distance, SmoothingRadius));
+                    }
+#if ATLAS_SURFACE_TENSION
+                    float k = min(2.0f * TargetDensity / max(density + neighbourDensity, MIN_DENSITY_ABSOLUTE), COHESION_K_MAX);
+                    cohesionSum += direction * (k * CohesionShape(distance / SmoothingRadius, cohesionStart));
+#endif
                 }
             }
         }
@@ -698,6 +785,12 @@ void CalculatePressureForce (uint3 id : SV_DispatchThreadID) {
     pressureForce += BoxWallPressureForce(nearPressure, nearPressureGradientSum, wall.InsideNear, wall.PushNear, wall.MomentNear, 1.0f);
 
     float3 pressureAcceleration = pressureForce / max(density, minDensity) + impactAcceleration;
+#if ATLAS_SURFACE_TENSION
+    {
+        float h3 = SmoothingRadius * SmoothingRadius * SmoothingRadius;
+        pressureAcceleration += cohesionSum * (SurfaceTension / (PI * h3 * max(TargetDensity, MIN_DENSITY_ABSOLUTE) * CohesionFlatPull(cohesionStart)));
+    }
+#endif
     Velocities[id.x] += pressureAcceleration * DeltaTime;
 }
 
@@ -823,20 +916,21 @@ void ViscosityIteration (uint3 id : SV_DispatchThreadID) {
     float3 weightedVelocity = float3(0.0f, 0.0f, 0.0f);
     float weightSum = 0.0f;
 
-    for (int cellOffset = 0; cellOffset < 27; cellOffset++) {
-        uint hash = HashCell(centreCoords + offsets3D[cellOffset]);
-        uint key = GetKeyFromHash(hash, ParticleCapacity);
-        uint start, end;
-        GetKeyRange(key, start, end);
+    for (uint row = 0u; row < 9u; row++) { // B-063: 9 rows of 3 cells (GetNeighbourRow)
+        FNeighbourRow neighbourRow = GetNeighbourRow(centreCoords, row);
+        for (uint segment = 0u; segment < neighbourRow.Count; segment++) {
+            uint start = neighbourRow.Start[segment];
+            uint end = neighbourRow.End[segment];
 
-        for (uint particleIndex = start; particleIndex < end; particleIndex++) {
-            if (particleIndex == id.x) continue;
-            float3 offset = PredictedPositions[particleIndex] - pos;
-            float sqrDistance = dot(offset, offset);
-            if (sqrDistance <= sqrRadius) {
-                float influence = SmoothingKernelViscosity(sqrt(sqrDistance), SmoothingRadius); // assuming mass = 1.0f
-                weightedVelocity += ViscosityVelocitiesIn[particleIndex] * influence; // implicit: already wall-admissible
-                weightSum += influence;
+            for (uint particleIndex = start; particleIndex < end; particleIndex++) {
+                if (particleIndex == id.x) continue;
+                float3 offset = PredictedPositions[particleIndex] - pos;
+                float sqrDistance = dot(offset, offset);
+                if (sqrDistance <= sqrRadius) {
+                    float influence = SmoothingKernelViscosity(sqrt(sqrDistance), SmoothingRadius); // assuming mass = 1.0f
+                    weightedVelocity += ViscosityVelocitiesIn[particleIndex] * influence; // implicit: already wall-admissible
+                    weightSum += influence;
+                }
             }
         }
     }
@@ -879,15 +973,23 @@ void ViscosityIteration (uint3 id : SV_DispatchThreadID) {
 
 // Speed substeps (B-039 follow-up, see FluidSpeedSubsteps in FluidGPUSettings.h).
 float SpeedLimit;                       // safety cap on the speed (local units/s)
-RWStructuredBuffer<uint> MaxSpeedSq;    // [0] = largest squared speed of this frame (float bits; positive floats sort like uints)
+// [0] = largest squared speed of this frame (float bits; positive floats sort like uints).
+// [1] = B-061: sum over the particles of their quantised speed, min(speed * SpeedSumScale, SPEED_SUM_MAX), written only in the
+//       last step part of the frame (SpeedSumEnabled): the mean speed tells settled fluid (a little surface jitter) from
+//       flowing fluid. Quantised to fit 262144 particles in a uint.
+RWStructuredBuffer<uint> MaxSpeedSq;
+float SpeedSumScale;                    // quantisation steps per local unit/s
+uint SpeedSumEnabled;                   // 1 in the last step part of the frame
+#define SPEED_SUM_MAX 4095.0f
 groupshared uint GroupMaxSpeedSq;
+groupshared uint GroupSpeedSum;
 
 // Integrate, clamp into the box, then resolve every collider in list order (same order and maths as the former
 // one-dispatch-per-collider passes; each particle is independent, so the result is the same). Mirrors the end of
 // FFluidSimulationSystem::StepSimulation.
 [numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
 void UpdatePositions (uint3 id : SV_DispatchThreadID, uint GroupIndex : SV_GroupIndex) {
-    if (GroupIndex == 0u) GroupMaxSpeedSq = 0u;
+    if (GroupIndex == 0u) { GroupMaxSpeedSq = 0u; GroupSpeedSum = 0u; }
     GroupMemoryBarrierWithGroupSync();
 
     if (id.x < AliveCount()) {
@@ -908,12 +1010,19 @@ void UpdatePositions (uint3 id : SV_DispatchThreadID, uint GroupIndex : SV_Group
 
         Positions[id.x] = Pos;
         Velocities[id.x] = Vel;
-        InterlockedMax(GroupMaxSpeedSq, asuint(min(dot(Vel, Vel), 1.0e30f)));
+        float FinalSpeedSq = min(dot(Vel, Vel), 1.0e30f);
+        InterlockedMax(GroupMaxSpeedSq, asuint(FinalSpeedSq));
+        if (SpeedSumEnabled != 0u) {
+            InterlockedAdd(GroupSpeedSum, uint(min(sqrt(FinalSpeedSq) * SpeedSumScale, SPEED_SUM_MAX)));
+        }
     }
 
-    // One atomic per group on the frame's maximum.
+    // One atomic per group on the frame's maximum (and the speed sum).
     GroupMemoryBarrierWithGroupSync();
     if (GroupIndex == 0u && GroupMaxSpeedSq > 0u) {
         InterlockedMax(MaxSpeedSq[0], GroupMaxSpeedSq);
+    }
+    if (GroupIndex == 0u && GroupSpeedSum > 0u) {
+        InterlockedAdd(MaxSpeedSq[1], GroupSpeedSum);
     }
 }

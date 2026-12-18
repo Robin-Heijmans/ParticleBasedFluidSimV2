@@ -58,7 +58,10 @@ Two runtime modules (see `ParticleBasedFluidSimulation.uplugin`):
 - UE C++ style: `U`/`F`/`E` prefixes, `UPROPERTY` with a `Category="Atlas/..."`, tabs or 4 spaces
   matching the file you are in. Add `ToolTip`/doc comments to every user-facing property.
 - Never edit or commit `Binaries/`, `Intermediate/`, `Saved/`, `DerivedDataCache/`, `.vs/`, `vars.bat`.
-- `.uasset`/`.umap` are binary: Claude cannot edit them; describe the change for the user instead.
+- `.uasset`/`.umap` are binary: never edit them by hand. New content (demo maps, showcase
+  Blueprints) is built by the `fluid-content` agent with headless editor Python scripts kept in
+  `Plugins/ParticleBasedFluidSimulation/Scripts/`. Don't change Robin's existing maps without asking;
+  otherwise describe the change for the user.
 - Do not commit, push, or open PRs unless the user asks for it in this conversation.
 
 ## Team of agents
@@ -67,5 +70,7 @@ Project subagents live in `.claude/agents/`:
 - `fluid-usability`: editor UX, defaults, docs, workflow.
 - `fluid-gpu-sim`: SPH solver (GPU compute + CPU reference), collisions, buffers.
 - `fluid-rendering`: density map, raymarching, look and performance of the fluid on screen.
+- `fluid-content`: creates and edits `.umap`/`.uasset` through headless editor Python: demo and
+  showcase maps, Blueprint actors built from the plugin components, scenery.
 The prioritised task list is `BACKLOG.md` at the repo root. Check it before starting work, and
 update the item's status when you finish (the lead re-prioritises).

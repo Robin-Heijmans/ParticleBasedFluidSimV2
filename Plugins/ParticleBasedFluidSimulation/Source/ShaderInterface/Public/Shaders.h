@@ -112,10 +112,11 @@ BEGIN_SHADER_PARAMETER_STRUCT(FFluidMathParams, )
     SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float3>, Velocities)
     SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float>, Densities)
     SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float>, NearDensities)
-    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint3>, SpatialIndices) //uint3(index, hash, key)
+    // B-062: no SpatialIndices buffer any more (it was written by the reorder and never read): after the reorder the
+    // particles of key K are [SpatialOffsets[K], SpatialOffsets[K + 1]).
     SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, SpatialOffsets)
     // Counting sort / reorder (B-029), transient per graph. See FParticleBuffers::BuildSpatialLookup.
-    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint3>, ParticleCells) //uint3(hash, key, rank)
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint2>, ParticleCells) //uint2(key, rank)
 
     SHADER_PARAMETER(float, PressureAmplifier)
     SHADER_PARAMETER(float, TargetDensity)
@@ -160,7 +161,15 @@ BEGIN_SHADER_PARAMETER_STRUCT(FFluidMathParams, )
     // Speed substeps (FluidSpeedSubsteps): UpdatePositions caps the speed at SpeedLimit and keeps the largest squared speed
     // of the frame in MaxSpeedSq[0] (float bits), read back for the next frames' substep count.
     SHADER_PARAMETER(float, SpeedLimit)
-    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, MaxSpeedSq)
+    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, MaxSpeedSq) // 2 uints: [0] max speed^2, [1] B-061 quantised speed sum
+    // B-061: in the last step part of the frame (SpeedSumEnabled 1) UpdatePositions adds min(speed * SpeedSumScale, 4095) of
+    // every particle to MaxSpeedSq[1] (read back for the mean speed, the "settled" test of Sleep When Settled).
+    SHADER_PARAMETER(float, SpeedSumScale)
+    SHADER_PARAMETER(uint32, SpeedSumEnabled)
+
+    // Surface tension (B-077, ATLAS_SURFACE_TENSION permutation of CalculatePressureForce only): FFluidGPUSettings::SurfaceTension
+    // (after FluidStableSurfaceTension), local units/s^2.
+    SHADER_PARAMETER(float, SurfaceTension)
 
 END_SHADER_PARAMETER_STRUCT()
 
@@ -206,12 +215,11 @@ BEGIN_SHADER_PARAMETER_STRUCT(FFluidReorderParams, )
     SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float3>, SrcPositions)
     SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float3>, SrcPredictedPositions)
     SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float3>, SrcVelocities)
-    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint3>, SrcParticleCells) //uint3(hash, key, rank)
+    SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint2>, SrcParticleCells) //uint2(key, rank)
     SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, SrcSpatialOffsets) // start index per key
     SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float3>, SortedPositions)
     SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float3>, SortedPredictedPositions)
     SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float3>, SortedVelocities)
-    SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint3>, SpatialIndices) //uint3(index, hash, key)
     SHADER_PARAMETER(uint32, ParticleCapacity)
     SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, ParticleCount)
     RDG_BUFFER_ACCESS(IndirectArgs, ERHIAccess::IndirectArgs)
@@ -381,10 +389,10 @@ BEGIN_SHADER_PARAMETER_STRUCT(FFluidMarchParams, )
     SHADER_PARAMETER(FUintVector3, RegionBrickCount)
     // B-049: raw density at the fluid surface (iso level), a fraction of the target density.
     SHADER_PARAMETER(float, SurfaceThreshold)
-    // B-048: per-texel heat in [0, 1] (RenderPrep.usf, Emissive only; a black dummy otherwise): 1 = the lava moves, molten.
+    // B-048: per-texel heat in [0, 1] (RenderPrep.usf, Emissive and Metal only; a black dummy otherwise): 1 = the lava moves, molten.
     SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture3D<float>, HeatMap)
 
-    // B-036 material look (FFluidLookSettings via FFluidGPUSettings). ShadingModel: 0 Transparent, 1 Scattering, 2 Emissive.
+    // B-036 material look (FFluidLookSettings via FFluidGPUSettings). ShadingModel: 0 Transparent, 1 Scattering, 2 Emissive, 3 Metal.
     SHADER_PARAMETER(uint32, ShadingModel)
     SHADER_PARAMETER(float, Roughness)
     SHADER_PARAMETER(FVector3f, ScatteringColor)
@@ -395,6 +403,9 @@ BEGIN_SHADER_PARAMETER_STRUCT(FFluidMarchParams, )
     SHADER_PARAMETER(float, CrustScale)
     SHADER_PARAMETER(FVector3f, CrustColor)
     SHADER_PARAMETER(float, FlowSpeed)
+    // B-053 Metal (ShadingModel 3): specular colour F0 and thin-film oxide strength. Also uses the Emissive / Crust values.
+    SHADER_PARAMETER(FVector3f, MetalReflectance)
+    SHADER_PARAMETER(float, Iridescence)
 
     // B-038 surface waves (render only, FFluidLookSettings::Waves). Gerstner waves in the plane at right angles to gravity
     // (WaveTangent, WaveBitangent, WaveUp: unit vectors in local space). Lengths in local units, WaveGravity = |gravity|
@@ -416,6 +427,39 @@ BEGIN_SHADER_PARAMETER_STRUCT(FFluidMarchParams, )
     SHADER_PARAMETER(float, FlowRippleSize)
     SHADER_PARAMETER(FVector2f, FlowSpeedRange)
     SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture3D<float4>, FlowMap)
+
+    // B-064 render quality. MaxMarchSteps: density samples per pixel (all segments). PixelStepScale: the march step is at
+    // least this many pixel footprints at the ray's distance (0 = off); PixelAngle: radians per marched pixel.
+    SHADER_PARAMETER(uint32, MaxMarchSteps)
+    SHADER_PARAMETER(float, PixelStepScale)
+    SHADER_PARAMETER(float, PixelAngle)
+    // Low-resolution march (ATLAS_LOW_RES permutation): one pixel per Downsample x Downsample block of the dispatch rect, the
+    // pixel at SampleOffset inside the block. Writes LowColor (rgb, a = fluid seen) and LowDepth (x = depth in, y = fluid
+    // front surface, device Z) for the depth-aware upsample (FFluidUpsampleParams) instead of Target / FluidDepthOut.
+    SHADER_PARAMETER(int32, Downsample)
+    SHADER_PARAMETER(FIntPoint, SampleOffset)
+    SHADER_PARAMETER(FUintVector2, LowResSize)
+    SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, LowColor)
+    SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float2>, LowDepth)
+END_SHADER_PARAMETER_STRUCT()
+
+// FluidMarch.usf "Upsample" (B-064): low-resolution march result -> full resolution inside the dispatch rect. Each pixel
+// blends the 4 nearest low-resolution samples, weighted by distance and by how close their scene depth is to its own; a
+// sample whose fluid is behind this pixel's own geometry (or that saw no fluid) counts as this pixel's scene colour, so
+// edges against scene geometry stay sharp.
+BEGIN_SHADER_PARAMETER_STRUCT(FFluidUpsampleParams, )
+    SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
+    SHADER_PARAMETER_RDG_TEXTURE(Texture2D, SceneColor)
+    SHADER_PARAMETER_RDG_TEXTURE(Texture2D, FluidDepthIn)
+    SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, LowColorIn)
+    SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float2>, LowDepthIn)
+    SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, Target)
+    SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float>, FluidDepthOut)
+    SHADER_PARAMETER(FIntPoint, DispatchMin)
+    SHADER_PARAMETER(FIntPoint, DispatchMax)
+    SHADER_PARAMETER(int32, Downsample)
+    SHADER_PARAMETER(FIntPoint, SampleOffset)
+    SHADER_PARAMETER(FUintVector2, LowResSize)
 END_SHADER_PARAMETER_STRUCT()
 
 // FluidMarch.usf "CopyDepth" (B-032): opaque scene depth -> R32F fluid depth texture (view rect), the start of the
@@ -438,8 +482,11 @@ namespace RenderDispatch
     FRDGPassRef GenerateFlowMap(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FRenderFlowParams& Params);
     FRDGPassRef BlurDensityMap(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FDensityBlurParams Params);
     FRDGPassRef BuildFluidRegion(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidRegionParams& Params);
-    // bWriteFluidDepth: write FluidDepthOut (another volume is drawn after this one).
-    FRDGPassRef Raymarch(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMarchParams Params, bool bWriteFluidDepth);
+    // bWriteFluidDepth: write FluidDepthOut (another volume is drawn after this one). bLowRes (B-064): march LowResSize pixels
+    // into LowColor / LowDepth (bWriteFluidDepth must be false; the upsample writes the depth chain).
+    FRDGPassRef Raymarch(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMarchParams Params, bool bWriteFluidDepth, bool bLowRes = false);
+    // B-064: depth-aware upsample of a low-resolution march into Target (and FluidDepthOut when bWriteFluidDepth).
+    FRDGPassRef Upsample(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidUpsampleParams& Params, bool bWriteFluidDepth);
     FRDGPassRef CopyDepth(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidCopyDepthParams& Params);
 }
 
@@ -458,7 +505,8 @@ namespace FluidMathDispatch
     // ... move every particle to its sorted slot (into the Sorted* buffers).
     FRDGPassRef ReorderParticles(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidReorderParams& Params);
     FRDGPassRef CalculateDensity(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params);
-    FRDGPassRef CalculatePressureForce(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params);
+    // bSurfaceTension (B-077): the ATLAS_SURFACE_TENSION permutation (+ the cohesion force).
+    FRDGPassRef CalculatePressureForce(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FFluidMathParams Params, bool bSurfaceTension = false);
     // One viscosity pass (B-034): explicit, or one implicit Jacobi iteration. See FluidViscosityIterations.
     FRDGPassRef ViscosityIteration(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, const FFluidViscosityParams& Params, uint32 Iteration, uint32 NumIterations);
     // Integrate, box walls and every collider (one pass, B-029).
@@ -524,6 +572,10 @@ namespace Shaders
     	SHADER_USE_PARAMETER_STRUCT(FFluidMathCalculatePressureForce, FGlobalShader);
 
     	using FParameters = FFluidMathParams;
+
+    	// B-077: add the surface tension (cohesion) force.
+    	class FSurfaceTension : SHADER_PERMUTATION_BOOL("ATLAS_SURFACE_TENSION");
+    	using FPermutationDomain = TShaderPermutationDomain<FSurfaceTension>;
 
         // Basic shader initialization
         static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) {
@@ -796,9 +848,38 @@ namespace Shaders
 
     	// B-032: also write the fluid depth chain (only when another volume is drawn after this one).
     	class FWriteFluidDepth : SHADER_PERMUTATION_BOOL("ATLAS_WRITE_FLUID_DEPTH");
-    	using FPermutationDomain = TShaderPermutationDomain<FWriteFluidDepth>;
+    	// B-064: low-resolution march into LowColor / LowDepth (the upsample pass writes the depth chain).
+    	class FLowRes : SHADER_PERMUTATION_BOOL("ATLAS_LOW_RES");
+    	using FPermutationDomain = TShaderPermutationDomain<FWriteFluidDepth, FLowRes>;
 
         // Basic shader initialization
+        static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) {
+            const FPermutationDomain PermutationVector(Parameters.PermutationId);
+            if (PermutationVector.Get<FWriteFluidDepth>() && PermutationVector.Get<FLowRes>()) return false;
+            return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+        }
+
+    	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+    	{
+    		OutEnvironment.SetDefine(TEXT("THREADS_X"), 8);
+    		OutEnvironment.SetDefine(TEXT("THREADS_Y"), 8);
+    		OutEnvironment.SetDefine(TEXT("THREADS_Z"), 1);
+    		OutEnvironment.SetDefine(TEXT("REGION_BRICK"), AtlasRegionBrickSize);
+    	}
+    };
+
+    // B-064: depth-aware upsample of the low-resolution march (FluidMarch.usf "Upsample").
+    class FFluidUpsampleShader : public FGlobalShader
+    {
+    public:
+    	DECLARE_GLOBAL_SHADER(FFluidUpsampleShader);
+    	SHADER_USE_PARAMETER_STRUCT(FFluidUpsampleShader, FGlobalShader);
+
+    	using FParameters = FFluidUpsampleParams;
+
+    	class FWriteFluidDepth : SHADER_PERMUTATION_BOOL("ATLAS_WRITE_FLUID_DEPTH");
+    	using FPermutationDomain = TShaderPermutationDomain<FWriteFluidDepth>;
+
         static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) {
             return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
         }
