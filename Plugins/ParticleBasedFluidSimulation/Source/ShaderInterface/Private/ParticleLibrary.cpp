@@ -13,6 +13,17 @@
 
 // Shows up in "stat gpu" (and CSV profiles) as AtlasSimulation: all simulation passes of all volumes, all substeps.
 DECLARE_GPU_STAT(AtlasSimulation);
+// B-060: one GPU stat per group of passes, so "stat gpu", CSV profiles and bench.bat show where the time goes. GPU stats are
+// exclusive (r.GPUStatsChildTimesIncluded 0): AtlasSimulation / AtlasRendering keep only what is not in one of these.
+DECLARE_GPU_STAT(AtlasSimEmit);       // emitters: append new particles, alive count
+DECLARE_GPU_STAT(AtlasSimForces);     // gravity + external forces, predicted positions
+DECLARE_GPU_STAT(AtlasSimSort);       // spatial lookup: count cells, prefix sum, reorder, compact
+DECLARE_GPU_STAT(AtlasSimDensity);    // density + near density
+DECLARE_GPU_STAT(AtlasSimPressure);   // pressure (+ surface tension) forces
+DECLARE_GPU_STAT(AtlasSimViscosity);  // viscosity (explicit pass or implicit iterations)
+DECLARE_GPU_STAT(AtlasSimIntegrate);  // integrate, walls, colliders, max speed
+DECLARE_GPU_STAT(AtlasRenderDensityMap); // density map rebuild (bricks, gather, heat / flow maps, blur, fluid region)
+DECLARE_GPU_STAT(AtlasRenderMarch);      // raymarch + copy into scene colour
 
 // One thread per particle in the FluidMath kernels (THREADS_X): the indirect args hold groups of this size.
 constexpr uint32 FluidParticleGroupSize = 32;
@@ -111,7 +122,6 @@ bool FParticleBuffers::Initialize_RenderThread(FRHICommandListImmediate& RHICmdL
     // Note: RDG names must be string literals (they are stored as pointers, not copied).
     const FRDGBufferDesc Float3Desc  = FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector3f),    Capacity);
     const FRDGBufferDesc FloatDesc   = FRDGBufferDesc::CreateStructuredDesc(sizeof(float),        Capacity);
-    const FRDGBufferDesc IndicesDesc = FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector3), Capacity);
     // One start index per hash key (Capacity keys), the dead key of removed particles (B-040, start = alive count) and the
     // end entry, see FluidMath.usf GetKeyRange.
     const FRDGBufferDesc OffsetsDesc = FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32),       Capacity + 2);
@@ -126,7 +136,6 @@ bool FParticleBuffers::Initialize_RenderThread(FRHICommandListImmediate& RHICmdL
     VelocitiesRefs[1]         = GraphBuilder.CreateBuffer(Float3Desc, TEXT("Atlas Velocities B"));
     DensitiesRef            = GraphBuilder.CreateBuffer(FloatDesc,   TEXT("Atlas Densities"));
     NearDensitiesRef        = GraphBuilder.CreateBuffer(FloatDesc,   TEXT("Atlas NearDensities"));
-    SpatialIndicesRef       = GraphBuilder.CreateBuffer(IndicesDesc, TEXT("Atlas SpatialIndices"));
     SpatialOffsetsRef       = GraphBuilder.CreateBuffer(OffsetsDesc, TEXT("Atlas SpatialOffsets"));
     ParticleCountRef        = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), 4), TEXT("Atlas ParticleCount"));
     IndirectArgsRef         = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateIndirectDesc(4), TEXT("Atlas ParticleIndirectArgs"));
@@ -141,7 +150,6 @@ bool FParticleBuffers::Initialize_RenderThread(FRHICommandListImmediate& RHICmdL
     UpdateCurrentParticleRefs();
     Densities             = GraphBuilder.ConvertToExternalBuffer(DensitiesRef);
     NearDensities         = GraphBuilder.ConvertToExternalBuffer(NearDensitiesRef);
-    SpatialIndices        = GraphBuilder.ConvertToExternalBuffer(SpatialIndicesRef);
     SpatialOffsets        = GraphBuilder.ConvertToExternalBuffer(SpatialOffsetsRef);
     ParticleCount         = GraphBuilder.ConvertToExternalBuffer(ParticleCountRef);
     IndirectArgs          = GraphBuilder.ConvertToExternalBuffer(IndirectArgsRef);
@@ -154,10 +162,8 @@ bool FParticleBuffers::Initialize_RenderThread(FRHICommandListImmediate& RHICmdL
     UploadPositions.SetNumZeroed(NumUpload);
     UploadVelocities.SetNumZeroed(NumUpload);
     TArray<float> _densities;
-    TArray<FUintVector3> _spatialindicies;
     TArray<uint32> _spatialoffsets;
     _densities.SetNumZeroed(Capacity);
-    _spatialindicies.Init(FUintVector3(uint32(-1)), Capacity);
     _spatialoffsets.Init(0u, Capacity + 2);
     const uint32 InitialCount[4] = { NumInitial, 0u, 0u, 0u };
     const uint32 InitialArgs[4] = { FMath::DivideAndRoundUp(NumInitial, FluidParticleGroupSize), 1u, 1u, 0u };
@@ -167,7 +173,6 @@ bool FParticleBuffers::Initialize_RenderThread(FRHICommandListImmediate& RHICmdL
     GraphBuilder.QueueBufferUpload(VelocitiesRef, UploadVelocities.GetData(), UploadVelocities.NumBytes());
     GraphBuilder.QueueBufferUpload(DensitiesRef,_densities.GetData(), _densities.NumBytes());
     GraphBuilder.QueueBufferUpload(NearDensitiesRef,_densities.GetData(), _densities.NumBytes());
-    GraphBuilder.QueueBufferUpload(SpatialIndicesRef,_spatialindicies.GetData(), _spatialindicies.NumBytes());
     GraphBuilder.QueueBufferUpload(SpatialOffsetsRef,_spatialoffsets.GetData(), _spatialoffsets.NumBytes());
     GraphBuilder.QueueBufferUpload(ParticleCountRef, InitialCount, sizeof(InitialCount));
     GraphBuilder.QueueBufferUpload(IndirectArgsRef, InitialArgs, sizeof(InitialArgs));
@@ -187,7 +192,38 @@ bool FParticleBuffers::Initialize_RenderThread(FRHICommandListImmediate& RHICmdL
     // The *Ref members belonged to that graph.
     RegisteredBuilder = nullptr;
     RegisteredFrame = MAX_uint64;
+    PublishGPUMemory();
     return true;
+}
+
+void FParticleBuffers::PublishGPUMemory() const
+{
+    if (!Stats) return;
+    int64 Bytes = 0;
+    const auto AddBuffer = [&Bytes](const TRefCountPtr<FRDGPooledBuffer>& Buffer)
+    {
+        if (Buffer.IsValid()) Bytes += int64(Buffer->GetSize());
+    };
+    const auto AddTexture = [&Bytes](const TRefCountPtr<IPooledRenderTarget>& Texture)
+    {
+        if (Texture.IsValid()) Bytes += int64(Texture->ComputeMemorySize());
+    };
+    for (int32 Half = 0; Half < 2; Half++)
+    {
+        AddBuffer(PooledPositions[Half]);
+        AddBuffer(PooledPredictedPositions[Half]);
+        AddBuffer(PooledVelocities[Half]);
+    }
+    AddBuffer(Densities);
+    AddBuffer(NearDensities);
+    AddBuffer(SpatialOffsets);
+    AddBuffer(ParticleCount);
+    AddBuffer(IndirectArgs);
+    AddBuffer(FluidRegion);
+    AddTexture(DensityMap);
+    AddTexture(HeatMap);
+    AddTexture(FlowMap);
+    Stats->GPUMemoryBytes = Bytes;
 }
 
 void FParticleBuffers::UpdateCurrentParticleRefs()
@@ -225,7 +261,6 @@ void FParticleBuffers::Register(FRDGBuilder& GraphBuilder)
     UpdateCurrentParticleRefs();
     DensitiesRef            = GraphBuilder.RegisterExternalBuffer(Densities, TEXT("Atlas Densities"));
     NearDensitiesRef        = GraphBuilder.RegisterExternalBuffer(NearDensities, TEXT("Atlas NearDensities"));
-    SpatialIndicesRef       = GraphBuilder.RegisterExternalBuffer(SpatialIndices, TEXT("Atlas SpatialIndices"));
     SpatialOffsetsRef       = GraphBuilder.RegisterExternalBuffer(SpatialOffsets, TEXT("Atlas SpatialOffsets"));
     ParticleCountRef        = GraphBuilder.RegisterExternalBuffer(ParticleCount, TEXT("Atlas ParticleCount"));
     IndirectArgsRef         = GraphBuilder.RegisterExternalBuffer(IndirectArgs, TEXT("Atlas ParticleIndirectArgs"));
@@ -328,6 +363,7 @@ void FParticleBuffers::EmitParticlesForStep(FRDGBuilder& GraphBuilder, FGlobalSh
     const uint32 Capacity = GPUSettings.ParticleCapacity;
     const uint32 Count = FMath::Min(GPUSettings.Spawns.StepCount(Step), Capacity);
     if (Count == 0 || !SpawnsSRV) return;
+    RDG_GPU_STAT_SCOPE(GraphBuilder, AtlasSimEmit);
 
     FFluidEmitParams Emit;
     Emit.Positions = GraphBuilder.CreateUAV(PositionsRef);
@@ -361,13 +397,13 @@ void FParticleBuffers::DispatchFluidMath(FRDGBuilder& GraphBuilder, FGlobalShade
 
     // Transient buffer of the counting sort (B-029). Created once per graph, shared by all substeps.
     const FRDGBufferDesc Float3Desc = FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector3f), Capacity);
-    FRDGBufferRef ParticleCellsRef = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector3), Capacity), TEXT("Atlas ParticleCells"));
+    // B-062: uint2(key, rank) per particle (the hash is not needed after the count).
+    FRDGBufferRef ParticleCellsRef = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector2), Capacity), TEXT("Atlas ParticleCells"));
 
     // Fluid Math
     FFluidMathParams FluidMath;
     FluidMath.Densities = GraphBuilder.CreateUAV(DensitiesRef);
     FluidMath.NearDensities = GraphBuilder.CreateUAV(NearDensitiesRef);
-    FluidMath.SpatialIndices = GraphBuilder.CreateUAV(SpatialIndicesRef);
     FluidMath.SpatialOffsets = GraphBuilder.CreateUAV(SpatialOffsetsRef);
     FluidMath.ParticleCells = GraphBuilder.CreateUAV(ParticleCellsRef);
     FluidMath.ParticleCapacity = Capacity;
@@ -392,6 +428,7 @@ void FParticleBuffers::DispatchFluidMath(FRDGBuilder& GraphBuilder, FGlobalShade
     FluidMath.NearPressureMultiplier = GPUSettings.NearPressureMultiplier;
     FluidMath.ViscosityStrength     = GPUSettings.ViscosityStrength;
     FluidMath.PenetrationStrength   = GPUSettings.PenetrationStrength;
+    FluidMath.SurfaceTension        = GPUSettings.SurfaceTension; // B-077 (already capped by FluidStableSurfaceTension)
     FluidMath.FluidBounds           = UBFluidBounds;
     // B-057: resting walls = the box; the wave maker moves its paddle face per step part below.
     FluidMath.WallMin               = -GPUSettings.LocalExtent;
@@ -487,10 +524,18 @@ void FParticleBuffers::DispatchFluidMath(FRDGBuilder& GraphBuilder, FGlobalShade
     const float SubstepTime = GPUSettings.DeltaTime / float(SpeedSubsteps);
     FluidMath.DeltaTime = SubstepTime;
     FluidMath.SpeedLimit = FluidSpeedLimit(GPUSettings.SmoothingRadius);
-    FRDGBufferRef MaxSpeedRef = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), 1), TEXT("Atlas MaxSpeedSq"));
+    // [0] max speed^2, [1] B-061 quantised speed sum of the last part (mean speed for Sleep When Settled).
+    FRDGBufferRef MaxSpeedRef = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), 2), TEXT("Atlas MaxSpeedSq"));
     FluidMath.MaxSpeedSq = GraphBuilder.CreateUAV(MaxSpeedRef);
     AddClearUAVPass(GraphBuilder, FluidMath.MaxSpeedSq, 0u);
+    // 16 steps per smoothing radius/s: the 4095 cap (256 radii/s) is far above any calm speed, 262144 * 4095 fits a uint.
+    const float SpeedSumScale = 16.f / FMath::Max(GPUSettings.SmoothingRadius, 1e-3f);
+    FluidMath.SpeedSumScale = SpeedSumScale;
+    FluidMath.SpeedSumEnabled = 0u;
     const uint32 NumSinks = FluidMath.NumSinks;
+
+    // B-077 surface tension: the cohesion permutation of the pressure pass (no extra pass or buffer).
+    const bool bSurfaceTension = GPUSettings.SurfaceTension > 0.f;
 
     // B-034 viscosity: explicit pass (water) or implicit Jacobi iterations (thick liquids, wall friction ghosts, yield).
     // Explicit: reads the current velocities, writes the other half of the persistent pair, then swaps (B-039: no copy).
@@ -559,7 +604,10 @@ void FParticleBuffers::DispatchFluidMath(FRDGBuilder& GraphBuilder, FGlobalShade
             Viscosity.WallMin = FluidMath.WallMin;
             Viscosity.WallMax = FluidMath.WallMax;
         }
-        FluidMathDispatch::ExternalForces(GraphBuilder, GlobalShaderMap, FluidMath);
+        {
+            RDG_GPU_STAT_SCOPE(GraphBuilder, AtlasSimForces);
+            FluidMathDispatch::ExternalForces(GraphBuilder, GlobalShaderMap, FluidMath);
+        }
         // B-040: sinks / open faces remove particles in CountCells (dead key), the reorder compacts the pool.
         FluidMath.SinkStep = FMath::Min(Step, FluidMaxSubstepsLimit - 1);
         FluidMath.NumSinks = bFirstPart ? NumSinks : 0u;
@@ -569,11 +617,18 @@ void FParticleBuffers::DispatchFluidMath(FRDGBuilder& GraphBuilder, FGlobalShade
         }
         BuildSpatialLookup(GraphBuilder, GlobalShaderMap, FluidMath, ParticleCellsRef, bCanKill && (bFirstPart || GPUSettings.OpenFaces != 0)); // swaps the particle state
         BindParticleState();
-        FluidMathDispatch::CalculateDensity(GraphBuilder, GlobalShaderMap, FluidMath);
-        FluidMathDispatch::CalculatePressureForce(GraphBuilder, GlobalShaderMap, FluidMath);
+        {
+            RDG_GPU_STAT_SCOPE(GraphBuilder, AtlasSimDensity);
+            FluidMathDispatch::CalculateDensity(GraphBuilder, GlobalShaderMap, FluidMath);
+        }
+        {
+            RDG_GPU_STAT_SCOPE(GraphBuilder, AtlasSimPressure);
+            FluidMathDispatch::CalculatePressureForce(GraphBuilder, GlobalShaderMap, FluidMath, bSurfaceTension);
+        }
         if (NumViscosityPasses > 0)
         {
             RDG_EVENT_SCOPE(GraphBuilder, "Atlas Viscosity");
+            RDG_GPU_STAT_SCOPE(GraphBuilder, AtlasSimViscosity);
             Viscosity.Positions = FluidMath.Positions;
             Viscosity.PredictedPositions = FluidMath.PredictedPositions;
             Viscosity.ViscosityExcess = GraphBuilder.CreateUAV(ViscosityExcessRef);
@@ -614,7 +669,11 @@ void FParticleBuffers::DispatchFluidMath(FRDGBuilder& GraphBuilder, FGlobalShade
             }
             BindParticleState();
         }
-        FluidMathDispatch::UpdatePositions(GraphBuilder, GlobalShaderMap, FluidMath); // + box walls + all colliders
+        {
+            RDG_GPU_STAT_SCOPE(GraphBuilder, AtlasSimIntegrate);
+            FluidMath.SpeedSumEnabled = (Part + 1 == NumParts) ? 1u : 0u;
+            FluidMathDispatch::UpdatePositions(GraphBuilder, GlobalShaderMap, FluidMath); // + box walls + all colliders
+        }
     }
 
     // Fastest particle of this frame, read back a few frames late (no stall) for the speed substeps of the next frames.
@@ -626,18 +685,28 @@ void FParticleBuffers::DispatchFluidMath(FRDGBuilder& GraphBuilder, FGlobalShade
         }
         if (bSpeedReadbackPending && SpeedReadback->IsReady())
         {
-            if (const uint32* Data = static_cast<const uint32*>(SpeedReadback->Lock(sizeof(uint32))))
+            if (const uint32* Data = static_cast<const uint32*>(SpeedReadback->Lock(2 * sizeof(uint32))))
             {
                 float SpeedSq = 0.f;
                 FMemory::Memcpy(&SpeedSq, Data, sizeof(float));
                 Stats->MaxSpeed = FMath::Sqrt(FMath::Max(SpeedSq, 0.f));
+                // B-061: mean speed = speed sum / alive count (the alive count of a nearby frame is close enough).
+                const int32 Alive = Stats->AliveParticles.load(std::memory_order_relaxed);
+                if (Alive > 0)
+                {
+                    Stats->MeanSpeed = float(double(Data[1]) / (double(SpeedSumScale) * double(Alive)));
+                }
+                else if (Alive == 0)
+                {
+                    Stats->MeanSpeed = 0.f;
+                }
             }
             SpeedReadback->Unlock();
             bSpeedReadbackPending = false;
         }
         if (!bSpeedReadbackPending)
         {
-            AddEnqueueCopyPass(GraphBuilder, SpeedReadback.Get(), MaxSpeedRef, sizeof(uint32));
+            AddEnqueueCopyPass(GraphBuilder, SpeedReadback.Get(), MaxSpeedRef, 2 * sizeof(uint32));
             bSpeedReadbackPending = true;
         }
     }
@@ -648,6 +717,7 @@ void FParticleBuffers::BuildSpatialLookup(FRDGBuilder& GraphBuilder, FGlobalShad
     // Counting sort on the fixed-size key table (one key per pool slot, same hash + key as before). Replaces the
     // bitonic merge sort (171 dispatches at 262144 particles). See CountingSort.usf.
     RDG_EVENT_SCOPE(GraphBuilder, "Atlas SpatialLookup");
+    RDG_GPU_STAT_SCOPE(GraphBuilder, AtlasSimSort);
 
     // 1. Count particles per key (SpatialOffsets doubles as the counter table; its end entry stays 0). B-040: removed
     //    particles (sink / open face) are counted under the dead key = ParticleCapacity.
@@ -656,7 +726,7 @@ void FParticleBuffers::BuildSpatialLookup(FRDGBuilder& GraphBuilder, FGlobalShad
     // 2. Counts -> start index of every key. The dead key's start (entry ParticleCapacity) becomes the number of alive
     //    particles, the end entry the number before the removal (B-039/B-040).
     FluidMathDispatch::ScanExclusive(GraphBuilder, GlobalShaderMap, SpatialOffsetsRef, FluidMath.ParticleCapacity + 2);
-    // 3. Particles -> key order, into the other half of the double-buffered particle state (+ SpatialIndices), then swap
+    // 3. Particles -> key order, into the other half of the double-buffered particle state, then swap
     //    the halves (B-039: no copy back). All per-particle state moves together. Only alive particles are touched; the
     //    removed ones are dropped (B-040), so the alive particles are packed into [0, new alive count).
     FFluidReorderParams Reorder;
@@ -668,7 +738,6 @@ void FParticleBuffers::BuildSpatialLookup(FRDGBuilder& GraphBuilder, FGlobalShad
     Reorder.SortedPositions = GraphBuilder.CreateUAV(PositionsRefs[CurrentPositions ^ 1u]);
     Reorder.SortedPredictedPositions = GraphBuilder.CreateUAV(PredictedPositionsRefs[CurrentPredictedPositions ^ 1u]);
     Reorder.SortedVelocities = GraphBuilder.CreateUAV(VelocitiesRefs[CurrentVelocities ^ 1u]);
-    Reorder.SpatialIndices = FluidMath.SpatialIndices;
     Reorder.ParticleCapacity = FluidMath.ParticleCapacity;
     Reorder.ParticleCount = FluidMath.ParticleCount;
     Reorder.IndirectArgs = FluidMath.IndirectArgs;
@@ -705,8 +774,8 @@ void FParticleBuffers::UpdateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShader
     Key.SmoothingRadius = GPUSettings.SmoothingRadius;
     Key.SurfaceSmoothing = GPUSettings.SurfaceSmoothing;
     Key.LocalExtent = GPUSettings.LocalExtent;
-    // B-048: only the Emissive shading model (lava) uses the heat map.
-    Key.bHeat = GPUSettings.ShadingModel == 2u;
+    // B-048: only the Emissive (lava) and Metal (B-053: oxide skin on resting metal) shading models use the heat map.
+    Key.bHeat = GPUSettings.ShadingModel == 2u || GPUSettings.ShadingModel == 3u;
     // B-058: the flow map, for Flow Ripples on the non-Emissive shading models.
     Key.bFlow = GPUSettings.ShadingModel != 2u && GPUSettings.FlowRipples > 0.f;
     Key.OpenFaces = GPUSettings.OpenFaces; // B-055: the wall correction depends on it
@@ -737,7 +806,7 @@ void FParticleBuffers::UpdateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShader
         OutFluidRegion = GraphBuilder.RegisterExternalBuffer(FluidRegion);
     }
 
-    // B-048 heat map: same size as the density map, persistent, starts cold (crust). Released when not Emissive.
+    // B-048 heat map: same size as the density map, persistent, starts cold (crust). Released when not Emissive / Metal.
     bool bClearHeat = false;
     if (!Key.bHeat)
     {
@@ -789,6 +858,7 @@ void FParticleBuffers::UpdateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShader
     // B-031: the particles have not moved since the last build (no simulation step, or another view of this frame).
     if (!bRebuild) return;
     DensityMapKey = Key;
+    PublishGPUMemory(); // B-060: the maps may have been (re)created above
 
     // B-048: time since the last heat update. The heat only changes when the particles moved (a rebuild), so a paused
     // simulation keeps its crust as it is.
@@ -800,6 +870,7 @@ void FParticleBuffers::UpdateDensityMap(FRDGBuilder& GraphBuilder, FGlobalShader
     }
 
     RDG_EVENT_SCOPE(GraphBuilder, "Atlas DensityMap %dx%dx%d", Dims.X, Dims.Y, Dims.Z);
+    RDG_GPU_STAT_SCOPE(GraphBuilder, AtlasRenderDensityMap); // B-060
     const FUintVector3 PrepBrickCount(FMath::DivideAndRoundUp(MapSize.X, AtlasRenderPrepBrickSize), FMath::DivideAndRoundUp(MapSize.Y, AtlasRenderPrepBrickSize),
         FMath::DivideAndRoundUp(MapSize.Z, AtlasRenderPrepBrickSize));
     const FUintVector3 RegionBrickCount(FMath::DivideAndRoundUp(MapSize.X, AtlasRegionBrickSize), FMath::DivideAndRoundUp(MapSize.Y, AtlasRegionBrickSize),
@@ -927,12 +998,25 @@ bool FParticleBuffers::GetScreenRect(const FViewInfo& View, FIntRect& OutRect) c
     const FMatrix ViewProj = View.ViewMatrices.GetViewProjectionMatrix();
     const FMatrix LocalToWorld(GPUSettings.LocalToWorld);
     const FVector E(GPUSettings.LocalExtent);
+
+    // B-061: frustum culling of the (rotated, scaled) box by its world bounding box, also for boxes behind the camera or
+    // beside the view (the projected rectangle below cannot tell those when a corner is behind the camera plane). A culled
+    // volume costs nothing on the GPU: no density map rebuild, no raymarch.
+    FVector Corners[8];
+    FBox WorldBox(ForceInit);
+    for (int32 Corner = 0; Corner < 8; Corner++)
+    {
+        const FVector Local((Corner & 1) ? E.X : -E.X, (Corner & 2) ? E.Y : -E.Y, (Corner & 4) ? E.Z : -E.Z);
+        Corners[Corner] = LocalToWorld.TransformPosition(Local);
+        WorldBox += Corners[Corner];
+    }
+    if (!View.ViewFrustum.IntersectBox(WorldBox.GetCenter(), WorldBox.GetExtent())) return false;
+
     FVector2D NdcMin(UE_BIG_NUMBER, UE_BIG_NUMBER);
     FVector2D NdcMax(-UE_BIG_NUMBER, -UE_BIG_NUMBER);
     for (int32 Corner = 0; Corner < 8; Corner++)
     {
-        const FVector Local((Corner & 1) ? E.X : -E.X, (Corner & 2) ? E.Y : -E.Y, (Corner & 4) ? E.Z : -E.Z);
-        const FVector4 Clip = ViewProj.TransformFVector4(FVector4(LocalToWorld.TransformPosition(Local), 1.0));
+        const FVector4 Clip = ViewProj.TransformFVector4(FVector4(Corners[Corner], 1.0));
         // A corner behind (or at) the camera plane: the camera is inside or right next to the box. Use the whole view.
         if (Clip.W <= UE_KINDA_SMALL_NUMBER) return true;
         const FVector2D Ndc(Clip.X / Clip.W, Clip.Y / Clip.W);
@@ -962,7 +1046,7 @@ double FParticleBuffers::GetViewDistance(const FVector& ViewOrigin) const
 }
 
 void FParticleBuffers::DispatchFluidRender(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FRDGTexture* SceneColor, FRDGTexture* SceneDepth,
-    FRDGTexture* FluidDepthIn, FRDGTexture* FluidDepthOut, const FSceneView& InView, const FIntRect& PixelRect)
+    FRDGTexture* FluidDepthIn, FRDGTexture* FluidDepthOut, const FSceneView& InView, const FIntRect& PixelRect, const FAtlasRenderQuality& Quality)
 {
     if(!bInitialized) return;
     if (PixelRect.Width() <= 0 || PixelRect.Height() <= 0) return;
@@ -1020,6 +1104,8 @@ void FParticleBuffers::DispatchFluidRender(FRDGBuilder& GraphBuilder, FGlobalSha
     FluidParams.CrustScale = GPUSettings.CrustScale;
     FluidParams.CrustColor = GPUSettings.CrustColor;
     FluidParams.FlowSpeed = GPUSettings.FlowSpeed;
+    FluidParams.MetalReflectance = GPUSettings.MetalReflectance; // B-053
+    FluidParams.Iridescence = GPUSettings.Iridescence;
     // B-038 surface waves: in the plane at right angles to gravity (local space), so a rotated volume still gets level
     // waves. Tangent = local X projected onto that plane (local Y if X is nearly vertical). Dispersion uses |gravity|.
     {
@@ -1050,7 +1136,56 @@ void FParticleBuffers::DispatchFluidRender(FRDGBuilder& GraphBuilder, FGlobalSha
         FluidParams.FlowMap = GraphBuilder.CreateSRV(FRDGTextureSRVDesc(FlowMapRef));
     }
 
-    RenderDispatch::Raymarch(GraphBuilder, GlobalShaderMap, FluidParams, FluidDepthOut != nullptr);
+    // B-064 render quality: step budget, adaptive step (pixel footprint), march resolution.
+    const int32 Downsample = FMath::Clamp(Quality.Downsample, 1, 4);
+    FluidParams.MaxMarchSteps = FMath::Max<uint32>(Quality.MaxSteps, 16u);
+    FluidParams.PixelStepScale = InView.IsPerspectiveProjection() ? Quality.PixelStepScale : 0.f;
+    {
+        // Radians per marched pixel: 2 tan(fov_y / 2) / view height (tan(fov_y / 2) = 1 / Projection[1][1]).
+        const FIntRect ViewRect = static_cast<const FViewInfo&>(InView).ViewRect;
+        const double ProjY = FMath::Abs(InView.ViewMatrices.GetProjectionMatrix().M[1][1]);
+        FluidParams.PixelAngle = ProjY > UE_SMALL_NUMBER && ViewRect.Height() > 0 ? float(2.0 / (ProjY * ViewRect.Height())) * Downsample : 0.f;
+    }
+    FluidParams.Downsample = Downsample;
+    // Jitter the marched pixel inside its block only when a temporal AA accumulates it (else it would flicker).
+    const bool bTemporalAA = InView.AntiAliasingMethod == AAM_TemporalAA || InView.AntiAliasingMethod == AAM_TSR;
+    FluidParams.SampleOffset = AtlasRenderQuality::GetSampleOffset(Downsample, Quality.bTemporalJitter && bTemporalAA, InView.Family ? InView.Family->FrameNumber : 0u);
+    const FIntPoint LowResSize(FMath::DivideAndRoundUp(PixelRect.Width(), Downsample), FMath::DivideAndRoundUp(PixelRect.Height(), Downsample));
+    FluidParams.LowResSize = FUintVector2(LowResSize.X, LowResSize.Y);
+
+    RDG_GPU_STAT_SCOPE(GraphBuilder, AtlasRenderMarch); // B-060: raymarch + copy back
+    if (Downsample > 1)
+    {
+        // B-064: march one pixel per block into small textures, then upsample into OutputTexture (and the depth chain).
+        FRDGTextureRef LowColor = GraphBuilder.CreateTexture(FRDGTextureDesc::Create2D(LowResSize, PF_FloatRGBA, FClearValueBinding::None,
+            TexCreate_ShaderResource | TexCreate_UAV), TEXT("Atlas LowResColor"));
+        FRDGTextureRef LowDepth = GraphBuilder.CreateTexture(FRDGTextureDesc::Create2D(LowResSize, PF_G32R32F, FClearValueBinding::None,
+            TexCreate_ShaderResource | TexCreate_UAV), TEXT("Atlas LowResDepth"));
+        FluidParams.Target = nullptr;
+        FluidParams.FluidDepthOut = nullptr;
+        FluidParams.LowColor = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(LowColor));
+        FluidParams.LowDepth = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(LowDepth));
+        RenderDispatch::Raymarch(GraphBuilder, GlobalShaderMap, FluidParams, false, true);
+
+        FFluidUpsampleParams Upsample;
+        Upsample.View = InView.ViewUniformBuffer;
+        Upsample.SceneColor = SceneColor;
+        Upsample.FluidDepthIn = FluidParams.FluidDepthIn;
+        Upsample.LowColorIn = LowColor;
+        Upsample.LowDepthIn = LowDepth;
+        Upsample.Target = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(OutputTexture));
+        Upsample.FluidDepthOut = FluidDepthOut ? GraphBuilder.CreateUAV(FRDGTextureUAVDesc(FluidDepthOut)) : nullptr;
+        Upsample.DispatchMin = PixelRect.Min;
+        Upsample.DispatchMax = PixelRect.Max;
+        Upsample.Downsample = Downsample;
+        Upsample.SampleOffset = FluidParams.SampleOffset;
+        Upsample.LowResSize = FluidParams.LowResSize;
+        RenderDispatch::Upsample(GraphBuilder, GlobalShaderMap, Upsample, FluidDepthOut != nullptr);
+    }
+    else
+    {
+        RenderDispatch::Raymarch(GraphBuilder, GlobalShaderMap, FluidParams, FluidDepthOut != nullptr);
+    }
     // Copy back only the pixels the raymarch wrote (the volume's screen rectangle, inside this view's rect): other
     // views (split screen, several editor viewports sharing the scene textures) must not be overwritten.
     FRHICopyTextureInfo CopyInfo;

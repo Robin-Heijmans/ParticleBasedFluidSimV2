@@ -117,6 +117,95 @@ bool UFluidPreset::GetBuiltIn(EFluidPresetType Type, FFluidSimSettings& OutSimul
 		OutLook.GlowLightStrength = 1.5f;
 		return true;
 
+	// ---- B-053 molten metals (research summary in BACKLOG.md B-053) ----
+	// Simulation: molten metals are 1.7-6 mPa s (water 1), but 7-17x as dense, so their kinematic viscosity (what decides how
+	// they flow under gravity) is 0.2-0.9x water's: they run as freely as water. Viscosity Strength is kept near water's 20
+	// (the solver needs some damping), lower for the runnier gold / bismuth. Heavy metal barely bounces (Collision Dampening
+	// 0.2). Their strong surface tension (about 0.4-1.9 N/m, 5-25x water) makes beads and rounded fronts.
+	// Look (Metal shading): MetalReflectance = the liquid metal's normal-incidence reflectance (F0). EmissiveColor = the
+	// blackbody hue at the pour temperature (linear, as a camera sees it: hotter = yellower), EmissiveIntensity in nits
+	// with the lava's exposure independence 0.9 (the glow reads the same in any scene); real liquid metals have a low
+	// emissivity (0.15-0.4 at 650 nm), the shader takes it from the reflectance (1 - Fresnel). Crust = oxide skin / dross.
+	case EFluidPresetType::MoltenIron:
+		OutSimulation.ViscosityStrength = 18.f;
+		OutSimulation.CollisionDampening = 0.2f;
+		// Surface tension (B-077): liquid iron ~1.8 N/m, the strongest of the four. The plugin's value is the pull at the
+		// surface in local units/s^2 (beads a few particles across, not real-world scale); the four metals keep the real
+		// order (iron > bronze > gold > bismuth) on a compressed scale, because below ~800 the near pressure wins and the
+		// metal spreads into a film. 2000 at Smoothing Radius 3: a 512-particle pour is one round puddle ~4 units thick.
+		OutSimulation.SurfaceTension = 2000.f;
+		OutLook.ShadingModel = EFluidShadingModel::Metal;
+		OutLook.SurfaceSmoothing = 3.0f;
+		OutLook.Roughness = 0.1f;
+		OutLook.MetalReflectance = FLinearColor(0.55f, 0.53f, 0.5f);   // liquid iron/steel, grey
+		OutLook.EmissiveColor = FLinearColor(1.f, 0.62f, 0.3f);         // ~1600 C: yellow-white
+		OutLook.EmissiveIntensity = 14.f;
+		OutLook.EmissiveExposureIndependence = 0.9f;
+		OutLook.CrustAmount = 0.4f;                                     // slag specks -> dull skin at rest
+		OutLook.CrustScale = 5.f;
+		OutLook.CrustColor = FLinearColor(0.06f, 0.055f, 0.05f);        // dark grey slag
+		OutLook.GlowLightStrength = 1.5f;
+		OutLook.FlowRipples = 0.6f;
+		OutLook.FlowRippleSize = 4.f;
+		return true;
+
+	case EFluidPresetType::MoltenGold:
+		OutSimulation.ViscosityStrength = 10.f;
+		OutSimulation.CollisionDampening = 0.2f;
+		// Surface tension (B-077): liquid gold ~1.1 N/m (see Molten Iron for the scale).
+		OutSimulation.SurfaceTension = 1500.f;
+		OutLook.ShadingModel = EFluidShadingModel::Metal;
+		OutLook.SurfaceSmoothing = 3.0f;
+		OutLook.Roughness = 0.06f;
+		OutLook.MetalReflectance = FLinearColor(0.95f, 0.72f, 0.3f);    // gold, yellow
+		OutLook.EmissiveColor = FLinearColor(1.f, 0.42f, 0.08f);        // ~1150 C: yellow-orange
+		OutLook.EmissiveIntensity = 3.5f;
+		OutLook.EmissiveExposureIndependence = 0.9f;
+		OutLook.CrustAmount = 0.f;                                      // noble: no oxide, a clean mirror at rest
+		OutLook.GlowLightStrength = 1.f;
+		OutLook.FlowRipples = 0.6f;
+		OutLook.FlowRippleSize = 4.f;
+		return true;
+
+	case EFluidPresetType::MoltenBronze:
+		OutSimulation.ViscosityStrength = 14.f;
+		OutSimulation.CollisionDampening = 0.2f;
+		// Surface tension (B-077): liquid copper/bronze ~1.2-1.3 N/m (see Molten Iron for the scale).
+		OutSimulation.SurfaceTension = 1700.f;
+		OutLook.ShadingModel = EFluidShadingModel::Metal;
+		OutLook.SurfaceSmoothing = 3.0f;
+		OutLook.Roughness = 0.1f;
+		OutLook.MetalReflectance = FLinearColor(0.9f, 0.6f, 0.42f);     // copper-tin, warm copper
+		OutLook.EmissiveColor = FLinearColor(1.f, 0.27f, 0.04f);        // ~1100 C: deep orange
+		OutLook.EmissiveIntensity = 3.f;
+		OutLook.EmissiveExposureIndependence = 0.9f;
+		OutLook.CrustAmount = 0.65f;                                    // thick dross
+		OutLook.CrustScale = 6.f;
+		OutLook.CrustColor = FLinearColor(0.07f, 0.05f, 0.035f);        // dark brown-black copper oxide
+		OutLook.GlowLightStrength = 0.8f;
+		OutLook.FlowRipples = 0.6f;
+		OutLook.FlowRippleSize = 4.f;
+		return true;
+
+	case EFluidPresetType::MoltenBismuth:
+		OutSimulation.ViscosityStrength = 10.f;
+		OutSimulation.CollisionDampening = 0.2f;
+		// Surface tension (B-077): liquid bismuth ~0.38 N/m, the weakest of the four (see Molten Iron for the scale): a
+		// flatter puddle (~3 units thick at Smoothing Radius 3) that still keeps a rounded edge.
+		OutSimulation.SurfaceTension = 1000.f;
+		OutLook.ShadingModel = EFluidShadingModel::Metal;
+		OutLook.SurfaceSmoothing = 3.0f;
+		OutLook.Roughness = 0.05f;
+		OutLook.MetalReflectance = FLinearColor(0.75f, 0.7f, 0.72f);    // silvery, faintly pink
+		OutLook.EmissiveIntensity = 0.f;                                // ~300 C: far below the Draper point (525 C), no glow
+		OutLook.CrustAmount = 0.06f;                                    // a few specks of yellow-grey Bi2O3 dross
+		OutLook.CrustScale = 5.f;
+		OutLook.CrustColor = FLinearColor(0.22f, 0.2f, 0.15f);
+		OutLook.Iridescence = 1.f;                                      // rainbow oxide film at rest
+		OutLook.FlowRipples = 0.6f;
+		OutLook.FlowRippleSize = 4.f;
+		return true;
+
 	case EFluidPresetType::Custom:
 	default:
 		return false;
@@ -129,7 +218,7 @@ void UFluidPreset::CopyFromBuiltIn()
 	FFluidLookSettings NewLook;
 	if (!GetBuiltIn(BuiltInSource, NewSimulation, NewLook))
 	{
-		UE_LOG(LogTemp, Warning, TEXT("Atlas: %s: Custom has no built-in values. Pick Water, Honey or Lava in Built-In To Copy."), *GetName());
+		UE_LOG(LogTemp, Warning, TEXT("Atlas: %s: Custom has no built-in values. Pick a liquid (Water, Honey, Lava, a molten metal...) in Built-In To Copy."), *GetName());
 		return;
 	}
 	Modify();

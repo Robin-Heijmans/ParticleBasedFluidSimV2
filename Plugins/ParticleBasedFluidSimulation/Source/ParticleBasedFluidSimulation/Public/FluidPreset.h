@@ -6,7 +6,7 @@
 
 #include "FluidPreset.generated.h"
 
-/** Built-in liquids (B-033). Their values live in C++ (UFluidPreset::GetBuiltIn), so no asset is needed. */
+/** Built-in liquids (B-033). Their values live in C++ (UFluidPreset::GetBuiltIn), so no asset is needed. B-053: the molten metals use the Metal shading model. */
 UENUM(BlueprintType)
 enum class EFluidPresetType : uint8
 {
@@ -15,6 +15,10 @@ enum class EFluidPresetType : uint8
 	Honey  UMETA(ToolTip = "Thick, sticky, amber honey: flows slowly and piles up; translucent with a soft highlight."),
 	Lava   UMETA(ToolTip = "Very thick lava: even slower than honey; opaque, a dark crust with glowing cracks, lights its surroundings."),
 	BlueWater UMETA(DisplayName = "Blue Water", ToolTip = "Water with a clearly blue tint, like a pool or tropical sea: same flow as Water, about 10x the colour of real water so even a shallow pool reads blue."),
+	MoltenIron    UMETA(DisplayName = "Molten Iron", ToolTip = "Molten iron / steel as poured at about 1600 C: runny like water, a blinding yellow-white glow with a grey mirror sheen, dark slag specks that gather into a dull skin where it rests. Lights its surroundings."),
+	MoltenGold    UMETA(DisplayName = "Molten Gold", ToolTip = "Molten gold as poured at about 1100-1200 C: runny like water, an orange glow under a strongly gold-tinted mirror reflection. Gold does not oxidise, so it stays a clean mirror when it rests."),
+	MoltenBronze  UMETA(DisplayName = "Molten Bronze", ToolTip = "Molten bronze (copper + tin) as poured at about 1100-1150 C: runny like water, a deep orange glow with a warm copper-coloured reflection, and a thick dull dross skin that forms quickly where it rests."),
+	MoltenBismuth UMETA(DisplayName = "Molten Bismuth", ToolTip = "Molten bismuth just above its low melting point (271 C, too cool to glow): a bright silvery-pink mirror like mercury, with rainbow oxide colours (gold, magenta, blue) spreading over the surface where it rests."),
 };
 
 /**
@@ -52,6 +56,7 @@ public:
 	/**
 	 * Values of a built-in liquid. Returns false for Custom (no values).
 	 * Water = the struct defaults (the tuned plugin defaults). Honey/Lava simulation values tuned in M5 (B-034); look values in M6.
+	 * Molten metals (B-053): Metal shading model, look values from the B-053 research (BACKLOG.md).
 	 */
 	static bool GetBuiltIn(EFluidPresetType Type, FFluidSimSettings& OutSimulation, FFluidLookSettings& OutLook);
 

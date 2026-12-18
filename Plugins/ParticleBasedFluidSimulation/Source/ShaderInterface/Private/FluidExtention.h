@@ -11,6 +11,7 @@
 
 #include "ParticleLibrary.h"
 #include "Shaders.h"
+#include "FluidRenderQuality.h"
 
 class UFluidBoundingVolumeComponent;
 
@@ -20,6 +21,8 @@ class UFluidBoundingVolumeComponent;
 struct FFluidRenderRegistry
 {
 	TMap<uint32, TUniquePtr<FParticleBuffers>> Volumes;
+	// B-064: render quality in effect (set by the game thread when Atlas.Quality / sg.EffectsQuality changes).
+	FAtlasRenderQuality Quality;
 };
 
 class FFluidExtention : public FSceneViewExtensionBase
@@ -57,7 +60,16 @@ private:
 		TMap<uint32, FFluidSinkState> SinkStates;       // B-040: GPU-solver rate-limit state per sink (key: sink id)
 		float Accumulator = 0.f;           // own fixed-step clock (seconds not yet simulated)
 		uint64 LastUpdateFrame = MAX_uint64; // GFrameCounter of the last clock advance / settings push
+		// B-061 sleep (UpdateSleep): simulated seconds the fluid has been calm with nothing active, whether it sleeps, and a
+		// hash of everything that can stir it (last frame's), so any change wakes it.
+		float CalmTime = 0.f;
+		bool bSleeping = false;
+		uint32 SleepFingerprint = 0;
 	};
+
+	// Game thread, B-061: decide whether this volume sleeps this frame (settled and nothing can stir it, see
+	// UFluidBoundingVolumeComponent::bSleepWhenSettled). Returns true when its simulation steps must be skipped.
+	bool UpdateSleep(FVolumeEntry& Entry, const UFluidBoundingVolumeComponent& FluidComp, const FFluidGPUSettings& Settings);
 
 	// Game thread: drop entries whose volume is gone, unregistered, released, regenerated or moved worlds.
 	void SweepStaleVolumes();
@@ -73,6 +85,12 @@ private:
 	TMap<TObjectKey<UFluidBoundingVolumeComponent>, FVolumeEntry> Volumes;
 	uint32 NextVolumeId = 1;
 	uint64 LastSweepFrame = MAX_uint64;
+	// B-064: render quality of this frame (game thread copy; the render thread has its own in RenderRegistry).
+	FAtlasRenderQuality Quality;
+	int32 PushedQualityLevel = -1; // level last sent to the render thread (-1: none yet)
+	int32 PushedDownsampleOverride = 0; // Atlas.Quality.MarchDownsample last sent
+	// B-064: once per engine frame, read Atlas.Quality / sg.EffectsQuality and pass a change on to the render thread.
+	void UpdateRenderQuality();
 
 	// Render thread only (see FFluidRenderRegistry).
 	TSharedRef<FFluidRenderRegistry, ESPMode::ThreadSafe> RenderRegistry;

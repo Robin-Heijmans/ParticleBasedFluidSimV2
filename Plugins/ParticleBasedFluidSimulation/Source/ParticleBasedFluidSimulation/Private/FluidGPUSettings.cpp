@@ -33,6 +33,8 @@ FFluidGPUSettings UFluidBoundingVolumeComponent::MakeGPUSettings() const
 	Out.PenetrationStrength = Settings.PenetrationStrength;
 	Out.WallFriction       = FMath::Clamp(Settings.WallFriction, 0.f, 1.f);
 	Out.YieldStrength      = FMath::Max(Settings.YieldStrength, 0.f);
+	// B-077: capped at what the fixed step can carry at this smoothing radius (same in the CPU solver's ApplySettings).
+	Out.SurfaceTension     = FluidStableSurfaceTension(Settings.SurfaceTension, Out.SmoothingRadius);
 	Out.ParticleCapacity   = static_cast<uint32>(GetParticleCapacity()); // B-039 pool size
 	Out.DeltaTime          = 0.f; // filled in by FFluidExtention
 	Out.NumSubsteps        = 0;   // filled in by FFluidExtention
@@ -62,6 +64,9 @@ FFluidGPUSettings UFluidBoundingVolumeComponent::MakeGPUSettings() const
 	Out.CrustScale        = FMath::Max(Look.CrustScale, 0.1f);
 	Out.CrustColor        = FVector3f(Look.CrustColor.R, Look.CrustColor.G, Look.CrustColor.B).ComponentMax(FVector3f::ZeroVector);
 	Out.FlowSpeed         = FMath::Max(Look.FlowSpeed, 0.f);
+	// B-053 molten metal.
+	Out.MetalReflectance  = FVector3f(FMath::Clamp(Look.MetalReflectance.R, 0.f, 1.f), FMath::Clamp(Look.MetalReflectance.G, 0.f, 1.f), FMath::Clamp(Look.MetalReflectance.B, 0.f, 1.f));
+	Out.Iridescence       = FMath::Clamp(Look.Iridescence, 0.f, 1.f);
 	// B-038 surface waves / B-058 flow ripples.
 	Out.bWaves            = Look.Waves.bEnabled && Look.Waves.Amplitude > 0.f;
 	Out.WaveAmplitude     = FMath::Max(Look.Waves.Amplitude, 0.f);

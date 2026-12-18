@@ -144,6 +144,32 @@ namespace
         return Result;
     }
 
+    // Surface tension (B-077), mirrors the "Surface tension" section of FluidMath.usf (pairwise cohesion that only attracts
+    // beyond the rest spacing, K_ij weighting, no adhesion to walls and colliders; see the comment there).
+    // COHESION_K_MAX: cap of K_ij = 2 rho0 / (rho_i + rho_j).
+    constexpr float FluidCohesionKMax = 2.f;
+
+    // x0 = rest spacing / h, where the cohesion starts (CohesionStart in FluidMath.usf).
+    float FluidCohesionStart(float TargetDensity, float SmoothingRadius)
+    {
+        return FMath::Clamp(FMath::Pow(FMath::Max(TargetDensity, FluidMinDensityAbsolute), -1.f / 3.f) / SmoothingRadius, 0.2f, 0.8f);
+    }
+
+    // Cohesion kernel shape, X = r / h (CohesionShape in FluidMath.usf).
+    float FluidCohesionShape(float X, float X0)
+    {
+        const float S = 1.f - X;
+        return X > X0 && X < 1.f ? (X - X0) * S * S : 0.f;
+    }
+
+    // G0 = integral from X0 to 1 of f(r) r^2 dr (CohesionFlatPull in FluidMath.usf).
+    float FluidCohesionFlatPull(float X0)
+    {
+        const float F1 = -X0 / 3.f + (1.f + 2.f * X0) / 4.f - (2.f + X0) / 5.f + 1.f / 6.f;
+        const float F0 = X0 * X0 * X0 * (-X0 / 3.f + X0 * ((1.f + 2.f * X0) / 4.f + X0 * (-(2.f + X0) / 5.f + X0 / 6.f)));
+        return FMath::Max(F1 - F0, 1e-8f);
+    }
+
     // Unit direction from particle A to particle B when they sit on top of each other.
     // Same pair -> same axis; swapping A and B flips the sign. Mirrors CoincidentDirection in FluidMath.usf.
     FVector CoincidentDirection(uint32 A, uint32 B)
@@ -243,6 +269,8 @@ void FFluidSimulationSystem::ApplySettings(FFluidSimSettings& settings) {
     WallFriction = settings.WallFriction;
     YieldStrength = settings.YieldStrength;
     PenetrationStrength = settings.PenetrationStrength;
+    // B-077: capped at what the fixed step can carry at this smoothing radius (same as MakeGPUSettings for the GPU).
+    SurfaceTension = FluidStableSurfaceTension(settings.SurfaceTension, FMath::Max(settings.SmoothingRadius, UE_KINDA_SMALL_NUMBER));
 }
 
 void FFluidSimulationSystem::EmitParticles(const FFluidSpawnBatch& Spawns, uint32 Step) {
@@ -445,6 +473,10 @@ FVector FFluidSimulationSystem::CalculatePressureForce(const FVector& Position, 
     // B-045: pressure gradient sums for the mirrored liquid behind the walls (BoxWallPressureForce).
     FVector3f PressureGradientSum = FVector3f::ZeroVector;
     FVector3f NearPressureGradientSum = FVector3f::ZeroVector;
+    // B-077 surface tension: sum of K_ij f(r / h) Dir over the neighbours (FluidMath.usf "Surface tension").
+    const bool bSurfaceTension = SurfaceTension > 0.f;
+    const float CohesionStart = FluidCohesionStart(TargetDensity, SmoothingRadius);
+    FVector3f CohesionSum = FVector3f::ZeroVector;
     FIntVector CentreCoords = PositionToCellCoords(Position, SmoothingRadius);
     for (const auto& cellOffset : Offsets3D) {
         uint32 Key = GetKeyFromHash(HashCell(CentreCoords + cellOffset));
@@ -477,6 +509,10 @@ FVector FFluidSimulationSystem::CalculatePressureForce(const FVector& Position, 
                     const float MeanDensity = FMath::Max(0.5f * (Density + NeighbourDensity), MinDensity);
                     ImpactAcceleration -= Direction * (ImpactScale * Mu / MeanDensity * SmoothingKernelDerivative(Distance, SmoothingRadius) * Mass);
                 }
+                if (bSurfaceTension) {
+                    const float K = FMath::Min(2.f * TargetDensity / FMath::Max(Density + NeighbourDensity, FluidMinDensityAbsolute), FluidCohesionKMax) * Mass;
+                    CohesionSum += FVector3f(Direction) * (K * FluidCohesionShape(Distance / SmoothingRadius, CohesionStart));
+                }
             }
         }
     }
@@ -489,7 +525,12 @@ FVector FFluidSimulationSystem::CalculatePressureForce(const FVector& Position, 
     PressureForce += FVector(BoxWallPressureForce(NearPressure, NearPressureGradientSum, Wall.InsideNear, Wall.PushNear, Wall.MomentNear, 1.f));
 
     // Acceleration (force per unit density) + impact damping.
-    return PressureForce / FMath::Max(Density, MinDensity) + ImpactAcceleration;
+    FVector Acceleration = PressureForce / FMath::Max(Density, MinDensity) + ImpactAcceleration;
+    if (bSurfaceTension) {
+        const float H3 = SmoothingRadius * SmoothingRadius * SmoothingRadius;
+        Acceleration += FVector(CohesionSum) * (SurfaceTension / (PI * H3 * FMath::Max(TargetDensity, FluidMinDensityAbsolute) * FluidCohesionFlatPull(CohesionStart)));
+    }
+    return Acceleration;
 }
 
 // Viscosity, wall friction and yield (B-034), mirrors ViscosityIteration in FluidMath.usf. With W = sum of the Poly6

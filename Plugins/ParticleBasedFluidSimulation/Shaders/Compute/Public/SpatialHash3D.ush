@@ -29,7 +29,10 @@ static const int3 offsets3D[27] =
 	int3(1, 1, 1)
 };
 
-static const uint HashKey1 = 467;
+// B-063: HashKey1 = 1, so the cells x-1, x, x+1 of a row get consecutive keys and their particles one contiguous range of
+// the sorted buffers (FluidMath.usf GetNeighbourRow walks 9 rows instead of 27 cells). Same constants as
+// FFluidSimulationSystem::HashKey1..3.
+static const uint HashKey1 = 1;
 static const uint HashKey2 = 1997;
 static const uint HashKey3 = 57847;
 

@@ -11,6 +11,7 @@
 
 #include "Shaders.h"
 #include "FluidGPUSettings.h"
+#include "FluidRenderQuality.h"
 
 class FSceneInterface;
 class FViewInfo;
@@ -53,8 +54,10 @@ public:
 	// FluidDepthIn: opaque depth + front surfaces of the volumes drawn before this one (B-032), nullptr = SceneDepth.
 	// FluidDepthOut: when not nullptr, receives FluidDepthIn + this volume's front surface inside PixelRect (the caller
 	// fills the rest of the view rect).
+	// Quality (B-064): march resolution (Downsample > 1: low-resolution march + depth-aware upsample), adaptive step, step
+	// budget. The other quality values are already folded into GPUSettings by the game thread.
 	void DispatchFluidRender(FRDGBuilder& GraphBuilder, FGlobalShaderMap* GlobalShaderMap, FRDGTexture* SceneColor, FRDGTexture* SceneDepth,
-		FRDGTexture* FluidDepthIn, FRDGTexture* FluidDepthOut, const FSceneView& InView, const FIntRect& PixelRect);
+		FRDGTexture* FluidDepthIn, FRDGTexture* FluidDepthOut, const FSceneView& InView, const FIntRect& PixelRect, const FAtlasRenderQuality& Quality);
 
 	// Render thread: screen rectangle (buffer pixels, inside the view rect) the volume's box can cover in this view.
 	// The whole view rect when the camera is inside or close to the box. False when the box is off screen.
@@ -105,6 +108,9 @@ private:
 	// Render thread: (re)create the uniform buffers from GPUSettings.
 	void UpdateUniformBuffers(EUniformBufferUsage Usage);
 
+	// B-060: add up the size of every persistent GPU resource of this volume and publish it in Stats->GPUMemoryBytes.
+	void PublishGPUMemory() const;
+
 	// Render-thread copy of the volume settings.
 	FFluidGPUSettings GPUSettings;
 	bool bInitialized = false;
@@ -133,7 +139,6 @@ private:
 	uint32 CurrentVelocities = 0;
 	TRefCountPtr<FRDGPooledBuffer> Densities;
 	TRefCountPtr<FRDGPooledBuffer> NearDensities;
-	TRefCountPtr<FRDGPooledBuffer> SpatialIndices;
 	TRefCountPtr<FRDGPooledBuffer> SpatialOffsets; // Capacity + 2 entries: start per key, dead key (start = alive count, B-040), end
 	// B-039: alive particle count on the GPU (uint x4, [0] = alive) and the matching indirect dispatch arguments.
 	TRefCountPtr<FRDGPooledBuffer> ParticleCount;
@@ -205,7 +210,6 @@ private:
 	FRDGBufferRef VelocitiesRef = nullptr;
 	FRDGBufferRef DensitiesRef = nullptr;
 	FRDGBufferRef NearDensitiesRef = nullptr;
-	FRDGBufferRef SpatialIndicesRef = nullptr;
 	FRDGBufferRef SpatialOffsetsRef = nullptr;
 	FRDGBufferRef ParticleCountRef = nullptr;
 	FRDGBufferRef IndirectArgsRef = nullptr;

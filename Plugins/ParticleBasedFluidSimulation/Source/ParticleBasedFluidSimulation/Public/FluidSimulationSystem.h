@@ -59,6 +59,10 @@ struct PARTICLEBASEDFLUIDSIMULATION_API FFluidSimSettings
         ToolTip="Extra push-out velocity per unit of penetration depth when a particle ends up inside a collider (physics objects pushing into the fluid)."))
     float PenetrationStrength = 10.f;
 
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Fluid", meta=(ClampMin="0", UIMin="0", UIMax="2500",
+        ToolTip="Surface tension (local units/s^2, compare with gravity 98.1), 0 = off (water, honey, lava; costs nothing). How hard the surface pulls the liquid together, for molten metals (Molten presets: 1000 to 2000): a pour gathers into one round puddle with a thick, rounded edge, a stream on a floor stays a narrow rivulet with a rounded front, splashes fly as round blobs. Below about 800 the liquid still spreads thin. Beads are a few Smoothing Radii across (it follows the particle size, not real-world values). Walls and colliders do not attract the liquid: it does not wet them. Capped at 275 x Smoothing Radius^2 (2475 at radius 3) for the fixed 60 Hz step. The extra maths is almost free; a compact body has more neighbours per particle, which costs some time with very many particles."))
+    float SurfaceTension = 0.f;
+
     /**
      * Copies the liquid values (what a preset sets) from Source. Keeps the values that belong to the scene or to the
      * particle spacing: Gravity, TargetDensity and SmoothingRadius.
@@ -72,6 +76,7 @@ struct PARTICLEBASEDFLUIDSIMULATION_API FFluidSimSettings
         WallFriction = Source.WallFriction;
         YieldStrength = Source.YieldStrength;
         PenetrationStrength = Source.PenetrationStrength;
+        SurfaceTension = Source.SurfaceTension;
     }
     /** True if the liquid values (see CopyLiquidValuesFrom) equal Other's. */
     bool LiquidValuesEqual(const FFluidSimSettings& Other) const
@@ -79,7 +84,7 @@ struct PARTICLEBASEDFLUIDSIMULATION_API FFluidSimSettings
         return PressureAmplifier == Other.PressureAmplifier && NearPressureMultiplier == Other.NearPressureMultiplier
             && CollisionDampening == Other.CollisionDampening && ViscosityStrength == Other.ViscosityStrength
             && WallFriction == Other.WallFriction && YieldStrength == Other.YieldStrength
-            && PenetrationStrength == Other.PenetrationStrength;
+            && PenetrationStrength == Other.PenetrationStrength && SurfaceTension == Other.SurfaceTension;
     }
 };
 
@@ -90,6 +95,7 @@ enum class EFluidShadingModel : uint8
     Transparent UMETA(ToolTip="Clear liquid such as water: refraction through the body, coloured by Absorption, glossy surface."),
     Scattering  UMETA(ToolTip="Translucent, cloudy liquid such as honey: like Transparent, plus light scattered inside the body (Scattering Color) and a rougher surface."),
     Emissive    UMETA(ToolTip="Opaque, glowing liquid such as lava: no refraction or see-through, a rough, mostly matte surface, a dark cooled crust (Crust Amount) with glowing cracks (Emissive Color / Intensity)."),
+    Metal       UMETA(ToolTip="Molten metal (B-053): opaque and mirror-like with a coloured reflection (Metal Reflectance), glowing by its temperature (Emissive Color / Intensity, weaker at grazing angles where the reflection takes over), a dull oxide skin where it rests (Crust Amount / Color) and an optional rainbow oxide film (Oxide Iridescence, bismuth)."),
 };
 
 /** "Not loaded" marker of the deprecated look properties (no real value can be this). */
@@ -124,7 +130,7 @@ struct PARTICLEBASEDFLUIDSIMULATION_API FFluidLookSettings
 
     // ---- B-036: shading model ----
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(
-        ToolTip="How the fluid is shaded. Transparent: clear liquid (water). Scattering: translucent, cloudy liquid (honey). Emissive: opaque, glowing liquid with a cooled crust (lava)."))
+        ToolTip="How the fluid is shaded. Transparent: clear liquid (water). Scattering: translucent, cloudy liquid (honey). Emissive: opaque, glowing liquid with a cooled crust (lava). Metal: opaque, mirror-like molten metal that glows by its temperature (iron, gold, bronze, bismuth)."))
     EFluidShadingModel ShadingModel = EFluidShadingModel::Transparent;
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(ClampMin="0.02", ClampMax="1.0", UIMin="0.02", UIMax="1.0",
@@ -135,37 +141,46 @@ struct PARTICLEBASEDFLUIDSIMULATION_API FFluidLookSettings
         ToolTip="Scattering only. Colour of the light scattered inside the liquid (its 'body colour' when lit, e.g. amber for honey). Black = no scattering (same as Transparent). Brighter = cloudier."))
     FLinearColor ScatteringColor = FLinearColor(0.f, 0.f, 0.f);
 
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(EditCondition="ShadingModel == EFluidShadingModel::Emissive", EditConditionHides,
-        ToolTip="Emissive only. Colour of the glow at medium heat (orange for lava). Cooler parts get deeper red, the hottest cracks and thin streams go towards yellow-white, like a glowing (blackbody) material."))
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(EditCondition="ShadingModel == EFluidShadingModel::Emissive || ShadingModel == EFluidShadingModel::Metal", EditConditionHides,
+        ToolTip="Emissive and Metal. Colour of the glow at medium heat (orange for lava; the blackbody colour of its temperature for a molten metal). Cooler parts get deeper red, the hottest cracks and thin streams go towards yellow-white, like a glowing (blackbody) material."))
     FLinearColor EmissiveColor = FLinearColor(1.f, 0.32f, 0.05f);
 
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(EditCondition="ShadingModel == EFluidShadingModel::Emissive", EditConditionHides, ClampMin="0", UIMin="0", UIMax="200",
-        ToolTip="Emissive only. Brightness of the hottest glow, in nits (cd/m2, like a material's Emissive input with 'Extend default luminance range'). Also sets the strength of the glow light. How bright it looks on screen depends on Emissive Exposure Independence: at 0 it is physical (auto exposure makes it look much brighter in a dark scene than in daylight), at 1 it looks the same in every scene, as bright as these nits look in a dimly lit room."))
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(EditCondition="ShadingModel == EFluidShadingModel::Emissive || ShadingModel == EFluidShadingModel::Metal", EditConditionHides, ClampMin="0", UIMin="0", UIMax="200",
+        ToolTip="Emissive and Metal. Brightness of the hottest glow, in nits (cd/m2, like a material's Emissive input with 'Extend default luminance range'). Also sets the strength of the glow light. How bright it looks on screen depends on Emissive Exposure Independence: at 0 it is physical (auto exposure makes it look much brighter in a dark scene than in daylight), at 1 it looks the same in every scene, as bright as these nits look in a dimly lit room."))
     float EmissiveIntensity = 0.f;
 
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(EditCondition="ShadingModel == EFluidShadingModel::Emissive", EditConditionHides, ClampMin="0", ClampMax="1", UIMin="0", UIMax="1",
-        ToolTip="Emissive only. How much the glow ignores the camera's exposure. 0 = physical nits: after auto exposure the glow looks blinding in a dark scene and is barely visible in sunlight. 1 = the glow looks equally bright on screen in a dark cave and in full daylight (it no longer follows the scene's brightness). In between, a dark scene still makes it glow a bit more. Lava preset 0.9. Does not change the glow light (that stays physical)."))
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(EditCondition="ShadingModel == EFluidShadingModel::Emissive || ShadingModel == EFluidShadingModel::Metal", EditConditionHides, ClampMin="0", ClampMax="1", UIMin="0", UIMax="1",
+        ToolTip="Emissive and Metal. How much the glow ignores the camera's exposure. 0 = physical nits: after auto exposure the glow looks blinding in a dark scene and is barely visible in sunlight. 1 = the glow looks equally bright on screen in a dark cave and in full daylight (it no longer follows the scene's brightness). In between, a dark scene still makes it glow a bit more. Lava preset 0.9. Does not change the glow light (that stays physical)."))
     float EmissiveExposureIndependence = 0.f;
 
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(EditCondition="ShadingModel == EFluidShadingModel::Emissive", EditConditionHides, ClampMin="0", ClampMax="1", UIMin="0", UIMax="1",
-        ToolTip="Emissive only. How much of the surface is covered by dark, cooled crust. 0 = all molten and glowing; 1 = mostly solid crust with thin glowing cracks. Thin streams and the sides of the flow stay hotter than the top."))
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(EditCondition="ShadingModel == EFluidShadingModel::Emissive || ShadingModel == EFluidShadingModel::Metal", EditConditionHides, ClampMin="0", ClampMax="1", UIMin="0", UIMax="1",
+        ToolTip="Emissive and Metal. How much of the surface is covered by dark, cooled crust. 0 = all molten and glowing; 1 = mostly solid crust with thin glowing cracks. Thin streams and the sides of the flow stay hotter than the top. Metal: the dull oxide skin / dross that forms on resting metal (moving metal stays bright)."))
     float CrustAmount = 0.f;
 
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(EditCondition="ShadingModel == EFluidShadingModel::Emissive", EditConditionHides, ClampMin="0.1", UIMin="1", UIMax="50",
-        ToolTip="Emissive only. Size of the crust plates, in unscaled local units of the volume (scales with the actor, like the fluid)."))
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(EditCondition="ShadingModel == EFluidShadingModel::Emissive || ShadingModel == EFluidShadingModel::Metal", EditConditionHides, ClampMin="0.1", UIMin="1", UIMax="50",
+        ToolTip="Emissive and Metal. Size of the crust plates, in unscaled local units of the volume (scales with the actor, like the fluid)."))
     float CrustScale = 8.f;
 
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(EditCondition="ShadingModel == EFluidShadingModel::Emissive", EditConditionHides,
-        ToolTip="Emissive only. Colour (albedo) of the cooled crust, lit by the sun and sky. Dark grey-brown for basalt."))
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(EditCondition="ShadingModel == EFluidShadingModel::Emissive || ShadingModel == EFluidShadingModel::Metal", EditConditionHides,
+        ToolTip="Emissive and Metal. Colour (albedo) of the cooled crust, lit by the sun and sky. Dark grey-brown for basalt. Metal: colour of the oxide skin / dross."))
     FLinearColor CrustColor = FLinearColor(0.035f, 0.03f, 0.028f);
 
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(EditCondition="ShadingModel == EFluidShadingModel::Emissive", EditConditionHides, ClampMin="0", UIMin="0", UIMax="2",
-        ToolTip="Emissive only. How fast the crust pattern and the glow slowly churn and drift (1 = default, 0 = frozen)."))
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(EditCondition="ShadingModel == EFluidShadingModel::Emissive || ShadingModel == EFluidShadingModel::Metal", EditConditionHides, ClampMin="0", UIMin="0", UIMax="2",
+        ToolTip="Emissive and Metal. How fast the crust pattern and the glow slowly churn and drift (1 = default, 0 = frozen)."))
     float FlowSpeed = 1.f;
 
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(EditCondition="ShadingModel == EFluidShadingModel::Emissive", EditConditionHides, ClampMin="0", UIMin="0", UIMax="10",
-        ToolTip="Emissive only. Strength of a point light the volume adds so the glowing fluid lights its surroundings (also through Lumen global illumination). 1 = about as much light as a pool of this glow covering the volume's floor gives off; it follows Emissive Intensity and the volume size. Coloured by Emissive Color. 0 = no light. The light sits in the lower half of the volume."))
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(EditCondition="ShadingModel == EFluidShadingModel::Emissive || ShadingModel == EFluidShadingModel::Metal", EditConditionHides, ClampMin="0", UIMin="0", UIMax="10",
+        ToolTip="Emissive and Metal. Strength of a point light the volume adds so the glowing fluid lights its surroundings (also through Lumen global illumination). 1 = about as much light as a pool of this glow covering the volume's floor gives off; it follows Emissive Intensity and the volume size. Coloured by Emissive Color. 0 = no light. The light sits in the lower half of the volume."))
     float GlowLightStrength = 0.f;
+
+    // ---- B-053: molten metal ----
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(EditCondition="ShadingModel == EFluidShadingModel::Metal", EditConditionHides,
+        ToolTip="Metal only. Colour of the mirror reflection looking straight at the surface (the metal's specular colour, F0); towards grazing angles every metal reflects white. Liquid iron grey (about 0.6), gold yellow, bronze warm copper, bismuth silvery-pink."))
+    FLinearColor MetalReflectance = FLinearColor(0.6f, 0.58f, 0.55f);
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(EditCondition="ShadingModel == EFluidShadingModel::Metal", EditConditionHides, ClampMin="0", ClampMax="1", UIMin="0", UIMax="1",
+        ToolTip="Metal only. Rainbow colours of a thin, clear oxide film that grows on resting metal (thin-film interference, like bismuth crystals or tempered steel): gold, magenta, blue and green bands where the film is thicker. Moving metal stays clean. 0 = off."))
+    float Iridescence = 0.f;
 
     // ---- B-038 / B-058 (M7): surface motion detail (render only) ----
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(
@@ -173,7 +188,7 @@ struct PARTICLEBASEDFLUIDSIMULATION_API FFluidLookSettings
     FFluidWaveSettings Waves;
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(EditCondition="ShadingModel != EFluidShadingModel::Emissive", ClampMin="0", UIMin="0", UIMax="2",
-        ToolTip="Transparent and Scattering only. Small ripples and streaks on the surface of MOVING fluid, stretched along and carried by the local flow, so a river, a jet or a stirred pool reads as flowing instead of as still glass. Still fluid stays smooth. 0 = off (saves a little GPU time); 1 = water; lower for thick liquids."))
+        ToolTip="Transparent, Scattering and Metal (not Emissive). Small ripples and streaks on the surface of MOVING fluid, stretched along and carried by the local flow, so a river, a jet or a stirred pool reads as flowing instead of as still glass. Still fluid stays smooth. 0 = off (saves a little GPU time); 1 = water; lower for thick liquids."))
     float FlowRipples = 1.f;
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Look", meta=(EditCondition="ShadingModel != EFluidShadingModel::Emissive && FlowRipples > 0", ClampMin="0.1", UIMin="0.5", UIMax="20",
@@ -207,6 +222,7 @@ struct PARTICLEBASEDFLUIDSIMULATION_API FFluidLookSettings
             && EmissiveExposureIndependence == Other.EmissiveExposureIndependence && CrustAmount == Other.CrustAmount
             && CrustScale == Other.CrustScale && CrustColor == Other.CrustColor && FlowSpeed == Other.FlowSpeed
             && GlowLightStrength == Other.GlowLightStrength
+            && MetalReflectance == Other.MetalReflectance && Iridescence == Other.Iridescence // B-053
             && Waves == Other.Waves && FlowRipples == Other.FlowRipples && FlowRippleSize == Other.FlowRippleSize; // B-038 / B-058
     }
     bool operator!=(const FFluidLookSettings& Other) const { return !(*this == Other); }
@@ -390,10 +406,12 @@ private:
     float WallFriction = 0.f;
     float YieldStrength = 0.f;
     float PenetrationStrength = 10.f;
+    float SurfaceTension = 0.f; // B-077, after FluidStableSurfaceTension
 
     uint32 TableSize = 0;
     int32 Capacity = 0; // B-039: particle pool size (Particles never grows beyond it)
-    const uint32 HashKey1 = 467;
+    // B-063: 1 keeps x-neighbour cells on consecutive keys (row walk in FluidMath.usf); same constants as SpatialHash3D.ush.
+    const uint32 HashKey1 = 1;
     const uint32 HashKey2 = 1997;
     const uint32 HashKey3 = 57847;
 };

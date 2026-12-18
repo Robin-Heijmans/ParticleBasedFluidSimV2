@@ -60,7 +60,7 @@ Texture2D<float> InputSceneDepth;   // device Z
 Texture3D<float> DensityMap;
 uint3 DensityMapSize;
 
-// B-048: heat per density-map texel in [0, 1] (RenderPrep.usf, Emissive only): 1 where the lava moves, falling to 0 within
+// B-048: heat per density-map texel in [0, 1] (RenderPrep.usf, Emissive and Metal only): 1 where the lava moves, falling to 0 within
 // a second or two where it rests. Black dummy for the other shading models (never read then).
 Texture3D<float> HeatMap;
 
@@ -79,6 +79,20 @@ RWTexture2D<float> FluidDepthOut;   // FluidDepthIn + this volume (ATLAS_WRITE_F
 int2 DispatchMin;
 int2 DispatchMax;
 
+// B-064 render quality (FAtlasRenderQuality). Low-resolution march (ATLAS_LOW_RES): one pixel per Downsample x Downsample
+// block of the dispatch rect, the one at SampleOffset inside the block (rotates every frame under TAA/TSR). It writes
+// LowColor (rgb, a = 1 where it saw fluid) and LowDepth (x = depth in, y = front fluid surface, device Z); the Upsample pass
+// below turns them into full-resolution pixels.
+int Downsample;
+int2 SampleOffset;
+uint2 LowResSize;
+RWTexture2D<float4> LowColor;
+RWTexture2D<float2> LowDepth;
+// Adaptive step: the march step is at least PixelStepScale pixel footprints (PixelAngle radians per marched pixel) at the
+// distance from the camera where a march starts (0 = off).
+float PixelStepScale;
+float PixelAngle;
+
 static const float TinyNudge = 0.1;            // local units
 // B-049: density threshold for "inside fluid" (raw density at the surface): a fixed fraction of the target density, set
 // by ParticleLibrary.cpp (AtlasRenderLook::SurfaceFill). Same value as SurfaceThreshold in RenderPrep.usf BuildFluidRegion.
@@ -86,8 +100,10 @@ float SurfaceThreshold;
 #define volumeValueOffset SurfaceThreshold
 static const float BigDistance = 1e20;
 
-// Optimizations: total sample budget per pixel (all refraction segments together).
-static const uint MaxSteps = 1500;
+// Optimizations: total sample budget per pixel (all refraction segments together). B-064: set per quality level
+// (Epic 1500).
+uint MaxMarchSteps;
+#define MaxSteps MaxMarchSteps
 
 #ifdef MARCH_STEP_ADJUSTMENT
 static const float MarchStepAdjustment = 0.002;
@@ -114,6 +130,7 @@ static const float iorAir = 1.0;
 #define SHADING_TRANSPARENT 0   // water: refraction + absorption (the original Lague-style march)
 #define SHADING_SCATTERING  1   // honey: Transparent + in-scattering, rougher surface
 #define SHADING_EMISSIVE    2   // lava: opaque, rough surface, dark crust with glowing cracks
+#define SHADING_METAL       3   // B-053 molten metal: opaque mirror with a coloured reflection, glow, oxide skin / film
 
 uint ShadingModel;
 // Surface roughness of the sun highlight and the sky reflection. Water 0.07: very smooth; a little roughness keeps the
@@ -127,6 +144,8 @@ float CrustAmount;        // Emissive: 0 = all molten, 1 = mostly crust
 float CrustScale;         // Emissive: crust plate size, local units
 float3 CrustColor;        // Emissive: crust albedo
 float FlowSpeed;          // Emissive: animation speed of the crust pattern
+float3 MetalReflectance;  // Metal: specular colour at normal incidence (F0)
+float Iridescence;        // Metal: strength of the thin-film oxide colours on resting metal
 
 // B-038 surface waves (Transparent / Scattering only; see ApplySurfaceWaves). Wave plane = (WaveTangent, WaveBitangent),
 // WaveUp = against gravity (local, unit vectors). Lengths in local units, WaveGravity in local units/s^2.
@@ -199,6 +218,9 @@ float SampleDensity(const float3 PosLocal)
 // Set once per pixel by LoadFluidRegion.
 static float3 RegionMin;
 static float3 RegionMax;
+// B-064: local distance the light path has travelled from the camera to the start of the current march segment (adaptive
+// step size). 0 for the primary ray.
+static float RayCameraDst = 0;
 
 // False when the volume holds no fluid at all.
 bool LoadFluidRegion()
@@ -479,13 +501,14 @@ SurfaceInfo FindNextSurface(float3 origin, float3 RayDir, bool findNextFluidEntr
     SurfaceInfo info = (SurfaceInfo)0;
     if (dot(RayDir, RayDir) < 0.5) return info;
 
-    const float baseStep = max(Environment.MarchStepSize, MinStep());
-
     // The march runs only through the part of the box that can hold fluid (B-031). The box itself is still needed
     // to tell whether the ray ended at a box wall.
     const float2 boundsDstInfo = RayBoxDst(Bounds.MinBounds, Bounds.MaxBounds, origin, RayDir);
     const float2 regionDstInfo = RayBoxDst(RegionMin, RegionMax, origin, RayDir);
     if (regionDstInfo.y <= 0) return info;
+
+    // B-064 adaptive step: far away a pixel covers more than a step, finer steps add cost but no visible detail.
+    const float baseStep = max(max(Environment.MarchStepSize, MinStep()), PixelStepScale * PixelAngle * (RayCameraDst + regionDstInfo.x));
     const bool regionEndsAtBoxWall = regionDstInfo.x + regionDstInfo.y >= boundsDstInfo.x + boundsDstInfo.y - TinyNudge;
     float r = Jitter * baseStep * 0.4;
     bool hasExittedFluid = !FluidContains(origin);
@@ -1130,6 +1153,143 @@ float3 SurfaceNormal(float3 PosLocal, float3 RayDir)
     return N;
 }
 
+// ---------
+// Metal shading model (B-053, molten iron / gold / bronze / bismuth): opaque, mirror-like surface with a coloured reflection
+// (MetalReflectance = F0, white towards grazing angles), glowing by its temperature (Emission, scaled by the emissivity
+// 1 - Fresnel: the glow fades at grazing angles where the mirror takes over, Kirchhoff), a dull oxide skin / dross that
+// forms where the metal rests (CrustAmount, CrustColor; the B-048 heat map: moving = clean and bright), and a thin clear
+// oxide film with interference colours on resting metal (Iridescence, bismuth). Evaluated once, at the first surface.
+// Reflections: the sky (as rendered on screen where visible, else the sky atmosphere / sky light) above the horizon, a
+// lit ground estimate below it (no scene reflections until B-037).
+// ---------
+float3 FresnelSchlick3(float CosTheta, float3 F0)
+{
+    return F0 + (1 - F0) * pow(1 - saturate(CosTheta), 5);
+}
+
+// Reflectance tint of a thin clear oxide film (index ~2.4, like Bi2O3 or iron oxide) of ThicknessNm on the metal, for
+// red / green / blue light. Two-beam interference: 1 for no film, colour bands (straw, gold, magenta, blue, green...)
+// as the film grows, like bismuth crystals or tempered steel.
+float3 ThinFilmTint(float ThicknessNm, float CosView)
+{
+    const float FilmIndex = 2.4;
+    // Angle inside the film (Snell), then the optical path difference of the two reflected beams.
+    const float CosT = sqrt(1 - (1 - CosView * CosView) / (FilmIndex * FilmIndex));
+    const float PathNm = 2 * FilmIndex * ThicknessNm * CosT;
+    const float3 Tint = 0.5 + 0.5 * cos(2 * PI * PathNm / float3(650, 532, 450));
+    // A film on a liquid metal is uneven and thin: soft pastel bands rather than the full saturation of a crystal.
+    return 0.35 + 0.65 * Tint;
+}
+
+// Radiance reflected into direction R (world) from a surface point PosWS: the sky above the horizon, below it a ground
+// lit by the sky and sun (albedo MetalGroundAlbedo). Pre-exposed.
+static const float MetalGroundAlbedo = 0.2;
+float3 MetalEnvironment(float3 PosWS, float3 R)
+{
+    const float3 SkyDir = normalize(float3(R.xy, max(R.z, 0.03)));
+    float ViewDepth; bool bOnScreen;
+    const float2 UV = WorldToBufferUV(PosWS + SkyDir * 1e6, ViewDepth, bOnScreen);
+    const float3 Sky = (ViewDepth > 0 && SceneDeviceZAt(UV) < SkyDeviceZ) ? SceneColorAt(UV) : SkyColor(SkyDir);
+    float3 L, E;
+    float3 Ground = SkyDiffuse(float3(0, 0, 1));
+    if (GetSun(L, E)) Ground += E * (saturate(L.z) / PI);
+    Ground *= MetalGroundAlbedo;
+    return lerp(Ground, Sky, smoothstep(-0.08, 0.04, R.z));
+}
+
+float3 ShadeMetal(float3 RayPos, float3 RayDir, FPixelContext Ctx, float Jitter, float SceneDst, out float FirstSurfaceDst)
+{
+    FirstSurfaceDst = BigDistance;
+    if (FluidContains(RayPos))
+    {
+        // Camera inside the metal: only the glow of the hot inside (black for a metal that does not glow).
+        FirstSurfaceDst = 0;
+        return Emission(0.7);
+    }
+    uint NumSteps = 0;
+    const SurfaceInfo Surface = FindNextSurface(RayPos, RayDir, true, Jitter, SceneDst, NumSteps);
+    if (!Surface.foundSurface) return Ctx.Scene;
+    FirstSurfaceDst = length(Surface.pos - RayPos);
+    const float3 PosLocal = Surface.pos;
+    // Iso-surface normal with the B-038 waves / B-058 flow ripples (a moving mirror shows its motion in the reflection).
+    float3 NormalLocal = SurfaceNormal(PosLocal, RayDir);
+    if (dot(NormalLocal, RayDir) > 0) NormalLocal = -NormalLocal;
+    // B-048 heat map: 1 where the metal moves (pour, stream), 0 where it has rested for a second or two.
+    const float Molten = SampleHeat(PosLocal, NormalLocal);
+    const float Rest = 1 - Molten;
+    const float Up = saturate(NormalLocal.z * 0.5 + 0.5);
+
+    // Pattern space: local (scales and rotates with the volume), slowly churned and drifting.
+    const float Time = View.GameTime * FlowSpeed;
+    const float3 Q = PosLocal / CrustScale;
+    const float3 Drift = float3(Time * 0.03, Time * 0.02, Time * 0.05);
+    const float3 QW = Q + (float3(Fbm2(Q * 0.7 + Drift), Fbm2(Q * 0.7 + float3(5.2, 1.3, 9.1) - Drift), 0.5) - 0.5) * 0.8;
+    const float Churn = Fbm2(QW * 2.1 + float3(0, 0, Time * 0.12));
+
+    // --- Oxide skin / dross: dull patches that form on resting metal, mostly on top; moving metal tears them apart (only a
+    // few small specks float on a pour). Islands of value noise above a threshold set by the coverage; not on the sides.
+    const float Coverage = saturate(CrustAmount * lerp(0.1, 1.0, Rest) * smoothstep(0.6, 0.9, Up));
+    float Skin = 0;
+    float G0 = 0.5;
+    float3 SkinSlope = 0;
+    if (Coverage > 0.001)
+    {
+        const float SkinNoise = Fbm2(QW * 2.2 + 11.3);
+        const float Threshold = lerp(0.78, 0.2, Coverage);
+        Skin = smoothstep(Threshold - 0.05, Threshold + 0.05, SkinNoise);
+        if (Skin > 0.001)
+        {
+            // Wrinkled, grainy relief (for the lighting only).
+            G0 = Grain(QW * 1.5);
+            SkinSlope = 0.05 * GrainGradient(QW * 1.5, G0);
+        }
+    }
+
+    // --- Normal: the skin is wrinkled, the clean metal keeps the smooth iso-surface normal.
+    const float3 Slope = Skin * SkinSlope;
+    float3 SlopeT = Slope - dot(Slope, NormalLocal) * NormalLocal;
+    SlopeT *= rsqrt(max(1, dot(SlopeT, SlopeT) / 2.0));
+    const float3 N = LocalToWorldNormal(normalize(NormalLocal - SlopeT));
+    const float3 V = -Ctx.PrimaryDirWS;
+    const float NoV = saturate(dot(N, V));
+    const float3 PosWS = LocalToWorldPos(PosLocal);
+
+    // --- Clean metal: coloured mirror + glow.
+    float3 F = FresnelSchlick3(NoV, MetalReflectance);
+    if (Iridescence > 0)
+    {
+        // Film thickness (nm) grows while the metal rests and varies across the surface: the colour bands follow it.
+        const float FilmNoise = Fbm2(QW * 0.45 + 23.1);
+        const float Thickness = Rest * (40 + 260 * saturate(0.25 + FilmNoise * 1.1 - 0.35 * Churn));
+        const float Film = Iridescence * smoothstep(0.1, 0.6, Rest);
+        F *= lerp(1.0, ThinFilmTint(Thickness, NoV), Film);
+    }
+    const float3 R = reflect(-V, N);
+    const float Mirror = MirrorReflectionScale(Roughness);
+    const float3 Env = Mirror > 0.99 ? MetalEnvironment(PosWS, R) : lerp(SkyDiffuse(N), MetalEnvironment(PosWS, R), Mirror);
+    float3 MetalColor = F * Env + SunSpecular(N, V, Roughness, 1.0, 0.0) * F;
+    // Heat: hotter where it moves, slowly churning. Kept around the middle of the heat ramp, where HeatColor is close to
+    // Emissive Color: the metal glows in its own (blackbody) hue instead of washing out to white like the hottest lava
+    // cracks. Emissivity = 1 - reflectance (Kirchhoff), relative to straight on: the glow fades towards grazing angles
+    // where the mirror takes over.
+    const float Heat = saturate(0.62 + 0.1 * Churn + 0.12 * Molten);
+    const float F0Mean = dot(MetalReflectance, 1.0 / 3);
+    const float Emissivity = saturate((1 - dot(F, 1.0 / 3)) / max(1 - F0Mean, 0.05));
+    MetalColor += Emission(Heat) * Emissivity;
+
+    if (Skin <= 0.001) return MetalColor;
+
+    // --- Skin: rough, dull oxide, lit by the sky and sun, cooler (dim glow seeping through).
+    const float3 Albedo = CrustColor * lerp(0.6, 1.4, G0);
+    float3 SkinColor = Albedo * SkyDiffuse(N);
+    float3 L, E;
+    if (GetSun(L, E)) SkinColor += Albedo * E * (saturate(dot(N, L)) / PI);
+    const float SkinRoughness = 0.6;
+    SkinColor += SunSpecular(N, V, SkinRoughness, 0.04, Pow2(1 - SkinRoughness)) * 0.5;
+    SkinColor += Emission(saturate(0.3 + 0.12 * Churn + 0.1 * Molten));
+    return lerp(MetalColor, SkinColor, Skin);
+}
+
 // RayPos/RayDir in local space (RayDir normalised in local space). SceneDst: local distance along the
 // primary ray to the opaque scene (fluid beyond it is hidden).
 // FirstSurfaceDst: local distance along the primary ray to the first fluid surface it meets (BigDistance if none).
@@ -1217,6 +1377,7 @@ float3 FluidMarch(float3 RayPos, float3 RayDir, FPixelContext Ctx, float Jitter,
         else light += Light(surfaceInfo.pos, lightResponse.refractDir, Ctx) * transmittance * Transmittance(densityAlongRefractRay) * lightResponse.refractWeight;
 
         // Set up ray for more interesting path
+        RayCameraDst += length(surfaceInfo.pos - RayPos); // B-064
         RayPos = surfaceInfo.pos;
         RayDir = traceRefractedRay ? lightResponse.refractDir : lightResponse.reflectDir;
         transmittance *= (traceRefractedRay ? lightResponse.refractWeight : lightResponse.reflectWeight);
@@ -1252,6 +1413,19 @@ void WriteFluidDepth(uint2 Pixel, float DeviceZ)
 #endif
 }
 
+// Result of one marched pixel. Full resolution: the colour and the depth chain. B-064 low resolution: the colour, whether it
+// saw fluid, the depth it was clipped against (DeviceZ) and the front fluid surface (FluidDeviceZ), for the upsample.
+void WriteResult(uint2 Pixel, uint2 LowPixel, float3 Color, float DeviceZ, float OutDeviceZ, bool bFluid, float FluidDeviceZ)
+{
+#if ATLAS_LOW_RES
+    LowColor[LowPixel] = float4(Color, bFluid ? 1.0 : 0.0);
+    LowDepth[LowPixel] = float2(DeviceZ, bFluid ? FluidDeviceZ : 0.0);
+#else
+    Target[Pixel] = Color;
+    WriteFluidDepth(Pixel, OutDeviceZ);
+#endif
+}
+
 [numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
 void Compute(
 	uint3 DispatchThreadId : SV_DispatchThreadID,
@@ -1259,8 +1433,16 @@ void Compute(
 {
     // Pixel coordinate in the (possibly larger) scene textures. The dispatch covers only the screen rectangle of the
     // volume's box (DispatchMin/Max, inside the view rect): every other pixel keeps the scene colour as it is.
+#if ATLAS_LOW_RES
+    // B-064: one thread per Downsample x Downsample block; it marches the block's pixel at SampleOffset.
+    const uint2 LowPixel = DispatchThreadId.xy;
+    if (any(LowPixel >= LowResSize)) return;
+    const uint2 Pixel = min(uint2(DispatchMin) + LowPixel * uint(Downsample) + uint2(SampleOffset), uint2(DispatchMax) - 1);
+#else
+    const uint2 LowPixel = 0;
     const uint2 Pixel = uint2(DispatchMin) + DispatchThreadId.xy;
     if (any(Pixel >= uint2(DispatchMax))) return;
+#endif
     const float3 Scene = SceneColor[Pixel];
 
     // World-space camera ray.
@@ -1283,8 +1465,7 @@ void Compute(
     const float2 BoxHit = bHasFluid ? RayBoxDst(RegionMin, RegionMax, RayOrigin, RayDir) : float2(0, 0);
     if (BoxHit.y <= 0)
     {
-        Target[Pixel] = Scene;
-        WriteFluidDepth(Pixel, DeviceZ);
+        WriteResult(Pixel, LowPixel, Scene, DeviceZ, DeviceZ, false, 0);
         return;
     }
 
@@ -1305,8 +1486,7 @@ void Compute(
     // All of the fluid hidden behind geometry.
     if (SceneDst <= BoxHit.x)
     {
-        Target[Pixel] = Scene;
-        WriteFluidDepth(Pixel, DeviceZ);
+        WriteResult(Pixel, LowPixel, Scene, DeviceZ, DeviceZ, false, 0);
         return;
     }
 
@@ -1314,8 +1494,7 @@ void Compute(
     {
         float MaxD = 0;
         for (float t = BoxHit.x; t < BoxHit.x + BoxHit.y; t += MinStep()) MaxD = max(MaxD, SampleDensity(RayOrigin + RayDir * t) + volumeValueOffset);
-        Target[Pixel] = float3(MaxD > 0.01, MaxD > 0.03, MaxD > 0.1) * 0.5 + (MaxD > 0.3 ? 0.5 : 0) + (MaxD > 1.0 ? float3(10, 0, 10) : 0);
-        WriteFluidDepth(Pixel, DeviceZ);
+        WriteResult(Pixel, LowPixel, float3(MaxD > 0.01, MaxD > 0.03, MaxD > 0.1) * 0.5 + (MaxD > 0.3 ? 0.5 : 0) + (MaxD > 1.0 ? float3(10, 0, 10) : 0), DeviceZ, DeviceZ, true, DeviceZ);
         return;
     }
 #endif
@@ -1328,8 +1507,10 @@ void Compute(
     Ctx.bSkyBehind = DeviceZ < SkyDeviceZ;
 
     float FirstSurfaceDst;
-    if (ShadingModel == SHADING_EMISSIVE) Target[Pixel] = ShadeEmissive(RayOrigin, RayDir, Ctx, PixelNoise(Pixel), SceneDst, FirstSurfaceDst);
-    else Target[Pixel] = FluidMarch(RayOrigin, RayDir, Ctx, PixelNoise(Pixel), SceneDst, FirstSurfaceDst);
+    float3 Color;
+    if (ShadingModel == SHADING_EMISSIVE) Color = ShadeEmissive(RayOrigin, RayDir, Ctx, PixelNoise(Pixel), SceneDst, FirstSurfaceDst);
+    else if (ShadingModel == SHADING_METAL) Color = ShadeMetal(RayOrigin, RayDir, Ctx, PixelNoise(Pixel), SceneDst, FirstSurfaceDst);
+    else Color = FluidMarch(RayOrigin, RayDir, Ctx, PixelNoise(Pixel), SceneDst, FirstSurfaceDst);
 
     // The front water surface of this volume hides the parts of later volumes behind it.
     float OutDeviceZ = DeviceZ;
@@ -1338,7 +1519,77 @@ void Compute(
         const float SurfaceViewDepth = FirstSurfaceDst / LocalPerWorld * RayDepthPerDst;
         OutDeviceZ = max(DeviceZ, ConvertToDeviceZ(max(SurfaceViewDepth, 1e-3)));
     }
-    WriteFluidDepth(Pixel, OutDeviceZ);
+#if ATLAS_LOW_RES
+    // B-064: did this pixel see fluid, and from which depth on? A camera inside the fluid sees it right from the near plane
+    // (device Z 1: never hidden by geometry).
+    const bool bCameraInFluid = FluidContains(RayOrigin);
+    const bool bFluid = bCameraInFluid || FirstSurfaceDst < SceneDst;
+    WriteResult(Pixel, LowPixel, Color, DeviceZ, OutDeviceZ, bFluid, bCameraInFluid ? 1.0 : OutDeviceZ);
+#else
+    WriteResult(Pixel, LowPixel, Color, DeviceZ, OutDeviceZ, true, OutDeviceZ);
+#endif
+}
+
+// ---------
+// Upsample (B-064): low-resolution march -> full resolution, inside the dispatch rect. Every pixel blends the 4 nearest
+// marched samples (bilinear), each weighted by how close the depth it was clipped against is to this pixel's own (a sample
+// across a depth edge barely counts). A sample that saw no fluid, or whose fluid surface lies behind this pixel's own
+// geometry, stands for this pixel's own scene colour: the scene stays at full resolution, and the fluid's edges against
+// scene geometry stay sharp. Only the fluid itself (and what is seen through it) is low resolution.
+// ---------
+Texture2D<float4> LowColorIn;
+Texture2D<float2> LowDepthIn;
+
+// View depth of a device Z, kept finite for the sky (device Z 0).
+float UpsampleViewDepth(float DeviceZ) { return min(ConvertFromDeviceZ(max(DeviceZ, 1e-9)), 1e7); }
+
+[numthreads(THREADS_X, THREADS_Y, THREADS_Z)]
+void Upsample(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+    const uint2 Pixel = uint2(DispatchMin) + DispatchThreadId.xy;
+    if (any(Pixel >= uint2(DispatchMax))) return;
+    const float3 Scene = SceneColor[Pixel];
+    const float SceneZ = FluidDepthIn[Pixel];
+    const float SceneDepth = UpsampleViewDepth(SceneZ);
+
+    // Position in the low-resolution grid: sample L was marched at pixel DispatchMin + L * Downsample + SampleOffset.
+    const float2 F = float2(int2(Pixel) - DispatchMin - SampleOffset) / float(Downsample);
+    const int2 I0 = int2(floor(F));
+    const float2 T = F - float2(I0);
+    const int2 MaxL = int2(LowResSize) - 1;
+
+    float3 Sum = 0;
+    float WeightSum = 0;
+    float FluidWeight = 0;
+    float FluidZ = 0;
+    [unroll]
+    for (int k = 0; k < 4; k++)
+    {
+        const int2 O = int2(k & 1, k >> 1);
+        const int2 L = clamp(I0 + O, int2(0, 0), MaxL);
+        const float Bilinear = (O.x ? T.x : 1 - T.x) * (O.y ? T.y : 1 - T.y);
+        const float4 C = LowColorIn[L];
+        const float2 D = LowDepthIn[L];
+        // Relative depth difference of the surfaces behind: 5% halves the weight; a tiny floor keeps a pixel that differs
+        // from all four (thin geometry) from dividing by zero, it then takes their plain bilinear blend.
+        const float SampleDepth = UpsampleViewDepth(D.x);
+        const float Rel = abs(SampleDepth - SceneDepth) / max(min(SampleDepth, SceneDepth), 1.0);
+        const float Weight = Bilinear * (exp2(-Rel * 20.0) + 1e-3);
+        // Reversed Z: a larger device Z is nearer. This pixel's own geometry in front of the sample's fluid surface hides it.
+        const bool bFluid = C.a > 0.5 && SceneZ <= D.y * 1.0001 + 1e-8;
+        Sum += Weight * (bFluid ? C.rgb : Scene);
+        WeightSum += Weight;
+        if (bFluid)
+        {
+            FluidWeight += Weight;
+            FluidZ = max(FluidZ, D.y);
+        }
+    }
+    Target[Pixel] = Sum / max(WeightSum, 1e-8);
+#if ATLAS_WRITE_FLUID_DEPTH
+    // Depth chain (B-032): this volume's front surface where most of the blend is fluid.
+    FluidDepthOut[Pixel] = FluidWeight > 0.5 * WeightSum ? max(SceneZ, FluidZ) : SceneZ;
+#endif
 }
 
 // ---------
